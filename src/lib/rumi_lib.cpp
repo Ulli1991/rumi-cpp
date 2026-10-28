@@ -506,7 +506,7 @@ int save_state(const char* dir, const std::vector<char>& host_blob) {
         RestartOptions opt; opt.dir = dir; opt.keep = 1;
         write_restart(opt, W(), r, cfg_lib.text, cfg_lib.params);
     }
-    MPIComm::barrier();
+    if (distributed) MPIComm::barrier();   // without attach_comm the communicator is MPI_COMM_WORLD: host ranks not in the call
     return 0;
 #else
     (void)dir; (void)host_blob;
