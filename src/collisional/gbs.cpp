@@ -219,10 +219,9 @@ int GBSIntegrator::integrate_to_time(LogHState& state, double t_target, double G
     double ds_dyn = t_dyn * Omega0 / dyn_cap;
     double ds = std::min(ds_initial, ds_dyn);
 
-    // Relative tolerance on the end time. 1e-12 lands subsystems exactly on the step time, but on the dense-core
-    // case it samples the oscillating tidal-coupling floor at another binary phase: |dE/E| ~1 % higher on 4 of 4
-    // seeds. Kept at 1e-4 (energy first); NBODY_GBS_TTOL overrides.
-    static const double time_tol = std::getenv("NBODY_GBS_TTOL") ? std::atof(std::getenv("NBODY_GBS_TTOL")) : 1e-4;
+    // Relative tolerance on the end time: the state is used as the state at t_target, so a miss is a timing error
+    // (energy-neutral; at 1e-4 a phase error of 2 pi 1e-4 per orbit in the interval; 1e-12 stalls SDAR landings, c21).
+    static const double time_tol = std::getenv("NBODY_GBS_TTOL") ? std::atof(std::getenv("NBODY_GBS_TTOL")) : 1e-8;
     int n_steps = 0;
     int n_failed = 0;
     int n_overshoot = 0;
