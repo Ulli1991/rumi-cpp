@@ -295,7 +295,8 @@ if(BUILD_RUMI_LIBRARY)
     if(ENABLE_MSTAR)
         target_link_libraries(rumi PUBLIC mstar::mstar)
         target_compile_definitions(rumi PRIVATE ENABLE_MSTAR)
-        set(_rumi_mstar_libs "$<TARGET_FILE:mstar> ")
+        include(GNUInstallDirs)
+        set(_rumi_mstar_libs "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/$<TARGET_FILE_NAME:mstar> ")   # installed copy, not the build tree
     endif()
     target_include_directories(rumi PRIVATE ${CMAKE_BINARY_DIR}/generated ${SRC_DIR}/core ${SRC_DIR}/gravity
                                ${SRC_DIR}/integrator ${SRC_DIR}/ic_gen ${SRC_DIR}/io ${SRC_DIR}/collisional ${SRC_DIR}/lib)
