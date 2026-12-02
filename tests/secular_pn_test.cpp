@@ -20,6 +20,7 @@
 #include "post_newtonian_core.h"
 #include "secular.h"
 #include "kepler.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
