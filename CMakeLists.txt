@@ -33,6 +33,12 @@ add_executable(nbody-kokkos
     ${SRC_DIR}/gravity/tree_forces.cpp
     ${SRC_DIR}/gravity/fmm.cpp
     ${SRC_DIR}/integrator/integrator.cpp
+    ${SRC_DIR}/integrator/force_err_inject.cpp
+    ${SRC_DIR}/integrator/fsi_step.cpp
+    ${SRC_DIR}/integrator/distributed_forces.cpp
+    ${SRC_DIR}/integrator/subsystem_advance.cpp
+    ${SRC_DIR}/integrator/host_subtree.cpp
+    ${SRC_DIR}/integrator/integrator_diagnostics.cpp
     ${SRC_DIR}/integrator/timestep.cpp
     ${SRC_DIR}/ic_gen/initial_conditions.cpp
     ${SRC_DIR}/ic_gen/sse.cpp

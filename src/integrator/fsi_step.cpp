@@ -1,0 +1,589 @@
+#include "small_for.h"
+#include "integrator_internal.h"
+#include "forces.h"
+#include "constants.h"
+#include "mpi_comm.h"
+#include "profiling.h"
+#include "tree.h"
+#ifdef ENABLE_COLLISIONAL
+#include "collisional_config.h"
+#include "subsystem.h"
+#include "cm_tide.h"
+#endif
+#include <Kokkos_Core.hpp>
+#include <cmath>
+#include <vector>
+
+// TILE_SIZE defined in constants.h
+
+// =============================================================================
+// Distributed force + timestep computation for between-step updates
+// Each rank computes for its slice [my_start, my_count) from ALL N particles
+// Then allgather both accelerations and timestep values
+// Uses tiled GPU kernel with shared memory for efficiency
+// =============================================================================
+void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
+                                                 double G, double soft2, double eta) {
+#ifdef USE_MPI
+    if (MPIComm::size() == 1) {
+        // Single rank: use optimized single-GPU version
+        compute_acceleration_and_timestep(dp.local, G, soft2, eta);
+        return;
+    }
+
+    const int N = dp.N_total;
+    const int my_start = dp.my_start;
+    const int my_count = dp.my_count;
+
+    if (my_count == 0) {
+        dp.allgather_dt_acc_subset(0, N);
+        return;
+    }
+
+
+
+    (void)N;
+    acceleration_and_timestep_range(dp.local, my_start, my_count, 0, N, G, soft2, eta);
+    Kokkos::fence("integrator.cpp:104");
+
+    // Accelerations and time steps in one collective
+    dp.allgather_dt_acc_subset(0, N);
+#else
+    compute_acceleration_and_timestep(dp.local, G, soft2, eta);
+#endif
+}
+
+
+// Debug: check for duplicate positions in the global tail of the particle array
+// Uses FULL array copy (not subview) to match diagnostic's copy method
+// Helper: drift positions for [start, start+count)
+// Not static - also used by distributed FSI
+void drift(Particles& p, int start, int count, double dt) {
+    RawView px{p.x.data()}, py{p.y.data()}, pz{p.z.data()};
+    RawView pvx{p.vx.data()}, pvy{p.vy.data()}, pvz{p.vz.data()};
+    if (use_integer_positions) {
+        auto pix = raw(p.ix); auto piy = raw(p.iy); auto piz = raw(p.iz);
+        double scale = int_pos_scale;
+        double inv_scale = int_pos_inv_scale;
+        small_for("drift_int", count, KOKKOS_LAMBDA(int ii) {
+            int i = start + ii;
+            pix(i) += llrint(pvx(i) * dt * inv_scale);
+            piy(i) += llrint(pvy(i) * dt * inv_scale);
+            piz(i) += llrint(pvz(i) * dt * inv_scale);
+            px(i) = (double)pix(i) * scale;
+            py(i) = (double)piy(i) * scale;
+            pz(i) = (double)piz(i) * scale;
+        });
+    } else {
+        small_for("drift", count, KOKKOS_LAMBDA(int ii) {
+            int i = start + ii;
+            px(i) += pvx(i) * dt;
+            py(i) += pvy(i) * dt;
+            pz(i) += pvz(i) * dt;
+        });
+    }
+    // No fence - next operation will handle dependency
+}
+
+
+void drift_field_only(Particles& p, int start, int count, double dt) {
+#ifdef ENABLE_COLLISIONAL
+    if (!p.collisional) {
+        drift(p, start, count, dt);
+        return;
+    }
+    RawView px{p.x.data()}, py{p.y.data()}, pz{p.z.data()};
+    RawView pvx{p.vx.data()}, pvy{p.vy.data()}, pvz{p.vz.data()};
+    auto p_sid = raw(p.subsystem_id);
+    if (use_integer_positions) {
+        auto pix = raw(p.ix); auto piy = raw(p.iy); auto piz = raw(p.iz);
+        double scale = int_pos_scale;
+        double inv_scale = int_pos_inv_scale;
+        small_for("drift_field_int", count, KOKKOS_LAMBDA(int ii) {
+            int i = start + ii;
+            if (p_sid(i) >= 0) return;  // skip subsystem members
+            pix(i) += llrint(pvx(i) * dt * inv_scale);
+            piy(i) += llrint(pvy(i) * dt * inv_scale);
+            piz(i) += llrint(pvz(i) * dt * inv_scale);
+            px(i) = (double)pix(i) * scale;
+            py(i) = (double)piy(i) * scale;
+            pz(i) = (double)piz(i) * scale;
+        });
+    } else {
+        small_for("drift_field", count, KOKKOS_LAMBDA(int ii) {
+            int i = start + ii;
+            if (p_sid(i) >= 0) return;  // skip subsystem members
+            px(i) += pvx(i) * dt;
+            py(i) += pvy(i) * dt;
+            pz(i) += pvz(i) * dt;
+        });
+    }
+#else
+    drift(p, start, count, dt);
+#endif
+}
+
+void fsi_step(Particles& p, int start, int count,
+              double G, double soft2, double dt, bool forces_valid,
+              bool force_direct_n2) {
+    g_subset_hist.record(SubsetHistogram::FSI_STEP, count);
+    bool tree_mode = !force_direct_n2 && (use_tree && count >= tree_threshold);
+    bool tree_built = false;
+#ifdef ENABLE_COLLISIONAL
+    cm_tide::KickSrcScope cmt_src(start, count, dt, G);   // self kicks: the set is its own source
+#endif
+
+    // U kick (dt/6)
+    if (forces_valid) {
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else if (tree_mode) {
+        g_profiler.start();
+        g_octree.n_leaf = tree_n_leaf;
+        g_octree.grad_dipole = tree_grad_dipole;
+        g_octree.n_group = tree_n_group;
+        g_octree.build(p, start, count, tree_theta);
+        tree_self_acceleration(p, g_octree, start, count, G, soft2);
+        tree_momentum_correction(p, start, count);
+        tree_built = true;
+        g_profiler.stop(StepProfiler::SELF_FORCE);
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else {
+        g_profiler.start();
+        self_acceleration(p, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE, (long long)count * count);
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // H_S (dt/2) then T' drift (dt/2) — Rantala et al. 2023, Algorithm 1 ordering
+    g_profiler.start();
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional && !g_subsystem_mgr.active.empty()) {
+        advance_subsystems_in_range(p, start, count, G, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::SUBSYSTEM_INTEG);
+        g_profiler.start();
+        drift_field_only(p, start, count, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else
+#endif
+    {
+        drift(p, start, count, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // U-tilde kick (2dt/3)
+    if (tree_mode) {
+        g_profiler.start();
+        if (!tree_built) {
+            g_octree.n_leaf = tree_n_leaf;
+            g_octree.grad_dipole = tree_grad_dipole;
+            g_octree.n_group = tree_n_group;
+            g_octree.build(p, start, count, tree_theta);
+            tree_built = true;
+        } else {
+            g_octree.refresh_positions(p);
+        }
+        tree_self_acceleration(p, g_octree, start, count, G, soft2);
+        tree_momentum_correction(p, start, count);
+        g_profiler.stop(StepProfiler::SELF_FORCE);
+        g_profiler.start();
+        g_octree.compute_cell_accelerations(p);   // FSI gradient term, as in fsi_step_distributed
+        tree_self_gradient_correction(p, g_octree, G, soft2, dt);
+        tree_momentum_correction(p, start, count);
+        g_profiler.stop(StepProfiler::SELF_GRAD);
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_MOD_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else {
+        g_profiler.start();
+        self_acceleration(p, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE, (long long)count * count);
+        g_profiler.start();
+        self_gradient_correction(p, start, count, G, soft2, dt);
+        g_profiler.stop(StepProfiler::SELF_GRAD, (long long)count * count);
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_MOD_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // H_S (dt/2) then T' drift (dt/2) — Rantala et al. 2023, Algorithm 1 ordering
+    g_profiler.start();
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional && !g_subsystem_mgr.active.empty()) {
+        advance_subsystems_in_range(p, start, count, G, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::SUBSYSTEM_INTEG);
+        g_profiler.start();
+        drift_field_only(p, start, count, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else
+#endif
+    {
+        drift(p, start, count, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // U kick (dt/6)
+    if (tree_mode) {
+        g_profiler.start();
+        g_octree.refresh_positions(p);
+        tree_self_acceleration(p, g_octree, start, count, G, soft2);
+        tree_momentum_correction(p, start, count);
+        g_profiler.stop(StepProfiler::SELF_FORCE);
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else {
+        g_profiler.start();
+        self_acceleration(p, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE, (long long)count * count);
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+}
+
+#ifdef ENABLE_COLLISIONAL
+// NBODY_MSTAR_TIDE (docs/MSTAR.md): the members of an MSTAR subsystem with every member in [start, start + count)
+// get the mass-weighted mean of their (outside) accelerations instead of their own: v_i += (a_mean - a_i) dt after
+// the kick (momentum exact); the tidal remainder acts inside MSTAR, continuously
+static void mstar_com_kicks(Particles& p, int start, int count, double dt) {
+    std::vector<int> off{0}, idx;
+    for (const auto& sub : g_subsystem_mgr.active) {
+        if (!g_collisional.mstar_group(sub.n_bodies, LOGH_MAX_BODIES)) continue;
+        bool in = true;
+        const size_t o = idx.size();
+        for (int pid : sub.particle_ids) {
+            const int i = g_subsystem_mgr.safe_pid_to_idx(pid);
+            if (i < start || i >= start + count) { in = false; break; }
+            idx.push_back(i);
+        }
+        if (!in) { idx.resize(o); continue; }
+        off.push_back((int)idx.size());
+    }
+    const int ng = (int)off.size() - 1;
+    if (ng <= 0) return;
+    Kokkos::View<int*, Kokkos::HostSpace> hi(idx.data(), idx.size()), ho(off.data(), off.size());
+    auto di = Kokkos::create_mirror_view_and_copy(Kokkos::DefaultExecutionSpace::memory_space(), hi);
+    auto dof = Kokkos::create_mirror_view_and_copy(Kokkos::DefaultExecutionSpace::memory_space(), ho);
+    RawView pvx{p.vx.data()}, pvy{p.vy.data()}, pvz{p.vz.data()};
+    RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+    RawView cvx{p.cvx.data()}, cvy{p.cvy.data()}, cvz{p.cvz.data()};
+    RawView pm{p.mass.data()};
+    Kokkos::parallel_for("mstar_com_kicks", ng, KOKKOS_LAMBDA(int g) {
+        double M = 0, a[3] = {0, 0, 0};
+        for (int q = dof(g); q < dof(g + 1); q++) {
+            const int i = di(q);
+            M += pm(i); a[0] += pm(i) * pax(i); a[1] += pm(i) * pay(i); a[2] += pm(i) * paz(i);
+        }
+        if (!(M > 0)) return;
+        for (int c = 0; c < 3; c++) a[c] /= M;
+        for (int q = dof(g); q < dof(g + 1); q++) {
+            const int i = di(q);
+            kahan_add(pvx(i), cvx(i), (a[0] - pax(i)) * dt);
+            kahan_add(pvy(i), cvy(i), (a[1] - pay(i)) * dt);
+            kahan_add(pvz(i), cvz(i), (a[2] - paz(i)) * dt);
+        }
+    });
+}
+#endif
+
+// Kick velocities using pre-computed accelerations
+void kick_velocities(Particles& p, int start, int count, double dt) {
+    RawView pvx{p.vx.data()}, pvy{p.vy.data()}, pvz{p.vz.data()};
+    RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+    RawView cvx{p.cvx.data()}, cvy{p.cvy.data()}, cvz{p.cvz.data()};
+#ifdef ENABLE_COLLISIONAL
+    // NBODY_CM_TIDE (cm_tide.h, CASES.md C24): unresolved binaries get c.o.m. kicks and the orbit-averaged tide
+    const bool cmt = !use_integer_positions && cm_tide::enabled() && cm_tide::pre(p, start, count, dt);
+#endif
+
+    // Compensated: a plain v += a dt rounds at ~eps|v| per kick and sets the energy floor
+    small_for("kick", count, KOKKOS_LAMBDA(int ii) {
+        int i = start + ii;
+        kahan_add(pvx(i), cvx(i), pax(i) * dt);
+        kahan_add(pvy(i), cvy(i), pay(i) * dt);
+        kahan_add(pvz(i), cvz(i), paz(i) * dt);
+    });
+#ifdef ENABLE_COLLISIONAL
+    if (cmt) cm_tide::post(p, dt);
+    if (g_collisional.mstar_tide) mstar_com_kicks(p, start, count, dt);
+#endif
+}
+
+// =============================================================================
+// Distributed FSI step using scatter-compute-gather
+// All ranks execute identical code; only force computation is distributed
+// Uses fused force+kick kernels to reduce kernel launches and memory traffic
+//
+// tree_prebuilt: if true, g_octree is already built for [start, count) —
+//   skip first tree build (reuse from timestep computation or previous call)
+// global_tree_subset: -1 = build own tree (default), 0 or 1 = use global tree
+//   with subset monopoles (0=slow, 1=fast). No MPI allreduce needed.
+// =============================================================================
+void fsi_step_distributed(DistributedParticles& dp, int start, int count,
+                          double G, double soft2, double dt,
+                          bool forces_valid,
+                          bool tree_prebuilt,
+                          int global_tree_subset) {
+    if (count <= 0) return;
+
+    // Global tree mode: use subset monopoles from the once-built global tree
+    if (global_tree_subset >= 0) {
+        long long self_pairs = (long long)count * count;
+
+        // Step 1: force + kick (dt/6)
+        if (forces_valid) {
+            g_profiler.start();
+            force_err_inject(dp.local, start, count, count);
+            kick_velocities(dp.local, start, count, dt * FSI_KICK);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        } else {
+            g_profiler.start();
+            tree_global_self_acceleration(dp.local, g_octree, global_tree_subset, G, soft2);
+            tree_momentum_correction(dp.local, start, count);
+            g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+            g_profiler.start();
+            force_err_inject(dp.local, start, count, count);
+            kick_velocities(dp.local, start, count, dt * FSI_KICK);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        }
+
+        // H_S (dt/2) then T' drift (dt/2) — Rantala et al. 2023, Algorithm 1 ordering
+        g_profiler.start();
+#ifdef ENABLE_COLLISIONAL
+        if (dp.local.collisional && !g_subsystem_mgr.active.empty()) {
+            advance_subsystems_in_range(dp.local, start, count, G, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::SUBSYSTEM_INTEG);
+            g_profiler.start();
+            drift_field_only(dp.local, start, count, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        } else
+#endif
+        {
+            drift(dp.local, start, count, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        }
+
+        // Refresh positions in global tree after drift
+        g_profiler.start();
+        g_octree.refresh_positions(dp.local);
+        g_profiler.stop(StepProfiler::TREE_MAINT);
+
+        // Step 3: force + gradient + kick (2dt/3)
+        g_profiler.start();
+        tree_global_self_acceleration(dp.local, g_octree, global_tree_subset, G, soft2);
+        tree_momentum_correction(dp.local, start, count);
+        g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+        g_profiler.start();
+        g_octree.compute_dual_cell_accelerations(dp.local);
+        tree_global_self_gradient_correction(dp.local, g_octree, global_tree_subset, G, soft2, dt);
+        tree_momentum_correction(dp.local, start, count);
+        g_profiler.stop(StepProfiler::SELF_GRAD, self_pairs);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_MOD_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+
+        // H_S (dt/2) then T' drift (dt/2) — Rantala et al. 2023, Algorithm 1 ordering
+        g_profiler.start();
+#ifdef ENABLE_COLLISIONAL
+        if (dp.local.collisional && !g_subsystem_mgr.active.empty()) {
+            advance_subsystems_in_range(dp.local, start, count, G, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::SUBSYSTEM_INTEG);
+            g_profiler.start();
+            drift_field_only(dp.local, start, count, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        } else
+#endif
+        {
+            drift(dp.local, start, count, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        }
+
+        // Refresh positions in global tree after drift
+        g_profiler.start();
+        g_octree.refresh_positions(dp.local);
+        g_profiler.stop(StepProfiler::TREE_MAINT);
+
+        // Step 5: force + kick (dt/6)
+        g_profiler.start();
+        tree_global_self_acceleration(dp.local, g_octree, global_tree_subset, G, soft2);
+        tree_momentum_correction(dp.local, start, count);
+        g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+
+        return;
+    }
+
+    bool tree_mode = use_tree && count >= tree_threshold;
+    long long self_pairs = (long long)count * count;
+
+    // Sync packed positions for vectorized kernel loads
+    g_profiler.start();
+    dp.local.pack_pos_range(start, count);
+    g_profiler.stop(StepProfiler::PACK_DATA);
+
+    // U kick (dt/6) - force then kick (separate, matching FROST)
+    if (forces_valid) {
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else if (tree_mode) {
+        g_profiler.start();
+        if (!tree_prebuilt) {
+            g_octree.n_leaf = tree_n_leaf;
+            g_octree.grad_dipole = tree_grad_dipole;
+            g_octree.n_group = tree_n_group;
+            g_octree.build(dp.local, start, count, tree_theta);
+            tree_prebuilt = true;
+        }
+        int my_g_off, my_g_cnt;
+        get_tree_group_range(g_octree, my_g_off, my_g_cnt);
+        zero_accelerations(dp.local, start, count);
+        tree_self_acceleration(dp.local, g_octree, start, count, G, soft2, my_g_off, my_g_cnt);
+        dp.allreduce_accelerations_subset(start, count);
+        tree_momentum_correction(dp.local, start, count);
+        g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else {
+        g_profiler.start();
+        self_acceleration_distributed(dp, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // H_S (dt/2) then T' drift (dt/2) — Rantala et al. 2023, Algorithm 1 ordering
+    g_profiler.start();
+#ifdef ENABLE_COLLISIONAL
+    if (dp.local.collisional && !g_subsystem_mgr.active.empty()) {
+        advance_subsystems_in_range(dp.local, start, count, G, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::SUBSYSTEM_INTEG);
+        g_profiler.start();
+        drift_field_only(dp.local, start, count, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else
+#endif
+    {
+        drift(dp.local, start, count, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // Re-sync packed positions after drift
+    g_profiler.start();
+    dp.local.pack_pos_range(start, count);
+    g_profiler.stop(StepProfiler::PACK_DATA);
+
+    // U-tilde kick (2dt/3) with gradient correction
+    if (tree_mode) {
+        // Tree mode: force + gradient correction + kick
+        // Refresh positions (O(N)) instead of rebuilding tree (O(N log N))
+        g_profiler.start();
+        if (!tree_prebuilt) {
+            g_octree.n_leaf = tree_n_leaf;
+            g_octree.grad_dipole = tree_grad_dipole;
+            g_octree.n_group = tree_n_group;
+            g_octree.build(dp.local, start, count, tree_theta);
+            tree_prebuilt = true;
+        } else {
+            g_octree.refresh_positions(dp.local);
+        }
+        int my_g_off, my_g_cnt;
+        get_tree_group_range(g_octree, my_g_off, my_g_cnt);
+        zero_accelerations(dp.local, start, count);
+        tree_self_acceleration(dp.local, g_octree, start, count, G, soft2, my_g_off, my_g_cnt);
+        dp.allreduce_accelerations_subset(start, count);
+        tree_momentum_correction(dp.local, start, count);
+        g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+        // Gradient correction via tree: all ranks compute (not distributed)
+        // Forces must be correct (allreduced) before gradient computation
+        g_profiler.start();
+        g_octree.compute_cell_accelerations(dp.local);
+        tree_self_gradient_correction(dp.local, g_octree, G, soft2, dt);
+        tree_momentum_correction(dp.local, start, count);
+        g_profiler.stop(StepProfiler::SELF_GRAD, self_pairs);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_MOD_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else {
+        // Separate: force → allgather → gradient correction → allgather → kick
+        g_profiler.start();
+        self_acceleration_distributed(dp, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+        g_profiler.start();
+        self_gradient_correction_distributed(dp, start, count, G, soft2, dt);
+        g_profiler.stop(StepProfiler::SELF_GRAD, self_pairs);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_MOD_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // H_S (dt/2) then T' drift (dt/2) — Rantala et al. 2023, Algorithm 1 ordering
+    g_profiler.start();
+#ifdef ENABLE_COLLISIONAL
+    if (dp.local.collisional && !g_subsystem_mgr.active.empty()) {
+        advance_subsystems_in_range(dp.local, start, count, G, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::SUBSYSTEM_INTEG);
+        g_profiler.start();
+        drift_field_only(dp.local, start, count, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else
+#endif
+    {
+        drift(dp.local, start, count, dt * FSI_DRIFT);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // Re-sync packed positions after drift
+    g_profiler.start();
+    dp.local.pack_pos_range(start, count);
+    g_profiler.stop(StepProfiler::PACK_DATA);
+
+    // U kick (dt/6) - force then kick
+    if (tree_mode) {
+        g_profiler.start();
+        g_octree.refresh_positions(dp.local);
+        int my_g_off, my_g_cnt;
+        get_tree_group_range(g_octree, my_g_off, my_g_cnt);
+        zero_accelerations(dp.local, start, count);
+        tree_self_acceleration(dp.local, g_octree, start, count, G, soft2, my_g_off, my_g_cnt);
+        dp.allreduce_accelerations_subset(start, count);
+        tree_momentum_correction(dp.local, start, count);
+        g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else {
+        g_profiler.start();
+        self_acceleration_distributed(dp, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE, self_pairs);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+}

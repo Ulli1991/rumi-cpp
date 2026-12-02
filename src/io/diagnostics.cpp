@@ -40,6 +40,7 @@ bool subsys_err_first(const std::vector<int>& pids) {
     return ++g_err_n[sorted_pids(pids)] == 1;
 }
 bool subsys_advance_count(const std::vector<int>& pids, double dt, double a, double e, int type) {
+#ifdef ENABLE_COLLISIONAL
     if (g_collisional.subsys_advance_limit <= 0) return false;
     if (g_adv_step != g_step_in_progress) { g_adv_n.clear(); g_adv_step = g_step_in_progress; }
     const long long n = ++g_adv_n[sorted_pids(pids)];
@@ -49,6 +50,10 @@ bool subsys_advance_count(const std::vector<int>& pids, double dt, double a, dou
                 "last dt %.3e Myr, a %.4e pc, e %.6f: stopping\n", g_step_in_progress, type, ps.c_str(), n,
                 (long long)g_collisional.subsys_advance_limit, dt * TIME_UNIT_MYR, a, e);
     return true;
+#else
+    (void)pids; (void)dt; (void)a; (void)e; (void)type; (void)g_adv_step; (void)g_adv_n;
+    return false;
+#endif
 }
 
 // ==========================================================================
