@@ -3,7 +3,7 @@
 
 Follows LUNA/src/luna/utils/figstyle.py:
 - Full 4-sided axes box, inward major/minor ticks, subtle solid 0.80 major grid, no panel suptitles.
-- Generous figsize=(19.2, 5.2) with legends placed strictly in open canvas regions (or above the panel) so zero curves
+- Generous figsize=(3 * FIGSIZE[0], FIGSIZE[1]) with legends placed strictly in open canvas regions (or above the panel) so zero curves
   or markers ever touch a legend or label.
 - Optional --replot-from-cache re-renders all three figures in <2 s without re-running nbody-kokkos.
 
@@ -23,71 +23,43 @@ from pathlib import Path
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
+from matplotlib.path import Path as MplPath
 import numpy as np
 
-REPO = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO = SCRIPT_DIR.parent
+sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(REPO / "tests"))
+from figstyle import FIGSIZE, apply_style, decorate as _decorate_luna  # noqa: E402
 import run_case as rc  # noqa: E402
-
-_GRID = dict(color="0.80", linewidth=0.6, linestyle="-", alpha=0.7)
-
-
-def apply_style():
-    """Set global rcParams matching LUNA / luna-cpp paper figure style."""
-    mpl.rcParams.update({
-        "figure.figsize": (19.2, 5.2),
-        "figure.dpi": 140,
-        "savefig.dpi": 200,
-        "savefig.bbox": "tight",
-        "font.size": 12.5,
-        "axes.titlesize": 13,
-        "axes.labelsize": 13.5,
-        "xtick.labelsize": 11.5,
-        "ytick.labelsize": 11.5,
-        "xtick.direction": "in",
-        "ytick.direction": "in",
-        "xtick.top": True,
-        "xtick.bottom": True,
-        "ytick.left": True,
-        "ytick.right": True,
-        "xtick.minor.visible": True,
-        "ytick.minor.visible": True,
-        "xtick.major.size": 6.0,
-        "ytick.major.size": 6.0,
-        "xtick.minor.size": 3.0,
-        "ytick.minor.size": 3.0,
-        "xtick.major.width": 1.0,
-        "ytick.major.width": 1.0,
-        "xtick.minor.width": 0.7,
-        "ytick.minor.width": 0.7,
-        "axes.grid": True,
-        "axes.grid.which": "major",
-        "axes.axisbelow": True,
-        "grid.color": _GRID["color"],
-        "grid.linewidth": _GRID["linewidth"],
-        "grid.linestyle": _GRID["linestyle"],
-        "grid.alpha": _GRID["alpha"],
-        "legend.frameon": False,
-        "legend.fontsize": 11.0,
-        "legend.handlelength": 1.8,
-        "legend.labelspacing": 0.35,
-        "axes.linewidth": 1.1,
-        "lines.linewidth": 1.9,
-    })
 
 
 def decorate(ax, right_ticks=True):
-    """Apply LUNA tick and grid style to an axes."""
-    ax.tick_params(which="both", direction="in", top=True, bottom=True, left=True, right=right_ticks)
-    ax.minorticks_on()
-    ax.grid(True, which="major", color=_GRID["color"], linewidth=_GRID["linewidth"],
-            linestyle=_GRID["linestyle"], alpha=_GRID["alpha"])
-    ax.set_axisbelow(True)
+    """Apply verbatim LUNA figstyle.decorate(ax), keeping twin-axis right ticks controllable."""
+    _decorate_luna(ax)
+    if not right_ticks:
+        ax.tick_params(which="both", right=False)
+
+
+def assert_no_overlaps(fig, name: str):
+    """Automated pixel-bbox intersection gate (same method as luna-cpp/scripts/make_figures.py)."""
+    fig.canvas.draw()
+    legends = [("legend", leg.get_window_extent()) for leg in [ax.get_legend() for ax in fig.axes] + fig.legends if leg]
+    paths = []
+    for ax in fig.axes:
+        for ln in ax.get_lines():
+            xy = ln.get_transform().transform(np.ma.filled(np.ma.array(ln.get_xydata(), dtype=float), np.nan))
+            xy = xy[np.isfinite(xy).all(axis=1)]
+            if len(xy) > 1 and ln.get_linestyle() != "None":
+                paths.append((ax.get_window_extent(), MplPath(xy)))
+    bad = [what for what, box in legends if any(area.overlaps(box) and path.intersects_bbox(box, filled=False) for area, path in paths)]
+    if bad:
+        raise RuntimeError(f"{name}: legend overlaps plotted curve(s): {bad}")
 
 
 def panel_tag(ax, letter, x=0.035, y=0.95):
-    """Minimal LUNA-style panel letter ('a', 'b', 'c') — no plot titles."""
-    ax.text(x, y, letter, transform=ax.transAxes, ha="left", va="top", fontsize=13.5, fontweight="bold", color="0.12")
+    """LUNA-style regular-weight parenthesized panel tag (a), (b), (c) — no plot titles."""
+    ax.text(x, y, f"({letter})", transform=ax.transAxes, ha="left", va="top", fontsize=11, bbox=dict(fc="white", ec="none", pad=1.0), zorder=6)
 
 
 def run_cfg(exe: str, cfg: dict, env: dict | None = None, dumps: bool = False):
@@ -266,7 +238,7 @@ def plot_fig1(data: dict, out_dir: Path, metrics: dict):
         "planets_floor_max_dL": float(np.max(dl_fl)),
     }
 
-    fig, axes = plt.subplots(1, 3, figsize=(19.2, 5.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, 3, figsize=(3 * FIGSIZE[0], FIGSIZE[1]), constrained_layout=True)
 
     # Panel (a): 4th-order symplectic convergence — expand top ylim so upper-left legend is 100% clear of all curves
     ax = axes[0]
@@ -321,6 +293,7 @@ def plot_fig1(data: dict, out_dir: Path, metrics: dict):
     ax.legend(loc="upper left", bbox_to_anchor=(0.08, 0.97), frameon=False, fontsize=10.8)
 
     out_path = out_dir / "showcase_symplectic_hhs.png"
+    assert_no_overlaps(fig, out_path.name)
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
     print(f"      wrote {out_path}")
@@ -401,7 +374,7 @@ def plot_fig2(data: dict, out_dir: Path, metrics: dict):
         "sdar_1600yr_max_dL": float(np.max(dl_sd)),
     }
 
-    fig, axes = plt.subplots(1, 3, figsize=(19.2, 5.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, 3, figsize=(3 * FIGSIZE[0], FIGSIZE[1]), constrained_layout=True)
 
     # Panel (a): ZLK eccentricity & inclination cycles — add generous headroom above 10^-1 for legend & tag (zero overlap!)
     ax = axes[0]
@@ -461,6 +434,7 @@ def plot_fig2(data: dict, out_dir: Path, metrics: dict):
     ax.legend(loc="lower right", bbox_to_anchor=(0.98, 0.04), frameon=False, fontsize=10.8)
 
     out_path = out_dir / "showcase_kozai_sdar.png"
+    assert_no_overlaps(fig, out_path.name)
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
     print(f"      wrote {out_path}")
@@ -561,7 +535,7 @@ def plot_fig3(data: dict, out_dir: Path, metrics: dict):
         "cluster_mergers_max_dP_kms": float(np.max(dp_m)),
     }
 
-    fig, axes = plt.subplots(1, 3, figsize=(19.2, 5.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, 3, figsize=(3 * FIGSIZE[0], FIGSIZE[1]), constrained_layout=True)
 
     # Panel (a): Spin-orbit precession vs 1.5PN analytic rate — x in Myr*10^3 -> use milliyr [10^-3 yr] so ticks are 0, 1, 2, 3, 4!
     ax = axes[0]
@@ -629,6 +603,7 @@ def plot_fig3(data: dict, out_dir: Path, metrics: dict):
               frameon=False, fontsize=10.8)
 
     out_path = out_dir / "showcase_pn_mergers.png"
+    assert_no_overlaps(fig, out_path.name)
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
     print(f"      wrote {out_path}")

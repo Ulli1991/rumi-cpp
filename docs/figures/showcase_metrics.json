@@ -4,8 +4,8 @@
     "planets_fsi_slope": 4.23,
     "kepler_e09_eta008_max_dE": 5.784292e-12,
     "planets_floor_max_dE": 1.137333e-13,
-    "planets_floor_max_dP_kms": 5.268917e-18,
-    "planets_floor_max_dL": 2.282669e-15
+    "planets_floor_max_dP_kms": 5.478359e-18,
+    "planets_floor_max_dL": 2.075154e-15
   },
   "kozai_sdar": {
     "gbs_plain_50yr": 2114294,
@@ -26,8 +26,8 @@
     "bh_merger_chi_rem": 0.6296,
     "bh_merger_m_rem_msun": 19.7265,
     "cluster_mergers_count": 78,
-    "cluster_mergers_max_dE": 8.928686e-16,
-    "cluster_mergers_max_dL": 1.393076e-14,
-    "cluster_mergers_max_dP_kms": 1.456053e-14
+    "cluster_mergers_max_dE": 1.020421e-15,
+    "cluster_mergers_max_dL": 3.747571e-14,
+    "cluster_mergers_max_dP_kms": 1.415049e-14
   }
 }
