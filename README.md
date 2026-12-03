@@ -141,6 +141,7 @@ Key properties of the coupled interface (full details in [docs/LIBRARY.md](docs/
 
 ## Documentation map
 
+- [docs/CLAIMS.md](docs/CLAIMS.md) — Claim-by-claim verification matrix mapping every capability in `README.md` to its CTest gate (`file:line`) and caveats.
 - [docs/CONFIG.md](docs/CONFIG.md) — Complete auto-verified reference for all 165 `config.txt` parameters.
 - [docs/LIBRARY.md](docs/LIBRARY.md) — Host-code coupling API (`rumi_lib.h`, API v3), GIZMO build instructions and GPU rank binding.
 - [docs/MSTAR.md](docs/MSTAR.md) — Optional Kokkos GPU MSTAR subsystem module (`extern/mstar`, $N > 8$ groups and IMBH cusps).
