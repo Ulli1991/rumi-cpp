@@ -1,0 +1,79 @@
+# ===========================================================================
+# Viper MI300A Campaign 1: N = 32,768 Young Massive Cluster + 50% Binaries
+# - Plummer sphere with Kroupa IMF evolved to 3.5 Myr (Z = 0.002 = 0.1 Z_sun)
+# - 50% primordial binaries (flat-q pairing above 5 Msun, Rantala+2023 App. A)
+# - Live runtime SSE: Vink hot-star/WR winds, Fryer (2012) delayed remnants,
+#   strong PPISN, ECSN, and fallback-modulated Hobbs (2005) natal kicks
+# - Full 1PN-3.5PN + BH spin-orbit/spin-spin/quadrupole couplings (PN_ORDER = 63)
+# - Logarithmic halo galactic tidal field (R_gal = 8 kpc, V_c = 220 km/s)
+#   with 2 r_J Jacobi-radius escaper removal
+# ===========================================================================
+
+# ---- Run ----
+TEST_CASE = plummer
+TOTAL_TIME_MYR = 10.0
+DT_MAX_MYR = 1.0e-3
+PRESET = production
+
+# ---- Star cluster (Plummer sphere; initial_conditions.cpp) ----
+PLUMMER_N = 32768
+PLUMMER_M_TOTAL = 1.92e4
+PLUMMER_R_HALF = 0.8
+PLUMMER_MASS_DIST = kroupa_evolved
+PLUMMER_AGE_GYR = 0.0035
+PLUMMER_METALLICITY = 0.002
+PLUMMER_SEED = 42
+REMOVE_BH = false
+
+# ---- Primordial binaries ----
+BINARY_FRAC = 0.50
+BINARY_POP = flatq_massive
+BINARY_A_MIN_AU = 0.05
+BINARY_A_MAX_AU = 100.0
+R_BREAK_AU = 500.0
+
+# ---- IMBH binary ----
+ADD_IMBH = false
+
+# ---- Physics & subsystems ----
+COLLISIONAL = true
+PN_ORDER = 63
+MSTAR_THRESHOLD = 9
+MSTAR_TIDAL_JOIN = true
+
+# ---- Stellar evolution (live runtime SSE) ----
+SSE_ENABLED = true
+SSE_METALLICITY = 0.002
+SSE_WIND_MODEL = VINK
+SSE_REMNANT_MODEL = FRYER_DELAYED
+SSE_PPISN_MODEL = STRONG
+SSE_ECSN_MODEL = ON
+SSE_MXNS = 2.5
+SSE_FLBV = 1.5
+SSE_NATAL_KICKS = hobbs
+
+# ---- Collisions and mergers ----
+COLL_MASS_LOSS_C = 0.3
+TDE_ACCRETION_FRACTION = 0.5
+BH_MERGE_RADIUS = total
+GW_CENSUS_TGW_MYR = 13800
+
+# ---- Galactic tidal field & Jacobi escapers ----
+TIDAL_FIELD = loghalo
+GALAXY_R_PC = 8000.0
+GALAXY_VC_KMS = 220.0
+GALAXY_RC_PC = 0.0
+GALAXY_MASS_MSUN = 0.0
+R_ESCAPE_RJ = 2.0
+
+# ---- Output & clean HDF5 restarts ----
+PRINT_INTERVAL = 10
+PROFILING = on
+RESTART_INTERVAL = 100
+WALLTIME_LIMIT = 23.5
+RESTART_DIR = restarts
+RESTART_FILE = auto
+RESTART_KEEP = 3
+SNAPSHOT_INTERVAL = 50
+SNAPSHOT_DIR = snapshots
+CLUSTER_DIAG_INTERVAL = 10
