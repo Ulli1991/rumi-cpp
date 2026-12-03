@@ -8,21 +8,25 @@ BSD 3-Clause for the core (`LICENSE`); builds configured with `-DENABLE_MSTAR=ON
 
 ---
 
-## Few-body & cluster verification showcase
+## Few-body verification
 
-All three figures below are generated directly from the `nbody-kokkos` binary on built-in test problems in ~3 minutes on a laptop (`python3 scripts/make_showcase_figures.py <build>/nbody-kokkos`; exact metrics in `docs/figures/showcase_metrics.json`).
+Generated directly from `nbody-kokkos` against analytical and SHA-256-locked reference solutions (`python3 scripts/make_showcase_figures.py <build>/nbody-kokkos`; exact metrics in `docs/figures/showcase_metrics.json`).
+
+![Reference 3-body choreography, chaotic scattering, and octupole EKL flip](docs/figures/showcase_fewbody_reference.png)
+
+Chenciner–Montgomery figure-8 choreography over $3T$ against DOP853 (`max|dx| = 6.1e-9`, `|dE/E0| = 6.2e-14`), Burrau (3, 4, 5) Pythagorean chaotic 3-body encounter through $r_{\min} = 4.2\times 10^{-4}$ against MSTAR (`t = 20`), and Naoz+ octupole EKL prograde-to-retrograde inclination flip across $90^\circ$ (`1 - e_in` reaching $4.3\times 10^{-5}$).
 
 ![4th-order HHS-FSI symplectic convergence and Outer Solar System](docs/figures/showcase_symplectic_hhs.png)
 
-<sub><b>Figure 1 — Symplectic 4th-order HHS-FSI integration.</b> (a) Maximum relative energy error vs timestep parameter $\eta$ over $10^3$ orbits of an $e = 0.9$ binary (`frost4_e09`) and the Outer Solar System (`planets_hhs`, `planets_fsi`), matching/exceeding $\mathcal{O}(\eta^4)$. (b) Barycentric Outer Solar System orbits over 2,000 yr (~12 Neptune / 169 Jupiter orbits) with adaptive HHS-FSI. (c) Bounded symplectic energy oscillation without secular drift ($\eta = 0.016$), reaching $|\Delta E / E_0| \le 1.1\times 10^{-13}$ and $|\Delta \mathbf{L} / \mathbf{L}_0| \le 2.1\times 10^{-15}$ at $\eta = 0.004$ with 64-bit integer positions and Kahan accumulation (`floor_planets`).</sub>
+4th-order $\mathcal{O}(\eta^4)$ convergence on an $e = 0.9$ binary ($10^3$ orbits) and the Outer Solar System (`Flat FSI` slope `4.00`), $2{,}000\text{ yr}$ barycentric planetary orbits, and bounded symplectic conservation down to the FP64 + `int64` + Kahan floor (`|dE/E0| <= 2.0e-13`, `|dL/L0| <= 4.2e-15`).
 
 ![Wang+2020 ZLK hierarchical triple with SDAR slow-down](docs/figures/showcase_kozai_sdar.png)
 
-<sub><b>Figure 2 — Regularised hierarchical triple & SDAR slow-down.</b> Wang, Nitadori & Makino (2020) Table 1 Von Zeipel–Lidov–Kozai (ZLK) triple ($0.9 + 0.1\,M_\odot$ at $a_{\mathrm{in}} = 0.02\text{ AU}$, $e_{\mathrm{in},0} = 0.9$; $2\,M_\odot$ tertiary at $a_{\mathrm{out}} = 20\text{ AU}$, $e_{\mathrm{out}} = 0.99$, $i_0 = 80.2^\circ$). (a) Over 1,600 yr ($3.7\times 10^5$ inner orbits, $>2$ ZLK cycles), the inner binary reaches $e_{\mathrm{in}}^{\max} = 0.9964$; open circles show plain LogH ($\kappa = 1$) overlaying SDAR ($\kappa \lesssim 52$). (b) Cumulative GBS extrapolation steps: SDAR cuts GBS work by $13.5\times$ across the 50 yr apocentre benchmark ($156\text{k}$ vs $2.11\text{M}$ steps, $\max|\Delta e_{\mathrm{in}}| = 2.0\times 10^{-6}$) and $13.2\times$ over the 220 yr ZLK descent ($0.93\text{M}$ vs $12.24\text{M}$ steps). (c) Global energy (with slow-down work booked in $E_{\mathrm{sd}}$) and angular momentum ($|\Delta \mathbf{L}/\mathbf{L}_0| \le 5.7\times 10^{-10}$).</sub>
+Wang, Nitadori & Makino (2020) eccentric hierarchical triple ($e_{\mathrm{out}} = 0.99$, $3.7\times 10^5$ inner orbits over $1{,}600\text{ yr}$): outer-pericentre ZLK steps to $e_{\mathrm{in}}^{\max} = 0.9964$, cumulative GBS extrapolation work reduced vs plain LogH (`kappa <= 52`), and global conservation with slow-down energy booked in `E_sd`.
 
-![Relativistic spin precession, 3.5PN BH-BH inspiral, and multi-level cluster mergers](docs/figures/showcase_pn_mergers.png)
+![Relativistic spin precession, 3.5PN BH-BH inspiral, and Peters circularisation](docs/figures/showcase_pn_mergers.png)
 
-<sub><b>Figure 3 — Post-Newtonian compact binaries & in-recursion cluster mergers.</b> (a) $500 + 500\,M_\odot$ spinning BH binary (`spin_precession`, `spin_j`): cumulative spin precession $\phi_{\mathbf{S}_1}(t)$ matches the analytical 1.5PN Kidder (1995) rate to $5.6\times 10^{-3}$, with spin norm drift $5.3\times 10^{-16}$ and total $\mathbf{J} = \mathbf{L}_{\mathrm{N}} + \mathbf{L}_{\mathrm{SO}} + \mathbf{S}_1 + \mathbf{S}_2$ conserved to $7.0\times 10^{-7}$. (b) Eccentric $10 + 10\,M_\odot$ BH binary with full 1–3.5PN (`PN_ORDER = 31`): gravitational-wave radiation reaction shrinks both semi-major axis $a/R_S$ and eccentricity $e$ until pericentre crosses the $10\,R_S$ merger threshold, forming a remnant of $M_{\mathrm{rem}} = 19.73\,M_\odot$ and $|\chi_{\mathrm{rem}}| = 0.630$ (`gw_events.dat`). (c) 400-star Kroupa cluster with 50% tight binaries (`mergers_gpu_path`): 78 stellar mergers occur across HHS recursion depths 0–10 while booked global energy and angular momentum stay at machine precision ($|\Delta E/E_0| \le 1.0\times 10^{-15}$, $|\Delta \mathbf{L}/\mathbf{L}_0| \le 3.8\times 10^{-14}$).</sub>
+1.5PN Kidder (1995) spin-orbit precession of a $500 + 500\,M_\odot$ spinning BH binary, full 1–3.5PN eccentric $10 + 10\,M_\odot$ BH-BH inspiral waveform $r(t)/R_S$ to merger at $10\,R_S$ ($M_{\mathrm{rem}} = 19.73\,M_\odot$, $|\chi_{\mathrm{rem}}| = 0.630$), and gravitational-wave circularisation $e(a/R_S)$ matching Peters (1964).
 
 ---
 
@@ -45,7 +49,7 @@ Following LUNA's convention, **validated** means asserted by an automated CTest 
 | **Single-star evolution, natal kicks, TDEs & 7-channel energy ledger** (`sse.cpp`, `runtime_sse.cpp`, `mergers.cpp`) | Hurley+2000 + VMS winds (`sse_vms_unit`), Fryer 2012 rapid/delayed remnants & ECSN/PPISN (`natal_kicks_*`, `fryer_rapid_gap`), TDEs (`coll_tde_*`), multi-level mergers (`mergers_gpu_path`), ledger conservation (`sse_books`, `tidal_energy_books`) | **validated** (unit & ledger identities) / **regression pin** (ensembles) |
 | **HDF5 restarts & LUNA-compatible snapshots** (`src/io/restart.cpp`, `snapshot.cpp`) | Bit-identical continuation across all collisional/PN/SDAR/MPI modes (`restart_*`); Gadget/LUNA HDF5 snapshot round-trip (`snapshot_roundtrip`, `luna_reader`) | **validated** (bitwise) |
 | **Adversarial & cluster stall case register** (`docs/CASES.md` C1–C31) | 30+ real 20k–200k cluster cut-outs and adversarial 3/4-body corners replayed in CTest (`c19_*`, `c21_*`, `c24_*`, `adv_kozai_triple`, `cmtide_*`) | **regression pin** |
-| **Spherical-harmonics Fast Multipole Method (`USE_FMM`, `src/gravity/fmm.cpp`)** | Spectral $p$- & $\theta$-convergence, round-off momentum conservation, and $\mathcal{O}(\Delta t^4)$ Chin/Rowlands FSI integration with unsoftened & cubic-spline near fields (`fmm_unit`, `fmm_fsi`; single-rank collisionless `INTEGRATOR = fsi`) | **validated** (collisionless FSI) |
+| **Spherical-harmonics Fast Multipole Method (`USE_FMM`, `src/gravity/fmm.cpp`)** | Spectral $p$- & $\theta$-convergence, round-off momentum conservation, and $\mathcal{O}(\Delta t^4)$ Chin (2005) FSI scaling down to the $\epsilon_{\mathrm{FMM}}(\theta, p)$ multipole/MAC floor (`fmm_unit`, `fmm_fsi`; non-symplectic across CoM curl & tree switches — see [docs/FMM_FSI_MATH.md](docs/FMM_FSI_MATH.md)) | **experimental** |
 | **External MSTAR continuous tide (`NBODY_MSTAR_TIDE`)** | Embedded-group tide (`mstar_imbh_cusp_tide`); off by default in collisional cluster runs (see [docs/LIT_AUDIT_LARGE_N.md](docs/LIT_AUDIT_LARGE_N.md)) | **experimental** |
 
 ---
@@ -149,7 +153,7 @@ Key properties of the coupled interface (full details in [docs/LIBRARY.md](docs/
 - [docs/ENZYME.md](docs/ENZYME.md) — Enzyme LLVM-18 automatic-differentiation tests for symplecticity ($M^T J M = J$) and force/energy consistency.
 - [docs/CASES.md](docs/CASES.md) — Register of 31 cluster stall/conservation cases, root causes, fixes and ledger replay workflow (`scripts/replay_ledger.py`).
 - [docs/ADVERSARY.md](docs/ADVERSARY.md) — Automated adversarial few-body search for conservation and runtime corners.
-- [docs/PAIRWISE_SPLITTING.md](docs/PAIRWISE_SPLITTING.md) & [docs/LIT_AUDIT_LARGE_N.md](docs/LIT_AUDIT_LARGE_N.md) — Architecture and literature audit for scaling collisional $N$-body to $N = 10^6\text{–}10^7$.
+- [docs/PAIRWISE_SPLITTING.md](docs/PAIRWISE_SPLITTING.md), [docs/FMM_FSI_MATH.md](docs/FMM_FSI_MATH.md) & [docs/LIT_AUDIT_LARGE_N.md](docs/LIT_AUDIT_LARGE_N.md) — Architecture, 4th-order FMM/FSI mathematical analysis, and literature audit for scaling collisional $N$-body to $N = 10^6\text{–}10^7$.
 
 ### Method references
 

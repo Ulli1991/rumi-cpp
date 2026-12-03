@@ -1,33 +1,32 @@
 {
+  "fewbody_reference": {
+    "figure8_3T_max_dx": 6.135719464399256e-09,
+    "figure8_3T_max_dE": 6.244854685577995e-14,
+    "pythagorean_t20_max_dx": 1.0629093916136867e-07,
+    "pythagorean_t20_max_dE": 6.210123321520159e-09,
+    "octupole_ekl_max_i_deg": 173.78,
+    "octupole_ekl_min_1_minus_e": 4.2901268391126735e-05,
+    "octupole_ekl_max_dE": 7.965432300896615e-05
+  },
   "symplectic": {
-    "kepler_e09_slope": 6.52,
-    "planets_fsi_slope": 4.23,
-    "kepler_e09_eta008_max_dE": 5.784292e-12,
-    "planets_floor_max_dE": 1.137333e-13,
-    "planets_floor_max_dP_kms": 5.478359e-18,
-    "planets_floor_max_dL": 2.075154e-15
+    "kepler_e09_slope": 5.84,
+    "planets_fsi_slope": 4.0,
+    "planets_floor_2000yr_max_dE": 2.001131e-13,
+    "planets_floor_2000yr_max_dL": 4.150308e-15
   },
   "kozai_sdar": {
-    "gbs_plain_50yr": 2114294,
-    "gbs_sdar_50yr": 156165,
-    "gbs_reduction_apocentre_50yr": 13.5,
-    "gbs_plain_220yr": 12244624,
-    "gbs_sdar_220yr": 929720,
-    "gbs_reduction_220yr": 13.2,
+    "gbs_plain": 13540816,
+    "gbs_sdar": 1631889,
+    "gbs_reduction": 8.3,
     "max_e_in_sdar": 0.996358,
-    "max_abs_de_in_50yr": 2.0000000000575113e-06,
-    "sdar_1600yr_max_dE": 2.795281e-05,
-    "sdar_1600yr_max_dL": 5.702264e-10
+    "sdar_1600yr_max_dE": 2.723443e-05,
+    "sdar_1600yr_max_dL": 6.934665e-10
   },
-  "pn_mergers": {
+  "pn_relativistic": {
     "spin_precession_rel_err": 0.00556,
     "spin_norm_drift": 5.274e-16,
     "spin_total_J_drift": 7.015e-07,
-    "bh_merger_chi_rem": 0.6296,
     "bh_merger_m_rem_msun": 19.7265,
-    "cluster_mergers_count": 78,
-    "cluster_mergers_max_dE": 1.020421e-15,
-    "cluster_mergers_max_dL": 3.747571e-14,
-    "cluster_mergers_max_dP_kms": 1.415049e-14
+    "bh_merger_chi_rem": 0.6296
   }
 }

@@ -107,7 +107,7 @@ def verify_manifest_nbody(ref_root: Path) -> bool:
     return ok
 
 
-def run_nbody_ic(exe: str, m, x0, v0, t_end: float, n_steps: int, print_every: int, extra_cfg: dict):
+def run_nbody_ic(exe: str, m, x0, v0, t_end: float, n_steps: int, print_every: int, extra_cfg: dict, extra_env: dict = None):
     dt = t_end / n_steps
     with tempfile.TemporaryDirectory() as d:
         ic = Path(d, "ic.txt")
@@ -132,13 +132,16 @@ def run_nbody_ic(exe: str, m, x0, v0, t_end: float, n_steps: int, print_every: i
         )
         cfg = {**base_cfg, **extra_cfg}
         Path(d, "config.txt").write_text("".join(f"{k} = {v}\n" for k, v in cfg.items()))
+        run_env = {**os.environ, "NBODY_DUMP": "1", "OMP_NUM_THREADS": "1"}
+        if extra_env:
+            run_env.update(extra_env)
         res = subprocess.run(
             [exe],
             cwd=d,
             capture_output=True,
             text=True,
             timeout=120,
-            env={**os.environ, "NBODY_DUMP": "1", "OMP_NUM_THREADS": "1"},
+            env=run_env,
         )
         if res.returncode != 0:
             raise RuntimeError(f"nbody-kokkos exited {res.returncode}:\n{res.stdout[-1500:]}{res.stderr[-1500:]}")
@@ -163,6 +166,18 @@ def has_collisional_support(exe: str) -> bool:
         r = subprocess.run([exe], cwd=d, capture_output=True, text=True, timeout=30,
                            env={**os.environ, "OMP_NUM_THREADS": "1"})
         return r.returncode == 0
+
+
+def has_mstar_support(exe: str) -> bool:
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "config.txt").write_text(
+            "TEST_CASE = binary_test\nCOLLISIONAL = true\nTOTAL_TIME_MYR = 1e-12\n"
+            "DT_MAX_MYR = 1e-12\nDT_MIN_MYR = 1e-15\nSOFTENING_PC = 0\nSSE_ENABLED = false\n"
+            "PN_ORDER = 0\nPROFILING = false\n"
+        )
+        r = subprocess.run([exe], cwd=d, capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "OMP_NUM_THREADS": "1", "NBODY_MSTAR": "1"})
+        return r.returncode == 0 and "MSTAR: groups of" in r.stdout
 
 
 def cross3(a, b):
@@ -274,6 +289,32 @@ def main() -> int:
     ok &= check("octupole_ekl_flip retrograde flip min(cos i) <= -0.60", min_cos, -0.60)
     ok &= check("octupole_ekl_flip extreme eccentricity 1 - e_max <= 1e-3", 1.0 - max_ecc, 1e-3)
     ok &= check("octupole_ekl_flip max|dE/E0|", de_e, 5e-7)
+
+    # 4. Optional MSTAR subsystem path (ENABLE_MSTAR=ON + NBODY_MSTAR=1, MSTAR_THRESHOLD=3):
+    # verifies mstar_glue.cpp output_time_relative_tolerance & gbs_kmax forwarding and chain accuracy
+    if has_mstar_support(exe):
+        m_env = {"NBODY_MSTAR": "1"}
+        snaps_mf8, de_mf8 = run_nbody_ic(
+            exe, m_f8, x0_f8, v0_f8, t_f8, 12, 12,
+            dict(COLLISIONAL="true", MSTAR_THRESHOLD="3", R_NGB="10", R_NGB_MAX="10", ETA_GBS="1e-13",
+                 PN_ORDER="0", SSE_ENABLED="false", TEST_STELLAR_RADIUS_RSUN="0", R_ESCAPE_RH="0", R_ESCAPE_RJ="0"),
+            extra_env=m_env,
+        )
+        dx_mf8 = max(abs(snaps_mf8[-1][i][2 + k] - xf_f8[3 * i + k]) for i in range(3) for k in range(3))
+        dv_mf8 = max(abs(snaps_mf8[-1][i][5 + k] - vf_f8[3 * i + k]) for i in range(3) for k in range(3))
+        ok &= check("figure8_3T (MSTAR subsystem) max|x - x_ref|", dx_mf8, 1e-9)
+        ok &= check("figure8_3T (MSTAR subsystem) max|v - v_ref|", dv_mf8, 1e-9)
+        ok &= check("figure8_3T (MSTAR subsystem) max|dE/E0|", de_mf8, 1e-11)
+
+        snaps_mp, de_mp = run_nbody_ic(
+            exe, m_p, x0_p, v0_p, pyth["t"][1][-1], 20, 20,
+            dict(COLLISIONAL="true", MSTAR_THRESHOLD="3", R_NGB="20", R_NGB_MAX="20", ETA_GBS="1e-13",
+                 PN_ORDER="0", SSE_ENABLED="false", TEST_STELLAR_RADIUS_RSUN="0", R_ESCAPE_RH="0", R_ESCAPE_RJ="0"),
+            extra_env=m_env,
+        )
+        dx_mp = max(abs(snaps_mp[-1][i][2 + k] - xf_p[3 * i + k]) for i in range(3) for k in range(3))
+        ok &= check("pythagorean_t20 (MSTAR subsystem) max|x - x_ref|", dx_mp, 1e-7)
+        ok &= check("pythagorean_t20 (MSTAR subsystem) max|dE/E0|", de_mp, 1e-9)
 
     return 0 if ok else 1
 

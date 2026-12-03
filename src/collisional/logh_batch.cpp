@@ -815,6 +815,7 @@ static void mstar_integrate_one(SubsystemBatch& batch, int s, double G, double e
         g.c = flags ? c_norm : 0.0;
         g.pn_flags = flags;
         g.tol = eta_gbs;
+        g.kmax = g_collisional.gbs_kmax;
         g.max_steps = max_steps;
         g.device = -1;   // device from mstar_crossover_n() bodies (NBODY_MSTAR_CROSSOVER), host engine below
         if (tide) {      // a = A x about the c.o.m.: normalised A' = A T_scale^2; perturbers normalised

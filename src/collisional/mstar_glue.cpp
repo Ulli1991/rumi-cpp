@@ -29,7 +29,8 @@ bool port_path(MstarGroup& g, bool on_host) {
     M->constants.c = g.c > 0 ? g.c : 1.0;
     opt.PN_flags = g.c > 0 ? g.pn_flags : 0;
     opt.gbs_relative_tolerance = g.tol;
-    opt.gbs_kmax = g.kmax;
+    opt.output_time_relative_tolerance = g.tol < 1e-6 ? std::max(1e-14, g.tol) : 1e-6;
+    opt.gbs_kmax = std::max(4, std::min(16, g.kmax));
     opt.enable_bh_mergers = g.bh_mergers && g.c > 0;
     opt.bh_merger_distance_in_Rs = g.bh_merge_rs;
     opt.enable_bh_merger_kicks = g.bh_kicks;
