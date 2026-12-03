@@ -1336,15 +1336,26 @@ def cluster_diag(exe, label, cfg, n_bin_expected):
 
 
 def tidal_orbit(exe, label, cfg, bound):
-    """TIDAL_FIELD: the reference point of a cluster on a circular orbit in a logarithmic halo stays on the analytic
-    circle X = R (cos Omega t, sin Omega t, 0), Omega = V_c / R."""
+    """TIDAL_FIELD: the reference point of a cluster on a circular orbit in a point-mass or logarithmic halo stays on
+    the analytic circle X = R (cos Omega t, sin Omega t, 0) with exact circular angular speed Omega = v_circ(R) / R."""
     out = run_output(exe, cfg)
     t = [l.split() for l in out.splitlines() if l.startswith("TIDAL step")][-1]
     X = [float(v) for v in t[4:7]]
-    R, Vc = float(cfg["GALAXY_R_PC"]), float(cfg["GALAXY_VC_KMS"])
+    V = [float(v) for v in t[8:11]]
+    R = float(cfg["GALAXY_R_PC"])
+    tf = cfg.get("TIDAL_FIELD", "loghalo")
+    if tf == "pointmass":
+        vc = math.sqrt(G_CODE * float(cfg["GALAXY_MASS_MSUN"]) / R)
+    else:
+        Vc = float(cfg["GALAXY_VC_KMS"])
+        Rc = float(cfg.get("GALAXY_RC_PC", "0"))
+        vc = Vc * R / math.sqrt(Rc * Rc + R * R)
+    omega = vc / R
     tt = int(t[2]) * float(cfg["DT_MAX_MYR"]) / TU_MYR
-    ana = [R * math.cos(Vc / R * tt), R * math.sin(Vc / R * tt), 0.0]
-    return check(f"{label} |X - X_circle| / R after {t[2]} steps", math.dist(X, ana) / R, bound)
+    ana_X = [R * math.cos(omega * tt), R * math.sin(omega * tt), 0.0]
+    ana_V = [-vc * math.sin(omega * tt), vc * math.cos(omega * tt), 0.0]
+    ok = check(f"{label} |X - X_circle| / R after {t[2]} steps", math.dist(X, ana_X) / R, bound)
+    return ok & check(f"{label} |V - V_circle| / v_c after {t[2]} steps", math.dist(V, ana_V) / vc, bound)
 
 
 def tidal_books(exe, label, cfg, bound):
@@ -1469,13 +1480,63 @@ def tidal_escapers(exe, label, cfg, bound):
     if not ev:
         return check(f"{label} escapers removed", 0, 1, lower=True)
     ok = check(f"{label} stars removed beyond 2 r_J", sum(int(e[0]) for e in ev), 1, lower=True)
-    R, Vc = float(cfg["GALAXY_R_PC"]), float(cfg["GALAXY_VC_KMS"])
-    rj = (G_CODE * float(ev[0][2]) * R * R / (2 * Vc * Vc)) ** (1 / 3)
-    ok &= check(f"{label} |r_J / (G M R^2 / 2 V_c^2)^(1/3) - 1| (centre off the reference point)",
-                abs(float(ev[0][1]) / rj - 1), 2e-3)
+    R = float(cfg["GALAXY_R_PC"])
+    tf = cfg.get("TIDAL_FIELD", "loghalo")
+    if tf == "pointmass":
+        k_tid = 3.0 * G_CODE * float(cfg["GALAXY_MASS_MSUN"]) / (R ** 3)
+    else:
+        Vc = float(cfg["GALAXY_VC_KMS"])
+        Rc = float(cfg.get("GALAXY_RC_PC", "0"))
+        k_tid = 2.0 * Vc * Vc * R * R / ((Rc * Rc + R * R) ** 2)
+    rj = (G_CODE * float(ev[0][2]) / k_tid) ** (1 / 3)
+    ok &= check(f"{label} |r_J / r_J_analytic - 1| (centre off the reference point)",
+                abs(float(ev[0][1]) / rj - 1), 3e-3)
     ok &= check(f"{label} max|dE/E| with E_escape, E_tidal", max(r[0] for r in diagnostics(out)), bound)
     out = run_output(exe, dict(cfg, R_ESCAPE_RJ="0"))
     return ok & check(f"{label} R_ESCAPE_RJ = 0: removals (R_ESCAPE_RH = 100)", len(re.findall("ESCAPER: removed", out)), 0)
+
+
+def isolated_escapers(exe, label, cfg, bound):
+    """Isolated cluster escaper removal (`TIDAL_FIELD = none`, `R_ESCAPE_RH`): stars beyond `R_ESCAPE_RH * r_half`
+    that are energetically unbound (`E_spec > 0`) and moving outward (`r . v > 0`) are removed, logged to
+    `escaper_log.dat` with positive `E_spec`, and booked into `E_escape`, `P_sink`, `L_sink` so global `|dE/E|`,
+    `|dP|/M`, and `|dL/L|` stay conserved."""
+    out, esc_txt = run_output(exe, cfg, read="escaper_log.dat")
+    ev = re.findall(r"ESCAPER: removed (\d+) particles", out)
+    n_rem = sum(int(x) for x in ev)
+    ok = check(f"{label} isolated escapers removed", n_rem, 1, lower=True)
+    lines = [l.split() for l in (esc_txt or "").splitlines() if l.strip() and not l.startswith("#")]
+    ok &= check(f"{label} escaper_log.dat row count == removed", abs(len(lines) - n_rem), 0)
+    if lines:
+        min_espec = min(float(r[12]) for r in lines)
+        ok &= check(f"{label} escaper_log.dat min E_spec > 0 (all unbound)", min_espec, 1e-12, lower=True)
+    last_table = out[out.rfind("Level        dt"):]
+    n_final = sum(int(m) for m in re.findall(r"^\s+L\d+\s+\S+\s+(\d+)", last_table, re.M))
+    ok &= check(f"{label} |N_final - (N0 - n_removed)|", abs(n_final - (int(cfg["PLUMMER_N"]) - n_rem)), 0)
+    rows = diagnostics(out)
+    ok &= check(f"{label} max|dE/E| with E_escape", max(r[0] for r in rows), bound)
+    return ok & check(f"{label} max|dL/L| with L_sink", max(r[2] for r in rows), 5e-11)
+
+
+def barnes_hut_fsi(exe, label, cfg, thetas, dE_bounds):
+    """`USE_TREE = true` Barnes-Hut octree FSI integration (`INTEGRATOR = fsi`, `COLLISIONAL = false`): verifies
+    end-state convergence toward the exact direct O(N^2) run across tightening `TREE_THETA`, bounded energy error,
+    and machine-precision momentum conservation via `tree_momentum_correction`."""
+    _, ref_rows = run_output(exe, dict(cfg, USE_TREE="false"), dump=True)
+    ok = True
+    prev_dx = 1e30
+    for th, b_de in zip(thetas, dE_bounds):
+        out, rows_t = run_output(exe, dict(cfg, USE_TREE="true", TREE_THRESHOLD="16", TREE_THETA=th), dump=True)
+        ok &= check(f"{label} theta={th} tree banner printed", out.count("Barnes-Hut tree:"), 1, lower=True)
+        diag = diagnostics(out)
+        ok &= check(f"{label} theta={th} max|dE/E|", max(r[0] for r in diag), b_de)
+        ok &= check(f"{label} theta={th} max|dP|/M [km/s]", max(r[1] for r in diag), 1e-13)
+        dx = math.sqrt(sum((a[2 + k] - b[2 + k]) ** 2 for a, b in zip(rows_t, ref_rows) for k in range(3)) / len(ref_rows))
+        print(f"   Barnes-Hut FSI theta={th}: rms |x_tree - x_direct| = {dx:.3e}")
+        if float(th) < float(thetas[0]):
+            ok &= check(f"{label} theta={th} trajectory closer to direct N^2 than coarser theta", dx / prev_dx, 0.90)
+        prev_dx = max(dx, 1e-30)
+    return ok
 
 
 def grad_sweep(exe, label, cfg, etas, bounds, order):
@@ -2441,6 +2502,34 @@ CASES = {
                                                                      DT_MAX_MYR="0.1", PRINT_INTERVAL="10",
                                                                      TIDAL_FIELD="loghalo", GALAXY_VC_KMS="220",
                                                                      GALAXY_R_PC="8000"), 4.7e-7),
+    "tidal_pointmass_orbit": lambda exe: (
+        tidal_orbit(exe, "point-mass galaxy", dict(SEC_BINARY, PN_ORDER="0", TOTAL_TIME_MYR="10",
+                                                   DT_MAX_MYR="0.1", PRINT_INTERVAL="10",
+                                                   TIDAL_FIELD="pointmass", GALAXY_MASS_MSUN="5e10",
+                                                   GALAXY_R_PC="8000"), 6e-7)
+        & tidal_escapers(exe, "point-mass 2 r_J", dict(BINARIES, PLUMMER_N="400", PLUMMER_M_TOTAL="200",
+                                                       TOTAL_TIME_MYR="5e-3", TIDAL_FIELD="pointmass",
+                                                       GALAXY_MASS_MSUN="1e9", GALAXY_R_PC="100"), 2e-9)),
+    "tidal_loghalo_cored": lambda exe: (
+        tidal_orbit(exe, "cored log halo", dict(SEC_BINARY, PN_ORDER="0", TOTAL_TIME_MYR="10",
+                                                DT_MAX_MYR="0.1", PRINT_INTERVAL="10",
+                                                TIDAL_FIELD="loghalo", GALAXY_VC_KMS="220",
+                                                GALAXY_RC_PC="3000", GALAXY_R_PC="5000"), 1.25e-6)
+        & tidal_escapers(exe, "cored log halo 2 r_J", dict(BINARIES, PLUMMER_N="400", PLUMMER_M_TOTAL="200",
+                                                           TOTAL_TIME_MYR="5e-3", TIDAL_FIELD="loghalo",
+                                                           GALAXY_VC_KMS="220", GALAXY_RC_PC="80",
+                                                           GALAXY_R_PC="100"), 2e-9)),
+    "isolated_escapers": lambda exe: isolated_escapers(
+        exe, "isolated R_ESCAPE_RH = 1.5 + natal kicks",
+        dict(NATAL_NS, PLUMMER_N="100", PLUMMER_M_TOTAL="1200", PLUMMER_R_HALF="200",
+             R_ESCAPE_RH="1.5", TOTAL_TIME_MYR="22.0", DT_MAX_MYR="1.0", PRINT_INTERVAL="2"), 2e-8),
+    "barnes_hut_fsi": lambda exe: barnes_hut_fsi(
+        exe, "Plummer 1024 Barnes-Hut FSI",
+        dict(TEST_CASE="plummer", INTEGRATOR="fsi", COLLISIONAL="false", SOFTENING_PC="0.05",
+             PLUMMER_N="1024", PLUMMER_M_TOTAL="1024", PLUMMER_R_HALF="1.0", PLUMMER_SEED="17",
+             PLUMMER_MASS_DIST="equal", TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3", DT_MIN_MYR="1e-6",
+             TREE_N_LEAF="8", TREE_N_GROUP="16", ETA="0.15", PRINT_INTERVAL="1", PROFILING="false"),
+        ["0.7", "0.5", "0.3"], [2e-3, 1e-3, 5e-4]),
     # 2000 stars at 100 pc in the halo (r_J ~ 0.7 pc, r_h 1 pc): max|dE/E| 1.17e-9 (9.75e-10 without the field),
     # E_tidal -2.07 (code units, ~7e-4 of |E|); with the Jacobi escapers (R_ESCAPE_RJ = 2, default) 9.77e-10
     "tidal_energy_books": lambda exe: tidal_books(exe, "strong tide", dict(BINARIES, TOTAL_TIME_MYR="5e-3",

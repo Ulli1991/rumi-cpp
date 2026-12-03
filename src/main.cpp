@@ -1309,6 +1309,7 @@ int main(int argc, char** argv) {
             compute_errors(diag, diag0, work_p, is_cluster, dE, dP, dL);
             if (my_rank == 0) {
                 print_timebin_table(work_p, levels, dE, dP, dL, t_now*TIME_UNIT_MYR, step_now, is_cluster);
+                dump_particles(work_p, step_now);
 #ifdef ENABLE_COLLISIONAL
                 // SDAR: |dE/E| above includes the booked slow-down energy E_sd; the physical energy alone is off
                 // by E_sd (bounded oscillation of the slowed binaries' two-body energies, Wang+2020 Eq. 29)
@@ -1317,7 +1318,6 @@ int main(int argc, char** argv) {
                                 g_energy_books.E_sd / std::fabs(diag0.E_total),
                                 (diag.E_total + g_energy_books.total_sink() - g_energy_books.E_sd - diag0.E_total) /
                                     std::fabs(diag0.E_total));
-                dump_particles(work_p, step_now);
                 if (g_eattr.on) {
                     const double E0 = std::fabs(diag0.E_total);
                     std::printf("EATTR step %d signed_dE %.6e logh %.6e logh_abs %.6e n_logh %d books: gw %.6e pn %.6e "

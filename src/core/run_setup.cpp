@@ -153,6 +153,12 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
         }
         rs.soft_pc = 0.0;
     }
+#else
+    if (cfg.get_bool("COLLISIONAL")) {
+        if (MPIComm::rank() == 0)
+            std::fprintf(stderr, "CONFIG ERROR: COLLISIONAL = true requires building with -DENABLE_COLLISIONAL=ON\n");
+        return 1;
+    }
 #endif
     return 0;
 }

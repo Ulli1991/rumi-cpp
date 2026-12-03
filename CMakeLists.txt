@@ -209,11 +209,21 @@ endif()
 add_executable(grad-force-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/grad_force_test.cpp)
 target_include_directories(grad-force-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity)
 target_link_libraries(grad-force-test PRIVATE Kokkos::kokkos)
-# FMM check against direct summation (tests/fmm_test.cpp)
+# FMM check against direct summation (tests/fmm_test.cpp; ctest case fmm_unit)
 add_executable(fmm-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/fmm_test.cpp ${SRC_DIR}/gravity/fmm.cpp)
 target_include_directories(fmm-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity)
 target_link_libraries(fmm-test Kokkos::kokkos)
 target_compile_features(fmm-test PRIVATE cxx_std_17)
+# Barnes-Hut octree force, gradient & dual-monopole check (tests/tree_forces_test.cpp; ctest case barnes_hut_tree_unit)
+add_executable(tree-forces-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/tree_forces_test.cpp
+               ${SRC_DIR}/core/particles.cpp ${SRC_DIR}/gravity/tree.cpp ${SRC_DIR}/gravity/tree_forces.cpp)
+target_include_directories(tree-forces-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity ${SRC_DIR}/integrator)
+target_link_libraries(tree-forces-test Kokkos::kokkos)
+target_compile_features(tree-forces-test PRIVATE cxx_std_17)
+if(RSQRT_NEWTON)
+    target_compile_definitions(fmm-test PRIVATE RSQRT_NEWTON)
+    target_compile_definitions(tree-forces-test PRIVATE RSQRT_NEWTON)
+endif()
 target_compile_features(nbody-kokkos PRIVATE cxx_std_17)
 
 # Build type: Release (default), RelWithDebInfo, Debug
@@ -358,26 +368,38 @@ endif()
 # Tests: `ctest --test-dir <build>` runs each case through tests/run_case.py (enable_testing() is at the top)
 add_test(NAME gw_recoil_unit COMMAND recoil-test)
 add_test(NAME sse_vms_unit COMMAND sse-test)
+add_test(NAME fmm_unit COMMAND fmm-test)
+set_tests_properties(fmm_unit PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+add_test(NAME barnes_hut_tree_unit COMMAND tree-forces-test)
+set_tests_properties(barnes_hut_tree_unit PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 # Parameter table (src/core/params.cpp) against docs/CONFIG.md, config.txt, the cfg.get_* reads and the NBODY_* getenvs
 add_test(NAME config_table COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/scripts/gen_config_md.py --check)
-foreach(case kepler_e09 kepler_e0 frost4_e09 frost4_e099 planets_hhs planets_fsi floor_binary_e0 floor_planets
-             mergers_gpu_path mergers_cpu_path logh_big_group
-             pn1_global_single_rank
-             binaries_timestep frost4_e09_cpu pn_logh_books
-             mergers_sse binaries50_detected triples_detected
-             cc_pn1_wide cc_binaries50 cc_min_binaries50 cc_vs_plain_binaries50 cc_consistent_binaries50 force_err_injection cm_cpu_vs_device cc_cm_consistent
-             cm_eps_tidal_sampling cm_eps_cpu_vs_device pn_bh_only flyby_group_floor weak_split_bh_binary c19_secular_peri c21_sdar_outside_tide cmtide_res_s202 cmtide_detuned cmtide_kozai cmv_recoil_remnant tidal_floor_bh_binary sec_inner_s432 sec_inner_s1025 sec_inner_s3047 sec_inner_merge c24_triple_gw dense_core_split triple_id_order secular_triples_off sec_triple_energy adv_kozai_triple secular_omega0_steps spin_precession spin_j spin_j_pn1 ic_binaries_no_mergers eta_jerk0_fsi va_without_grad restart_halves_va secular_stellar_no_pn secular_bh_tight_steps logh_hierarchy_complete
-             sdar_kozai_triple sdar_f3_flyby sdar_pn_kappa1 gauss_irk_quad22 gauss_irk_s1744
-             cm_eps_tidal_components flyby_member_com ngb_mass_scaling
-             coll_headon_triple coll_contact_flyby coll_contact_flyby_logh coll_tde_parabolic coll_tde_accretion fryer_rapid_gap pn_boost_logh pn_boost_secular wide_binaries_ngb gbs_deuflhard_pn cluster_diag tidal_ref_orbit tidal_energy_books tidal_jacobi_escapers ss_companion_flyby int_pos_flyby quad22_sdar particle_file_roundtrip grad_only_planets bh_merge_radius_fc bh_merge_radius_total coll_mass_loss coll_bh_isco gw_merger natal_kicks_ns natal_kicks_fallback sse_books
-             tree_dt_binaries tree_dt_binaries_host tree_dt_binaries_cm tree_dt_binaries50 tree_dt_triples tree_dt_mergers tree_dt_softened tree_default_on
-             tree_dt_tidal tree_dt_tidal_host tree_dt_tidal_cm
-             host_subtree_mergers host_subtree_binaries host_subtree_triples gbs_stage_par_identical print_interval_identical
-             triple_stability ic_mass_size_rh ic_binary_com_virial ic_r_break
-             secular_drift_e0 secular_drift_e1e-8
-             kepler2_norb05 kepler2_norb2 kepler2_hyperbolic kepler2_contact
-             profile_accounting)
+set(_COLLISIONLESS_CASES
+    kepler_e09 kepler_e0 frost4_e09 frost4_e099 planets_hhs planets_fsi floor_binary_e0 floor_planets
+    frost4_e09_cpu barnes_hut_fsi particle_file_roundtrip tree_dt_softened)
+set(_COLLISIONAL_CASES
+    mergers_gpu_path mergers_cpu_path logh_big_group
+    pn1_global_single_rank
+    binaries_timestep pn_logh_books
+    mergers_sse binaries50_detected triples_detected
+    cc_pn1_wide cc_binaries50 cc_min_binaries50 cc_vs_plain_binaries50 cc_consistent_binaries50 force_err_injection cm_cpu_vs_device cc_cm_consistent
+    cm_eps_tidal_sampling cm_eps_cpu_vs_device pn_bh_only flyby_group_floor weak_split_bh_binary c19_secular_peri c21_sdar_outside_tide cmtide_res_s202 cmtide_detuned cmtide_kozai cmv_recoil_remnant tidal_floor_bh_binary sec_inner_s432 sec_inner_s1025 sec_inner_s3047 sec_inner_merge c24_triple_gw dense_core_split triple_id_order secular_triples_off sec_triple_energy adv_kozai_triple secular_omega0_steps spin_precession spin_j spin_j_pn1 ic_binaries_no_mergers eta_jerk0_fsi va_without_grad restart_halves_va secular_stellar_no_pn secular_bh_tight_steps logh_hierarchy_complete
+    sdar_kozai_triple sdar_f3_flyby sdar_pn_kappa1 gauss_irk_quad22 gauss_irk_s1744
+    cm_eps_tidal_components flyby_member_com ngb_mass_scaling
+    coll_headon_triple coll_contact_flyby coll_contact_flyby_logh coll_tde_parabolic coll_tde_accretion fryer_rapid_gap pn_boost_logh pn_boost_secular wide_binaries_ngb gbs_deuflhard_pn cluster_diag tidal_ref_orbit tidal_pointmass_orbit tidal_loghalo_cored tidal_energy_books tidal_jacobi_escapers isolated_escapers ss_companion_flyby int_pos_flyby quad22_sdar grad_only_planets bh_merge_radius_fc bh_merge_radius_total coll_mass_loss coll_bh_isco gw_merger natal_kicks_ns natal_kicks_fallback sse_books
+    tree_dt_binaries tree_dt_binaries_host tree_dt_binaries_cm tree_dt_binaries50 tree_dt_triples tree_dt_mergers tree_default_on
+    tree_dt_tidal tree_dt_tidal_host tree_dt_tidal_cm
+    host_subtree_mergers host_subtree_binaries host_subtree_triples gbs_stage_par_identical print_interval_identical
+    triple_stability ic_mass_size_rh ic_binary_com_virial ic_r_break
+    secular_drift_e0 secular_drift_e1e-8
+    kepler2_norb05 kepler2_norb2 kepler2_hyperbolic kepler2_contact
+    profile_accounting)
+set(_ACTIVE_CASES ${_COLLISIONLESS_CASES})
+if(ENABLE_COLLISIONAL)
+    list(APPEND _ACTIVE_CASES ${_COLLISIONAL_CASES})
+endif()
+foreach(case ${_ACTIVE_CASES})
     add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
              $<TARGET_FILE:nbody-kokkos> ${case})
     # Few-body cases: host threads only add overhead (and timeouts); every incremental pid-map update is
@@ -505,16 +527,14 @@ if(RUMI_ENZYME_TESTS)
     add_custom_target(enzyme-tests ALL DEPENDS ${ENZYME_OUTPUTS})
 endif()
 
-# KETJU integrator unit-test cases (tests/mstar_reference/README.md): integration and mergers through the library path
-# (HHS + LogH/GBS), MST construction through build_mst; cases RUMI++ cannot express exit 77 (skipped)
-option(RUMI_KETJU_REFERENCE_TESTS "Build and register the KETJU reference cases (tests/mstar_reference; needs ENABLE_COLLISIONAL)" ON)
-if(RUMI_KETJU_REFERENCE_TESTS AND ENABLE_COLLISIONAL)
+# Shared internal static library fallback when BUILD_RUMI_LIBRARY=OFF (used by rumi_lib_unit and ketju_reference)
+if(ENABLE_COLLISIONAL)
     if(TARGET rumi)
-        set(_ketju_ref_lib rumi)
+        set(_rumi_test_lib rumi)
     else()
         get_target_property(_ref_exe_src nbody-kokkos SOURCES)
         list(FILTER _ref_exe_src EXCLUDE REGEX "main\\.cpp$")
-        add_library(rumi-ketju-ref STATIC EXCLUDE_FROM_ALL ${_ref_exe_src} ${SRC_DIR}/lib/rumi_lib.cpp)
+        add_library(rumi-ketju-ref STATIC ${_ref_exe_src} ${SRC_DIR}/lib/rumi_lib.cpp)
         target_include_directories(rumi-ketju-ref PRIVATE ${CMAKE_BINARY_DIR}/generated ${SRC_DIR}/core ${SRC_DIR}/gravity
                                    ${SRC_DIR}/integrator ${SRC_DIR}/ic_gen ${SRC_DIR}/io ${SRC_DIR}/collisional ${SRC_DIR}/lib)
         target_compile_definitions(rumi-ketju-ref PRIVATE ENABLE_COLLISIONAL)
@@ -534,8 +554,30 @@ if(RUMI_KETJU_REFERENCE_TESTS AND ENABLE_COLLISIONAL)
             target_compile_definitions(rumi-ketju-ref PRIVATE ENABLE_MSTAR)
         endif()
         add_dependencies(rumi-ketju-ref nbody_git_version)
-        set(_ketju_ref_lib rumi-ketju-ref)
+        set(_rumi_test_lib rumi-ketju-ref)
     endif()
+
+    # Direct C++ API test for rumi_lib.h (tests/rumi_lib_test.cpp; ctest rumi_lib_unit)
+    add_executable(rumi-lib-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/rumi_lib_test.cpp)
+    target_include_directories(rumi-lib-test PRIVATE ${SRC_DIR}/lib ${SRC_DIR}/core)
+    target_compile_definitions(rumi-lib-test PRIVATE ENABLE_COLLISIONAL)
+    target_compile_features(rumi-lib-test PRIVATE cxx_std_17)
+    target_link_libraries(rumi-lib-test ${_rumi_test_lib})
+    if(USE_HDF5 AND HDF5_FOUND)
+        target_compile_definitions(rumi-lib-test PRIVATE USE_HDF5)
+        if(TARGET rumi)
+            target_link_libraries(rumi-lib-test ${HDF5_C_LIBRARIES})
+        endif()
+    endif()
+    add_test(NAME rumi_lib_unit COMMAND rumi-lib-test)
+    set_tests_properties(rumi_lib_unit PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+endif()
+
+# KETJU integrator unit-test cases (tests/mstar_reference/README.md): integration and mergers through the library path
+# (HHS + LogH/GBS), MST construction through build_mst; cases RUMI++ cannot express exit 77 (skipped)
+option(RUMI_KETJU_REFERENCE_TESTS "Build and register the KETJU reference cases (tests/mstar_reference; needs ENABLE_COLLISIONAL)" ON)
+if(RUMI_KETJU_REFERENCE_TESTS AND ENABLE_COLLISIONAL)
+    set(_ketju_ref_lib ${_rumi_test_lib})
     add_executable(mstar-reference-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/mstar_reference/mstar_reference_test.cpp
                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/mstar_reference/mstar_reference_adapter.cpp)
     target_include_directories(mstar-reference-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/mstar_reference

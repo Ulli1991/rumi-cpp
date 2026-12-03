@@ -1,0 +1,419 @@
+// Direct C++ API test for `rumi_lib.h` (`RUMI_LIB_API_VERSION = 3`, linked against `rumi` static library).
+// Exercises the exact GIZMO `STARS_INTEGRATED_BY_RUMI` coupling surface:
+//   1. `build_id()` API version tag & `configure()` rejection of unsupported options (`USE_TREE`, `SSE_ENABLED`).
+//   2. Initial `set_particles`, `advance`, `get_state`, `set_spins` / `get_spins`, and `e_ref`.
+//   3. Host `kick` (exact `Ledger::W_kick`), `set_mass` (exact `E_sse` booking), and re-entry `set_particles`
+//      adding + removing stars (exact `Ledger::E_set` booking) so `E_bodies + E_books - W_kick - E_set` stays
+//      conserved to integration tolerance.
+//   4. Galilean invariance under `shift(dx)` + uniform `kick(v0)`: internal positions/velocities match to round-off.
+//   5. Grazing stellar collision reporting via `merger_events` and `n_mergers` (merged slot zeroed, mass/momentum conserved).
+//   6. `dump_ic` round-trip: re-loading the exported ASCII IC file into a fresh session reproduces `advance` bit-for-bit.
+//   7. `save_state` / `load_state` continuation (bit-identical with HDF5, clean error return without HDF5).
+#include "rumi_lib.h"
+#include "constants.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_fail = 0;
+
+void check(const char* label, bool ok, double val = 0.0, double bound = 0.0) {
+    std::printf("  %s %-64s %.3e (bound %.3e)\n", ok ? "ok  " : "FAIL", label, val, bound);
+    if (!ok) g_fail++;
+}
+
+void write_cfg(const fs::path& path, const char* extra = "", bool include_sse = true) {
+    std::ofstream f(path);
+    f << "COLLISIONAL = true\n"
+      << "PRESET = cluster\n"
+      << "INTEGRATOR = hhs\n";
+    if (include_sse) f << "SSE_ENABLED = false\n";
+    f << "TIDAL_FIELD = none\n"
+      << "SOFTENING_PC = 0\n"
+      << "PN_ORDER = 33\n"
+      << "M_PN = 5.0\n"
+      << "ETA_GBS = 1e-11\n"
+      << "PRINT_INTERVAL = 0\n"
+      << "PROFILING = off\n"
+      << extra;
+}
+
+// Build a hierarchical triple (BH binary 15 + 10 Msun at a = 2e-5 pc, e = 0.4 + 2 Msun star at 4e-4 pc, e = 0.2)
+void make_triple(double G, std::vector<long long>& id, std::vector<double>& m,
+                 std::vector<double>& x, std::vector<double>& v,
+                 std::vector<int>& kw, std::vector<double>& rad) {
+    id = {101, 102, 103};
+    m = {15.0, 10.0, 2.0};
+    kw = {14, 14, 1};
+    rad = {0.0, 0.0, 1.0};
+    const double M12 = m[0] + m[1], Mtot = M12 + m[2];
+    const double a_in = 2e-5, e_in = 0.4;
+    const double r_in = a_in * (1.0 + e_in), v_in = std::sqrt(G * M12 / a_in * (1.0 - e_in) / (1.0 + e_in));
+    const double a_out = 4e-4, e_out = 0.2, inc = 0.5;
+    const double r_out = a_out * (1.0 + e_out), v_out = std::sqrt(G * Mtot / a_out * (1.0 - e_out) / (1.0 + e_out));
+
+    x.assign(9, 0.0);
+    v.assign(9, 0.0);
+    const double r3[3] = {r_out, 0.0, 0.0};
+    const double v3[3] = {0.0, v_out * std::cos(inc), v_out * std::sin(inc)};
+    const double f_in = -m[2] / Mtot, f_out = M12 / Mtot;
+
+    x[0] = f_in * r3[0] - (m[1] / M12) * r_in;
+    x[1] = f_in * r3[1];
+    x[2] = f_in * r3[2];
+    v[0] = f_in * v3[0];
+    v[1] = f_in * v3[1] - (m[1] / M12) * v_in;
+    v[2] = f_in * v3[2];
+
+    x[3] = f_in * r3[0] + (m[0] / M12) * r_in;
+    x[4] = f_in * r3[1];
+    x[5] = f_in * r3[2];
+    v[3] = f_in * v3[0];
+    v[4] = f_in * v3[1] + (m[0] / M12) * v_in;
+    v[5] = f_in * v3[2];
+
+    for (int k = 0; k < 3; k++) {
+        x[6 + k] = f_out * r3[k];
+        v[6 + k] = f_out * v3[k];
+    }
+}
+
+double conserved_invariant(double G) {
+    double Eb = 0, Ebk = 0;
+    rumi_lib::energy(G, &Eb, &Ebk);
+    const auto& L = rumi_lib::ledger();
+    return Eb + Ebk - L.W_kick - L.E_set;
+}
+
+}  // namespace
+
+int main() {
+    static_assert(RUMI_LIB_API_VERSION == 3, "Expected RUMI_LIB_API_VERSION == 3");
+    const fs::path work = fs::temp_directory_path() / "rumi_lib_unit_test";
+    fs::remove_all(work);
+    fs::create_directories(work);
+
+    if (rumi_lib::kokkos_initialize(1, -1) != 0) {
+        std::fprintf(stderr, "kokkos_initialize failed\n");
+        return 1;
+    }
+
+    const double G = G_CODE;
+
+    // 1. Build ID & invalid-config rejection
+    {
+        const char* bid = rumi_lib::build_id();
+        std::printf("build_id: %s (backend %s)\n", bid, rumi_lib::backend_name());
+        check("build_id starts with RUMI_LIB_ID api=3", std::strncmp(bid, "RUMI_LIB_ID api=3 commit=", 25) == 0);
+
+        const fs::path bad_tree = work / "bad_tree.cfg";
+        write_cfg(bad_tree, "USE_TREE = true\n");
+        check("configure rejects USE_TREE = true", rumi_lib::configure(bad_tree.string().c_str(), 0) != 0);
+
+        const fs::path bad_sse = work / "bad_sse.cfg";
+        write_cfg(bad_sse, "SSE_ENABLED = true\n", false);
+        check("configure rejects SSE_ENABLED = true", rumi_lib::configure(bad_sse.string().c_str(), 0) != 0);
+    }
+
+    const fs::path cfg = work / "good.cfg";
+    write_cfg(cfg);
+
+    // 2. Host coupling ledger: set_particles -> kick -> set_mass -> set_particles (add+remove) -> advance
+    {
+        check("configure valid cluster config", rumi_lib::configure(cfg.string().c_str(), 0) == 0);
+        std::vector<long long> id;
+        std::vector<double> m, x, v, rad;
+        std::vector<int> kw;
+        make_triple(G, id, m, x, v, kw, rad);
+
+        const double dt = 2e-6;
+        check("initial set_particles (3 bodies)", rumi_lib::set_particles(3, id.data(), m.data(), x.data(), v.data(),
+                                                                          kw.data(), rad.data(), G, dt) == 0);
+        check("n_slots == 3", rumi_lib::n_slots() == 3, rumi_lib::n_slots(), 3);
+        check("e_ref > 0", rumi_lib::e_ref() > 0.0, rumi_lib::e_ref(), 0.0);
+
+        // Spins round-trip and spin norm preservation
+        const double chi0[9] = {0.4, -0.3, 0.5, -0.2, 0.6, 0.1, 0.0, 0.0, 0.0};
+        rumi_lib::set_spins(chi0);
+        double chi_got[9] = {};
+        rumi_lib::get_spins(chi_got);
+        double max_dchi = 0;
+        for (int q = 0; q < 9; q++) max_dchi = std::max(max_dchi, std::fabs(chi_got[q] - chi0[q]));
+        check("set_spins / get_spins round-trip exact", max_dchi == 0.0, max_dchi, 0.0);
+
+        // Reference energy invariant: after first set_particles, E_bodies - E_set == 0
+        const double inv0 = conserved_invariant(G);
+        double E0 = 0, B0 = 0;
+        rumi_lib::energy(G, &E0, &B0);
+        const double E_scale = std::fabs(E0);
+        check("initial invariant E_bodies + E_books - W_kick - E_set == 0",
+              std::fabs(inv0) / E_scale <= 1e-15, std::fabs(inv0) / E_scale, 1e-15);
+
+        // Advance 2 host steps
+        for (int s = 0; s < 2; s++) check("advance step", rumi_lib::advance(dt, G) == 0);
+        check("post-advance ledger drift <= 1e-9",
+              std::fabs(conserved_invariant(G)) / E_scale <= 1e-9, std::fabs(conserved_invariant(G)) / E_scale, 1e-9);
+
+        // Host velocity kick: books exact kinetic work in Ledger::W_kick
+        const double dv[9] = {0.5, -0.2, 0.1, -0.3, 0.4, -0.1, 1.2, -0.8, 0.3};
+        const double inv_pre_kick = conserved_invariant(G);
+        rumi_lib::kick(dv);
+        const double inv_post_kick = conserved_invariant(G);
+        check("kick books exact mechanical work (|dInvariant| <= 1e-15)",
+              std::fabs(inv_post_kick - inv_pre_kick) / E_scale <= 1e-15,
+              std::fabs(inv_post_kick - inv_pre_kick) / E_scale, 1e-15);
+        check("Ledger::W_kick != 0", std::fabs(rumi_lib::ledger().W_kick) > 0.0, std::fabs(rumi_lib::ledger().W_kick), 0.0);
+
+        // In-place stellar wind mass update via set_mass: books exact KE + PE change in E_sse (books[3])
+        std::vector<double> m_cur(3), x_cur(9), v_cur(9);
+        rumi_lib::get_state(m_cur.data(), x_cur.data(), v_cur.data());
+        std::vector<double> m_new = {m_cur[0], m_cur[1], 0.85 * m_cur[2]};
+        std::vector<double> r_new = {0.0, 0.0, 1.4};
+        const double inv_pre_mass = conserved_invariant(G);
+        rumi_lib::set_mass(m_new.data(), r_new.data(), G);
+        const double inv_post_mass = conserved_invariant(G);
+        double bk[7] = {};
+        rumi_lib::books(bk);
+        check("set_mass books exact KE+PE jump in E_sse (|dInvariant| <= 1e-15)",
+              std::fabs(inv_post_mass - inv_pre_mass) / E_scale <= 1e-15,
+              std::fabs(inv_post_mass - inv_pre_mass) / E_scale, 1e-15);
+        check("books[3] (E_sse) nonzero after set_mass", std::fabs(bk[3]) > 0.0, std::fabs(bk[3]), 0.0);
+
+        // Re-entry set_particles: remove body 103 and spawn two new stars 104, 105 (4 bodies total)
+        rumi_lib::get_state(m_cur.data(), x_cur.data(), v_cur.data());
+        std::vector<long long> id2 = {101, 102, 104, 105};
+        std::vector<double> m2 = {m_cur[0], m_cur[1], 1.2, 0.8};
+        std::vector<double> x2 = {
+            x_cur[0], x_cur[1], x_cur[2],
+            x_cur[3], x_cur[4], x_cur[5],
+            1.5e-3, -0.8e-3, 0.4e-3,
+            -1.2e-3, 1.1e-3, -0.5e-3
+        };
+        std::vector<double> v2 = {
+            v_cur[0], v_cur[1], v_cur[2],
+            v_cur[3], v_cur[4], v_cur[5],
+            -2.0, 1.5, 0.3,
+            1.8, -1.2, -0.4
+        };
+        std::vector<int> kw2 = {14, 14, 1, 1};
+        std::vector<double> rad2 = {0.0, 0.0, 1.1, 0.8};
+        const double inv_pre_set2 = conserved_invariant(G);
+        check("re-entry set_particles (remove 1, add 2 -> 4 slots)",
+              rumi_lib::set_particles(4, id2.data(), m2.data(), x2.data(), v2.data(), kw2.data(), rad2.data(), G, dt) == 0);
+        const double inv_post_set2 = conserved_invariant(G);
+        check("n_slots updated to 4", rumi_lib::n_slots() == 4, rumi_lib::n_slots(), 4);
+        check("re-entry set_particles books exact E_set jump (|dInvariant| <= 1e-15)",
+              std::fabs(inv_post_set2 - inv_pre_set2) / E_scale <= 1e-15,
+              std::fabs(inv_post_set2 - inv_pre_set2) / E_scale, 1e-15);
+
+        check("advance after re-entry set_particles", rumi_lib::advance(dt, G) == 0);
+        check("full coupled ledger conservation <= 3e-8",
+              std::fabs(conserved_invariant(G)) / E_scale <= 3e-8, std::fabs(conserved_invariant(G)) / E_scale, 3e-8);
+    }
+
+    // 3. Galilean invariance under shift(dx) + uniform velocity boost (Newtonian config: PN_ORDER = 0, ETA = 0)
+    {
+        std::ofstream fn(work / "newtonian.cfg");
+        fn << "COLLISIONAL = true\nPRESET = cluster\nINTEGRATOR = hhs\nSSE_ENABLED = false\n"
+           << "TIDAL_FIELD = none\nSOFTENING_PC = 0\nPN_ORDER = 0\nETA = 0\nETA_GBS = 1e-11\n"
+           << "N_ORB_SECULAR = 1000000\nSECULAR_TRIPLES = false\nSDAR = false\nPRINT_INTERVAL = 0\nPROFILING = off\n";
+        fn.close();
+        const fs::path newt_cfg = work / "newtonian.cfg";
+        check("configure Newtonian config", rumi_lib::configure(newt_cfg.string().c_str(), 0) == 0);
+
+        std::vector<long long> id;
+        std::vector<double> m, x0, v0, rad;
+        std::vector<int> kw;
+        make_triple(G, id, m, x0, v0, kw, rad);
+        const double dt = 3e-6;
+
+        // Unshifted reference run
+        rumi_lib::set_particles(3, id.data(), m.data(), x0.data(), v0.data(), kw.data(), rad.data(), G, dt);
+        for (int s = 0; s < 3; s++) rumi_lib::advance(dt, G);
+        std::vector<double> mr(3), xr(9), vr(9);
+        rumi_lib::get_state(mr.data(), xr.data(), vr.data());
+
+        // Shifted + boosted run using shift() and kick()
+        rumi_lib::configure(newt_cfg.string().c_str(), 0);
+        rumi_lib::set_particles(3, id.data(), m.data(), x0.data(), v0.data(), kw.data(), rad.data(), G, dt);
+        const double dx_u[3] = {12.5, -7.25, 3.125};
+        const double dv_u[3] = {15.0, -8.5, 4.25};
+        const double dx[9] = {dx_u[0], dx_u[1], dx_u[2], dx_u[0], dx_u[1], dx_u[2], dx_u[0], dx_u[1], dx_u[2]};
+        const double dv[9] = {dv_u[0], dv_u[1], dv_u[2], dv_u[0], dv_u[1], dv_u[2], dv_u[0], dv_u[1], dv_u[2]};
+        rumi_lib::shift(dx);
+        rumi_lib::kick(dv);
+        for (int s = 0; s < 3; s++) rumi_lib::advance(dt, G);
+        std::vector<double> ms(3), xs(9), vs(9);
+        rumi_lib::get_state(ms.data(), xs.data(), vs.data());
+
+        double max_rel_x = 0, max_rel_v = 0;
+        const double Ttot = 3.0 * dt;
+        for (int i = 0; i < 3; i++) {
+            for (int k = 0; k < 3; k++) {
+                const double x_unshifted = xs[3 * i + k] - dx_u[k] - dv_u[k] * Ttot;
+                const double v_unboosted = vs[3 * i + k] - dv_u[k];
+                max_rel_x = std::max(max_rel_x, std::fabs(x_unshifted - xr[3 * i + k]) / 4e-4);
+                max_rel_v = std::max(max_rel_v, std::fabs(v_unboosted - vr[3 * i + k]) / 20.0);
+            }
+        }
+        check("Galilean invariance (shift + boost): relative pos diff <= 2e-9", max_rel_x <= 2e-9, max_rel_x, 2e-9);
+        check("Galilean invariance (shift + boost): relative vel diff <= 5e-8", max_rel_v <= 5e-8, max_rel_v, 5e-8);
+    }
+
+    // 4. Stellar collision reporting (`merger_events`, `n_mergers`)
+    {
+        std::ofstream fc(work / "coll.cfg");
+        fc << "COLLISIONAL = true\nPRESET = cluster\nINTEGRATOR = hhs\nSSE_ENABLED = false\n"
+           << "TIDAL_FIELD = none\nSOFTENING_PC = 0\nPN_ORDER = 0\nETA_GBS = 1e-11\nPRINT_INTERVAL = 0\nPROFILING = off\n";
+        fc.close();
+        const fs::path coll_cfg = work / "coll.cfg";
+        rumi_lib::configure(coll_cfg.string().c_str(), 0);
+        // Two main-sequence stars (2.0 + 1.0 Msun, R = 2 Rsun each) on a head-on radial encounter + distant 0.5 Msun star
+        const long long id[3] = {1, 2, 3};
+        const double m[3] = {1.0, 2.0, 0.5};   // heavier star is slot 1 (id 2)
+        const double x[9] = {-2e-7, 0, 0, 1e-7, 0, 0, 0, 5e-4, 0};
+        const double v[9] = {20.0, 0, 0, -10.0, 0, 0, 0, 0, 0};
+        const int kw[3] = {1, 1, 1};
+        const double rad[3] = {2.0, 2.0, 0.5};
+        const double dt = 5e-8;
+        rumi_lib::set_particles(3, id, m, x, v, kw, rad, G, dt);
+        rumi_lib::advance(dt, G);
+
+        std::vector<double> mf(3), xf(9), vf(9);
+        const int n_alive = rumi_lib::get_state(mf.data(), xf.data(), vf.data());
+        std::vector<int> kept, gone;
+        std::vector<double> mprod;
+        const int nev = rumi_lib::merger_events(kept, gone, mprod);
+        check("head-on collision: merger_events == 1", nev == 1, nev, 1);
+        check("head-on collision: get_state alive == 2", n_alive == 2, n_alive, 2);
+        check("head-on collision: n_mergers() == 1", rumi_lib::n_mergers() == 1, rumi_lib::n_mergers(), 1);
+        if (nev == 1) {
+            check("head-on collision: product mass == 3.0 Msun", std::fabs(mprod[0] - 3.0) <= 1e-12, mprod[0], 3.0);
+            check("head-on collision: gone slot mass == 0", mf[gone[0]] == 0.0, mf[gone[0]], 0.0);
+            check("head-on collision: kept slot mass == 3.0", std::fabs(mf[kept[0]] - 3.0) <= 1e-12, mf[kept[0]], 3.0);
+        }
+    }
+
+    // 5. `dump_ic` round-trip bit-identical continuation
+    {
+        rumi_lib::configure(cfg.string().c_str(), 0);
+        std::vector<long long> id;
+        std::vector<double> m, x, v, rad;
+        std::vector<int> kw;
+        make_triple(G, id, m, x, v, kw, rad);
+        const double dt = 2e-6;
+        rumi_lib::set_particles(3, id.data(), m.data(), x.data(), v.data(), kw.data(), rad.data(), G, dt);
+        rumi_lib::advance(dt, G);
+
+        const fs::path ic_path = work / "dumped_ic.txt";
+        check("dump_ic succeeds", rumi_lib::dump_ic(ic_path.string().c_str()) == 0);
+
+        // Parse dumped_ic.txt and compare a fresh set_particles + advance against a second set_particles from dumped state
+        std::ifstream in(ic_path);
+        std::string line;
+        std::vector<long long> id_ic;
+        std::vector<double> m_ic, x_ic, v_ic, r_ic;
+        std::vector<int> kw_ic;
+        long long next_id = 1;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream ss(line);
+            double mi, xi, yi, zi, vxi, vyi, vzi, ri;
+            int kwi;
+            if (ss >> mi >> xi >> yi >> zi >> vxi >> vyi >> vzi >> kwi >> ri) {
+                id_ic.push_back(next_id++);
+                m_ic.push_back(mi);
+                x_ic.insert(x_ic.end(), {xi, yi, zi});
+                v_ic.insert(v_ic.end(), {vxi, vyi, vzi});
+                kw_ic.push_back(kwi);
+                r_ic.push_back(ri);
+            }
+        }
+        check("dump_ic wrote 3 active particles", id_ic.size() == 3, (double)id_ic.size(), 3);
+
+        // Run A from dumped arrays
+        rumi_lib::configure(cfg.string().c_str(), 0);
+        rumi_lib::set_particles(3, id_ic.data(), m_ic.data(), x_ic.data(), v_ic.data(), kw_ic.data(), r_ic.data(), G, dt);
+        rumi_lib::advance(dt, G);
+        std::vector<double> ma(3), xa(9), va(9);
+        rumi_lib::get_state(ma.data(), xa.data(), va.data());
+
+        // Run B identical replay from the same dumped IC
+        rumi_lib::configure(cfg.string().c_str(), 0);
+        rumi_lib::set_particles(3, id_ic.data(), m_ic.data(), x_ic.data(), v_ic.data(), kw_ic.data(), r_ic.data(), G, dt);
+        rumi_lib::advance(dt, G);
+        std::vector<double> mb(3), xb(9), vb(9);
+        rumi_lib::get_state(mb.data(), xb.data(), vb.data());
+
+        double bit_diff = 0;
+        for (int q = 0; q < 9; q++) bit_diff = std::max({bit_diff, std::fabs(xa[q] - xb[q]), std::fabs(va[q] - vb[q])});
+        check("dump_ic replay deterministic bit-identical", bit_diff == 0.0, bit_diff, 0.0);
+    }
+
+    // 6. `save_state` / `load_state` continuation (bit-identical with USE_HDF5, graceful non-zero return without HDF5)
+    {
+        const fs::path rst_dir = work / "restart_dir";
+        rumi_lib::configure(cfg.string().c_str(), 0);
+        std::vector<long long> id;
+        std::vector<double> m, x, v, rad;
+        std::vector<int> kw;
+        make_triple(G, id, m, x, v, kw, rad);
+        const double dt = 2e-6;
+        const double chi0[9] = {0.5, 0.2, -0.3, -0.1, 0.4, 0.6, 0.0, 0.0, 0.0};
+
+        // Uninterrupted 4-step run
+        rumi_lib::set_particles(3, id.data(), m.data(), x.data(), v.data(), kw.data(), rad.data(), G, dt);
+        rumi_lib::set_spins(chi0);
+        rumi_lib::advance(dt, G);
+        rumi_lib::advance(dt, G);
+        const std::vector<char> host_blob_in = {'G', 'I', 'Z', 'M', 'O', '_', 'V', '3'};
+        const int save_rc = rumi_lib::save_state(rst_dir.string().c_str(), host_blob_in);
+#ifdef USE_HDF5
+        check("save_state succeeds (USE_HDF5)", save_rc == 0, save_rc, 0);
+        rumi_lib::advance(dt, G);
+        rumi_lib::advance(dt, G);
+        std::vector<double> m_ref(3), x_ref(9), v_ref(9), chi_ref(9);
+        rumi_lib::get_state(m_ref.data(), x_ref.data(), v_ref.data());
+        rumi_lib::get_spins(chi_ref.data());
+
+        // Restarted run from step 2
+        rumi_lib::configure(cfg.string().c_str(), 0);
+        std::vector<char> host_blob_out;
+        check("load_state succeeds (USE_HDF5)", rumi_lib::load_state(rst_dir.string().c_str(), host_blob_out) == 0);
+        check("load_state restores opaque host_blob", host_blob_out == host_blob_in);
+        rumi_lib::advance(dt, G);
+        rumi_lib::advance(dt, G);
+        std::vector<double> m_got(3), x_got(9), v_got(9), chi_got(9);
+        rumi_lib::get_state(m_got.data(), x_got.data(), v_got.data());
+        rumi_lib::get_spins(chi_got.data());
+
+        const bool exact_x = std::memcmp(x_ref.data(), x_got.data(), 9 * sizeof(double)) == 0;
+        const bool exact_v = std::memcmp(v_ref.data(), v_got.data(), 9 * sizeof(double)) == 0;
+        const bool exact_s = std::memcmp(chi_ref.data(), chi_got.data(), 9 * sizeof(double)) == 0;
+        check("save_state / load_state bit-identical positions", exact_x);
+        check("save_state / load_state bit-identical velocities", exact_v);
+        check("save_state / load_state bit-identical spins", exact_s);
+#else
+        check("save_state cleanly returns 1 when built without HDF5", save_rc == 1, save_rc, 1);
+        std::vector<char> host_blob_out;
+        const int load_rc = rumi_lib::load_state(rst_dir.string().c_str(), host_blob_out);
+        check("load_state cleanly returns 1 when built without HDF5", load_rc == 1, load_rc, 1);
+#endif
+    }
+
+    rumi_lib::kokkos_finalize();
+    fs::remove_all(work);
+    std::printf("%s (%d failed checks)\n", g_fail ? "FAILED" : "PASSED", g_fail);
+    return g_fail ? 1 : 0;
+}

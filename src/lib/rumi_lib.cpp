@@ -153,6 +153,7 @@ int attach_comm(int fortran_comm) {
 int comm_rank() { return MPIComm::rank(); }
 
 int configure(const char* config_file, int verbose) {
+    cfg_lib = Config();
     Config& cfg = cfg_lib;
     cfg.load(config_file, verbose != 0 && MPIComm::rank() == 0);
     g_profiler.enabled = false;
