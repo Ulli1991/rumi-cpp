@@ -1,6 +1,10 @@
 #pragma once
 
+#include "constants.h"
 #include "particles.h"
+
+// Active softening kernel configuration (plummer default: spline = 0; SOFTENING_KERNEL = spline: spline = 1, h = 2.8 * eps)
+extern Softening g_softening;
 
 // FLYBY_CM_VELOCITY: pair time steps use the subsystem centre-of-mass velocity of members
 // (FROST-CLUSTERS II, Rantala et al. 2025, arXiv:2506.04330, sec. 2.1)

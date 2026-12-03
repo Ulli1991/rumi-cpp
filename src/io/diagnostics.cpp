@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include "diagnostics.h"
 #include "constants.h"
+#include "forces.h"
 #include "mpi_comm.h"
 #ifdef ENABLE_COLLISIONAL
 #include "collisional_config.h"
@@ -66,10 +67,11 @@ namespace {
 // One launch of the tiled PE kernel on the instance `ex`, reduced into `result` (a scalar or a rank-0 view).
 // The reduction (block partials, inter-block tree) depends only on the launch shape, not on the stream, so a
 // launch on any instance gives the same bits for the same rows
-template <class Exec, class Result>
+template <bool SPLINE = false, class Exec, class Result>
 void pe_tiled_launch(const Exec& ex, const Particles& p, double G, double soft2, int i_start, int i_count,
                      Result&& result) {
     const int N = p.N;
+    const Softening soft = g_softening;
     auto px = p.x; auto py = p.y; auto pz = p.z;
     auto pm = p.mass;
 
@@ -121,8 +123,12 @@ void pe_tiled_launch(const Exec& ex, const Particles& p, double G, double soft2,
                         double dy = tile(jb + 1) - yi;
                         double dz = tile(jb + 2) - zi;
                         double mj = tile(jb + 3);
-                        double inv_r = fast_rsqrt(dx*dx + dy*dy + dz*dz + soft2);
-                        pe_i -= G * mi * mj * inv_r;
+                        if constexpr (SPLINE) {
+                            pe_i -= G * mi * mj * soft.spline_w(dx*dx + dy*dy + dz*dz);
+                        } else {
+                            double inv_r = fast_rsqrt(dx*dx + dy*dy + dz*dz + soft2);
+                            pe_i -= G * mi * mj * inv_r;
+                        }
                     }
                 }
                 team.team_barrier();
@@ -136,7 +142,10 @@ double compute_potential_energy_tiled(const Particles& p, double G, double soft2
                                       int i_start, int i_count) {
     if ((i_count + TILE_SIZE - 1) / TILE_SIZE <= 0) return 0.0;
     double PE = 0;
-    pe_tiled_launch(Kokkos::DefaultExecutionSpace(), p, G, soft2, i_start, i_count, PE);
+    if (g_softening.spline && soft2 > 0.0)
+        pe_tiled_launch<true>(Kokkos::DefaultExecutionSpace(), p, G, soft2, i_start, i_count, PE);
+    else
+        pe_tiled_launch(Kokkos::DefaultExecutionSpace(), p, G, soft2, i_start, i_count, PE);
     return PE;
 }
 
@@ -203,7 +212,12 @@ double pe_fixed_blocks(const Particles& p, double G, double soft2) {
         Kokkos::DefaultExecutionSpace().fence("pe_fixed_blocks: particles ready");
         for (int k = k0; k < k1; k++) {
             const int b0 = pe_block_bound(N, k), b1 = pe_block_bound(N, k + 1);
-            if (b1 > b0) pe_tiled_launch(ex[k], p, G, soft2, b0, b1 - b0, Kokkos::subview(d_blk, k));
+            if (b1 > b0) {
+                if (g_softening.spline && soft2 > 0.0)
+                    pe_tiled_launch<true>(ex[k], p, G, soft2, b0, b1 - b0, Kokkos::subview(d_blk, k));
+                else
+                    pe_tiled_launch(ex[k], p, G, soft2, b0, b1 - b0, Kokkos::subview(d_blk, k));
+            }
         }
         for (int k = k0; k < k1; k++) ex[k].fence("pe_fixed_blocks: block sums");
         auto h_blk = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_blk);

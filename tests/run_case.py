@@ -1539,6 +1539,55 @@ def barnes_hut_fsi(exe, label, cfg, thetas, dE_bounds):
     return ok
 
 
+def fmm_fsi(exe, label, cfg):
+    """`USE_FMM = true` spherical-harmonics FMM 4th-order FSI integration (`INTEGRATOR = fsi`, `COLLISIONAL = false`):
+    verifies spectral convergence across multipole orders p in {4, 8, 12} against exact cubic-spline direct O(N^2),
+    machine-precision momentum conservation, O(dt^4) Chin/Rowlands step-size scaling, unsoftened agreement, and
+    invalid-config rejection guards."""
+    _, ref_rows = run_output(exe, dict(cfg, USE_FMM="false"), dump=True)
+    ok = True
+    prev_dx = 1e30
+    for p_ord, b_de in [("4", 1e-7), ("8", 5e-10), ("12", 1e-10)]:
+        out, rows_f = run_output(exe, dict(cfg, USE_FMM="true", FMM_THRESHOLD="16", FMM_ORDER=p_ord), dump=True)
+        ok &= check(f"{label} p={p_ord} FMM banner printed", out.count("FMM self-gravity:"), 1, lower=True)
+        diag = diagnostics(out)
+        ok &= check(f"{label} p={p_ord} max|dE/E|", max(r[0] for r in diag), b_de)
+        ok &= check(f"{label} p={p_ord} max|dP|/M [km/s]", max(r[1] for r in diag), 1e-14)
+        dx = math.sqrt(sum((a[2 + k] - b[2 + k]) ** 2 for a, b in zip(rows_f, ref_rows) for k in range(3)) / len(ref_rows))
+        print(f"   FMM FSI p={p_ord}: rms |x_fmm - x_direct| = {dx:.3e}")
+        if int(p_ord) > 4:
+            ok &= check(f"{label} p={p_ord} spectral convergence vs lower p", dx / prev_dx, 0.15)
+        prev_dx = max(dx, 1e-30)
+
+    # 4th-order FSI dt scaling at fixed p=14, theta=0.25
+    de_dt = []
+    for dt in ("4e-3", "2e-3"):
+        out_dt = run_output(exe, dict(cfg, TOTAL_TIME_MYR="8e-3", DT_MAX_MYR=dt, DT_MIN_MYR=dt, ETA="10.0",
+                                      USE_FMM="true", FMM_THRESHOLD="16", FMM_ORDER="14", FMM_THETA="0.25"))
+        de_dt.append(max(r[0] for r in diagnostics(out_dt)))
+    slope = math.log(de_dt[0] / de_dt[1]) / math.log(2.0)
+    ok &= check(f"{label} 4th-order FSI dt slope >= 3.7", slope, 3.7, lower=True)
+    ok &= check(f"{label} 4th-order FSI dt slope <= 4.4", slope, 4.4)
+
+    # Unsoftened (SOFTENING_PC = 0, kernel = 0) agreement with direct N^2
+    _, u_ref = run_output(exe, dict(cfg, SOFTENING_PC="0", SOFTENING_KERNEL="plummer", USE_FMM="false"), dump=True)
+    out_u, u_fmm = run_output(exe, dict(cfg, SOFTENING_PC="0", SOFTENING_KERNEL="plummer", USE_FMM="true",
+                                        FMM_THRESHOLD="16", FMM_ORDER="12"), dump=True)
+    dx_u = math.sqrt(sum((a[2 + k] - b[2 + k]) ** 2 for a, b in zip(u_fmm, u_ref) for k in range(3)) / len(u_ref))
+    ok &= check(f"{label} unsoftened p=12 rms|x_fmm - x_direct|", dx_u, 1e-11)
+    ok &= check(f"{label} unsoftened p=12 max|dP|/M [km/s]", max(r[1] for r in diagnostics(out_u)), 1e-14)
+
+    # Rejection guards: USE_FMM + plummer with SOFTENING_PC > 0, USE_FMM + USE_TREE, USE_FMM + INTEGRATOR=hhs
+    for tag, bad in [("plummer softening > 0", dict(cfg, USE_FMM="true", SOFTENING_KERNEL="plummer")),
+                     ("USE_TREE=true", dict(cfg, USE_FMM="true", USE_TREE="true")),
+                     ("INTEGRATOR=hhs", dict(cfg, USE_FMM="true", INTEGRATOR="hhs"))]:
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "config.txt").write_text("".join(f"{k} = {v}\n" for k, v in {**OLD_DEFAULTS, **bad}.items()))
+            r = subprocess.run([exe], cwd=d, capture_output=True, text=True, timeout=30)
+            ok &= check(f"{label} rejects {tag} (exit != 0)", abs(r.returncode), 1, lower=True)
+    return ok
+
+
 def grad_sweep(exe, label, cfg, etas, bounds, order):
     """max |dE/E| per ETA_GRAD and its order in ETA_GRAD (4: the step is eta_grad times a function of the state)."""
     ok, maxima = True, []
@@ -2530,6 +2579,12 @@ CASES = {
              PLUMMER_MASS_DIST="equal", TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3", DT_MIN_MYR="1e-6",
              TREE_N_LEAF="8", TREE_N_GROUP="16", ETA="0.15", PRINT_INTERVAL="1", PROFILING="false"),
         ["0.7", "0.5", "0.3"], [2e-3, 1e-3, 5e-4]),
+    "fmm_fsi": lambda exe: fmm_fsi(
+        exe, "Plummer 512 FMM FSI",
+        dict(TEST_CASE="plummer", INTEGRATOR="fsi", COLLISIONAL="false", SOFTENING_PC="0.05",
+             SOFTENING_KERNEL="spline", PLUMMER_N="512", PLUMMER_M_TOTAL="512", PLUMMER_R_HALF="1.0",
+             PLUMMER_SEED="17", PLUMMER_MASS_DIST="equal", TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3",
+             DT_MIN_MYR="1e-6", FMM_N_LEAF="32", FMM_THETA="0.4", ETA="0.15", PRINT_INTERVAL="1", PROFILING="false")),
     # 2000 stars at 100 pc in the halo (r_J ~ 0.7 pc, r_h 1 pc): max|dE/E| 1.17e-9 (9.75e-10 without the field),
     # E_tidal -2.07 (code units, ~7e-4 of |E|); with the Jacobi escapers (R_ESCAPE_RJ = 2, default) 9.77e-10
     "tidal_energy_books": lambda exe: tidal_books(exe, "strong tide", dict(BINARIES, TOTAL_TIME_MYR="5e-3",

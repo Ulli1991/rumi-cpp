@@ -703,7 +703,13 @@ static void mstar_integrate_one(SubsystemBatch& batch, int s, double G, double e
         for (int c = 0; c < 3; c++) { cm[c] += mb * hpos[(off + b) * 3 + c]; cmv[c] += mb * hvel[(off + b) * 3 + c]; }
     }
     for (int c = 0; c < 3; c++) { cm[c] /= M_total; cmv[c] /= M_total; }
-    if (!batch.stored_scales_set[s]) {   // first call: scales from the c.o.m.-frame kinetic energy (as LogH)
+    if (batch.stored_scales_set[s] &&
+        std::fabs(G * M_total - batch.stored_R_scale[s] * batch.stored_V_scale[s] * batch.stored_V_scale[s]) >
+            1e-13 * G * M_total) {
+        batch.stored_scales_set[s] = false;
+        batch.has_stored_aux_vel[s] = false;
+    }
+    if (!batch.stored_scales_set[s]) {   // first call (or after mass change): scales from the c.o.m.-frame kinetic energy (as LogH)
         double T_cm = 0;
         for (int b = 0; b < nb; b++) {
             double v2 = 0;
@@ -1039,6 +1045,12 @@ void logh_integrate_batch_gpu(SubsystemBatch& batch, double G, double eta_gbs) {
         cm_vx /= M_total; cm_vy /= M_total; cm_vz /= M_total;
 
         double V_scale, R_scale, T_scale, E_scale;
+        if (batch.stored_scales_set[s] &&
+            std::fabs(G * M_total - batch.stored_R_scale[s] * batch.stored_V_scale[s] * batch.stored_V_scale[s]) >
+                1e-13 * G * M_total) {
+            batch.stored_scales_set[s] = false;
+            batch.has_stored_aux_vel[s] = false;
+        }
         if (batch.stored_scales_set[s]) {
             // Reuse fixed scales from first call
             V_scale = batch.stored_V_scale[s];

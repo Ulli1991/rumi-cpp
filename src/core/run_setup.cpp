@@ -42,6 +42,35 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     tree_n_leaf = cfg.get_int("TREE_N_LEAF");
     tree_n_group = cfg.get_int("TREE_N_GROUP");
     tree_grad_dipole = cfg.get_bool("TREE_GRAD_DIPOLE");
+
+    // Fast Multipole Method configuration
+    use_fmm = cfg.get_bool("USE_FMM");
+    fmm_threshold = cfg.get_int("FMM_THRESHOLD");
+    fmm_order = cfg.get_int("FMM_ORDER");
+    fmm_theta = cfg.get_double("FMM_THETA");
+    fmm_n_leaf = cfg.get_int("FMM_N_LEAF");
+    if (use_fmm) {
+        if (use_tree) {
+            if (MPIComm::rank() == 0)
+                std::fprintf(stderr, "ERROR: USE_FMM and USE_TREE cannot both be enabled\n");
+            return 1;
+        }
+        if (MPIComm::is_distributed()) {
+            if (MPIComm::rank() == 0)
+                std::fprintf(stderr, "ERROR: USE_FMM is single-rank only (MPI distributed FMM not supported)\n");
+            return 1;
+        }
+        if (cfg.get_str("INTEGRATOR") != "fsi") {
+            if (MPIComm::rank() == 0)
+                std::fprintf(stderr, "ERROR: USE_FMM requires INTEGRATOR = fsi\n");
+            return 1;
+        }
+        if (fmm_order < 1 || fmm_order > 20 || !(fmm_theta > 0.0 && fmm_theta < 1.0) || fmm_n_leaf < 1) {
+            if (MPIComm::rank() == 0)
+                std::fprintf(stderr, "ERROR: invalid FMM parameters (require 1 <= FMM_ORDER <= 20, 0 < FMM_THETA < 1, FMM_N_LEAF >= 1)\n");
+            return 1;
+        }
+    }
     // Exact tree searches for the HHS time steps and neighbours (gravity/dt_tree.h); forces stay direct
     // Exact tree searches on by default above the measured break-even set sizes (AUDIT F7; results are
     // bit-identical to O(N^2), so only speed changes). Host builds: ~1000-1500 for both searches (32 threads).
@@ -65,11 +94,11 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
 
     // Collisional (unsoftened direct N-body) configuration
     g_collisional.enabled = cfg.get_bool("COLLISIONAL");
-    if (g_collisional.enabled && use_tree) {
-        // Merger compaction re-indexes particles under a built tree, and tree forces lose 4th order and
-        // L conservation (force-error floor ~1e-5 at theta 0.5): not supported for collisional runs
+    if (g_collisional.enabled && (use_tree || use_fmm)) {
+        // Merger compaction re-indexes particles under a built tree, and approximate multipole forces lose
+        // exact collisional two-body semantics: not supported for collisional runs
         if (MPIComm::rank() == 0)
-            std::fprintf(stderr, "ERROR: USE_TREE is not supported with COLLISIONAL = true\n");
+            std::fprintf(stderr, "ERROR: %s is not supported with COLLISIONAL = true\n", use_fmm ? "USE_FMM" : "USE_TREE");
         return 1;
     }
     if (g_collisional.enabled) {
@@ -160,5 +189,22 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
         return 1;
     }
 #endif
+    const std::string soft_kernel = cfg.get_str("SOFTENING_KERNEL");
+    const bool coll_on = cfg.get_bool("COLLISIONAL");
+    if (!coll_on && soft_kernel == "spline" && rs.soft_pc > 0.0) {
+        if (use_tree || MPIComm::is_distributed() || cfg.get_str("INTEGRATOR") != "fsi") {
+            if (MPIComm::rank() == 0)
+                std::fprintf(stderr, "ERROR: SOFTENING_KERNEL = spline requires single-rank INTEGRATOR = fsi without USE_TREE\n");
+            return 1;
+        }
+        g_softening = Softening{1, 0.0, 2.8 * rs.soft_pc};
+    } else {
+        if (use_fmm && !coll_on && rs.soft_pc > 0.0) {
+            if (MPIComm::rank() == 0)
+                std::fprintf(stderr, "ERROR: USE_FMM with SOFTENING_PC > 0 requires SOFTENING_KERNEL = spline\n");
+            return 1;
+        }
+        g_softening = Softening{0, rs.soft_pc * rs.soft_pc, 0.0};
+    }
     return 0;
 }

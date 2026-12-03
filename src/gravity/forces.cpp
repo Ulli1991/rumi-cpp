@@ -45,6 +45,7 @@ int range_hi(int i0, int ni, int j0, int nj) { return std::max(i0 + ni, j0 + nj)
 }  // namespace
 
 bool flyby_cm_velocity = false;
+Softening g_softening{};
 
 PairVelocities pair_velocities(Particles& p, int lo, int hi) {
 #ifdef ENABLE_COLLISIONAL
@@ -213,6 +214,46 @@ void acceleration_and_timestep_range(Particles& p, int i0, int ni, int j0, int n
 #ifdef ENABLE_COLLISIONAL
     if (p.collisional) { acc_dt_range<true>(p, i0, ni, j0, nj, G, soft2, eta); return; }
 #endif
+    if (g_softening.spline && soft2 > 0.0) {
+        const Softening soft = g_softening;
+        const Etas e = etas(eta);
+        auto px = p.x, py = p.y, pz = p.z, pm = p.mass;
+        auto pvx = p.vx, pvy = p.vy, pvz = p.vz;
+        auto pax = p.ax, pay = p.ay, paz = p.az, pdt = p.dt_adapt;
+        Kokkos::parallel_for("acc_dt_spline", ni, KOKKOS_LAMBDA(int ii) {
+            const int i = i0 + ii;
+            const double xi = px(i), yi = py(i), zi = pz(i), mi = pm(i);
+            const double vxi = pvx(i), vyi = pvy(i), vzi = pvz(i);
+            double ax = 0, ay = 0, az = 0, cx = 0, cy = 0, cz = 0, dt_min = 1e30;
+            for (int jj = 0; jj < nj; jj++) {
+                const int j = j0 + jj;
+                if (j == i) continue;
+                const double dx = px(j) - xi, dy = py(j) - yi, dz = pz(j) - zi;
+                const double r2 = dx * dx + dy * dy + dz * dz;
+                double g = 0, k = 0;
+                soft.spline_gk(r2, g, k);
+                const double f = G * pm(j) * g;
+                kahan_add(ax, cx, f * dx);
+                kahan_add(ay, cy, f * dy);
+                kahan_add(az, cz, f * dz);
+                const double r2_eff = r2 + 0.25 * soft.h * soft.h;
+                double t_ff, t_fb;
+                symmetrized_timestep(r2_eff, fast_rsqrt(r2_eff), dx, dy, dz,
+                                     pvx(j) - vxi, pvy(j) - vyi, pvz(j) - vzi,
+                                     G, mi + pm(j), e.ff, e.fb, t_ff, t_fb);
+                dt_min = Kokkos::fmin(dt_min, Kokkos::fmin(e.ff * t_ff, e.fb * t_fb));
+            }
+            pax(i) = ax; pay(i) = ay; paz(i) = az;
+            const double v2 = vxi * vxi + vyi * vyi + vzi * vzi;
+            const double a2 = ax * ax + ay * ay + az * az;
+            if (a2 > 0.0 && e.va > 0.0) {
+                const double dt_va = e.va * Kokkos::sqrt((v2 + EPS) / a2);
+                dt_min = Kokkos::fmin(dt_min, dt_va);
+            }
+            pdt(i) = dt_min;
+        });
+        return;
+    }
     acc_dt_range<false>(p, i0, ni, j0, nj, G, soft2, eta);
 }
 
@@ -234,6 +275,29 @@ void acceleration_range(Particles& p, int i0, int ni, int j0, int nj, double G, 
 #ifdef ENABLE_COLLISIONAL
     if (p.collisional) { force_range<true>(p, i0, ni, j0, nj, G, soft2); return; }
 #endif
+    if (g_softening.spline && soft2 > 0.0) {
+        const Softening soft = g_softening;
+        auto px = p.x, py = p.y, pz = p.z, pm = p.mass;
+        auto pax = p.ax, pay = p.ay, paz = p.az;
+        Kokkos::parallel_for("force_spline", ni, KOKKOS_LAMBDA(int ii) {
+            const int i = i0 + ii;
+            const double xi = px(i), yi = py(i), zi = pz(i);
+            double ax = 0, ay = 0, az = 0, cx = 0, cy = 0, cz = 0;
+            for (int jj = 0; jj < nj; jj++) {
+                const int j = j0 + jj;
+                if (j == i) continue;
+                const double dx = px(j) - xi, dy = py(j) - yi, dz = pz(j) - zi;
+                double g = 0, k = 0;
+                soft.spline_gk(dx * dx + dy * dy + dz * dz, g, k);
+                const double f = G * pm(j) * g;
+                kahan_add(ax, cx, f * dx);
+                kahan_add(ay, cy, f * dy);
+                kahan_add(az, cz, f * dz);
+            }
+            pax(i) = ax; pay(i) = ay; paz(i) = az;
+        });
+        return;
+    }
     force_range<false>(p, i0, ni, j0, nj, G, soft2);
 }
 
@@ -282,6 +346,35 @@ void gradient_correction_range(Particles& p, int i0, int ni, int j0, int nj, con
 #ifdef ENABLE_COLLISIONAL
     if (p.collisional) { grad_range<true>(p, i0, ni, j0, nj, si, sj, G, soft2, dt, write_gmag); return; }
 #endif
+    if (g_softening.spline && soft2 > 0.0) {
+        const Softening soft = g_softening;
+        const double coeff = G * dt * dt * GRAD_COEFF;
+        auto px = p.x, py = p.y, pz = p.z, pm = p.mass;
+        auto pax = p.ax, pay = p.ay, paz = p.az;
+        RawView isx{si.x}, isy{si.y}, isz{si.z}, jsx{sj.x}, jsy{sj.y}, jsz{sj.z};
+        const int ioff = si.offset, joff = sj.offset;
+        Kokkos::parallel_for("grad_spline", ni, KOKKOS_LAMBDA(int ii) {
+            const int i = i0 + ii;
+            const double xi = px(i), yi = py(i), zi = pz(i);
+            const double axi = isx(i - ioff), ayi = isy(i - ioff), azi = isz(i - ioff);
+            double sx = 0, sy = 0, sz = 0, cx = 0, cy = 0, cz = 0;
+            for (int jj = 0; jj < nj; jj++) {
+                const int j = j0 + jj;
+                if (j == i) continue;
+                const double dx = px(j) - xi, dy = py(j) - yi, dz = pz(j) - zi;
+                const double dax = jsx(j - joff) - axi, day = jsy(j - joff) - ayi, daz = jsz(j - joff) - azi;
+                double g = 0, k = 0;
+                soft.spline_gk(dx * dx + dy * dy + dz * dz, g, k);
+                const double c = coeff * pm(j);
+                const double rda = dx * dax + dy * day + dz * daz;
+                kahan_add(sx, cx, c * (g * dax + k * rda * dx));
+                kahan_add(sy, cy, c * (g * day + k * rda * dy));
+                kahan_add(sz, cz, c * (g * daz + k * rda * dz));
+            }
+            pax(i) = axi + sx; pay(i) = ayi + sy; paz(i) = azi + sz;
+        });
+        return;
+    }
     grad_range<false>(p, i0, ni, j0, nj, si, sj, G, soft2, dt, write_gmag);
 }
 

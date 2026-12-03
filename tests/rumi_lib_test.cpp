@@ -121,6 +121,10 @@ int main() {
         write_cfg(bad_tree, "USE_TREE = true\n");
         check("configure rejects USE_TREE = true", rumi_lib::configure(bad_tree.string().c_str(), 0) != 0);
 
+        const fs::path bad_fmm = work / "bad_fmm.cfg";
+        write_cfg(bad_fmm, "USE_FMM = true\n");
+        check("configure rejects USE_FMM = true", rumi_lib::configure(bad_fmm.string().c_str(), 0) != 0);
+
         const fs::path bad_sse = work / "bad_sse.cfg";
         write_cfg(bad_sse, "SSE_ENABLED = true\n", false);
         check("configure rejects SSE_ENABLED = true", rumi_lib::configure(bad_sse.string().c_str(), 0) != 0);
@@ -410,6 +414,35 @@ int main() {
         const int load_rc = rumi_lib::load_state(rst_dir.string().c_str(), host_blob_out);
         check("load_state cleanly returns 1 when built without HDF5", load_rc == 1, load_rc, 1);
 #endif
+    }
+
+    // 7. `set_mass` + `kick` followed directly by `advance` (no `set_particles` rebuild):
+    //    verifies active LogH subsystems refresh normalization scales when M_total changes and carry external kicks!
+    {
+        rumi_lib::configure(cfg.string().c_str(), 0);
+        std::vector<long long> id;
+        std::vector<double> m, x, v, rad;
+        std::vector<int> kw;
+        make_triple(G, id, m, x, v, kw, rad);
+        std::vector<int> kw_stars = {1, 1, 1};   // live stars (PN_BH_ONLY = true -> pure Newtonian, no E_pn masking!)
+        std::vector<double> rad_small = {0.0, 0.0, 0.0};
+        const double dt = 2e-6;
+        rumi_lib::set_particles(3, id.data(), m.data(), x.data(), v.data(), kw_stars.data(), rad_small.data(), G, dt);
+        double E0 = 0, B0 = 0;
+        rumi_lib::energy(G, &E0, &B0);
+        const double E_scale = std::fabs(E0);
+        rumi_lib::advance(dt, G);   // caches initial LogH scales for M_total = 27 Msun
+
+        const double dv_ext[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.5, -0.8, 0.4};
+        rumi_lib::kick(dv_ext);
+        std::vector<double> m_wind = {0.95 * m[0], m[1], m[2]};
+        rumi_lib::set_mass(m_wind.data(), rad_small.data(), G);
+        const double inv_pre = conserved_invariant(G);
+        rumi_lib::advance(dt, G);
+        const double inv_post = conserved_invariant(G);
+        check("set_mass + kick -> advance (Newtonian triple) conserves ledger <= 1e-9",
+              std::fabs(inv_post - inv_pre) / E_scale <= 1e-9,
+              std::fabs(inv_post - inv_pre) / E_scale, 1e-9);
     }
 
     rumi_lib::kokkos_finalize();

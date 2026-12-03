@@ -30,6 +30,13 @@ extern double tree_theta;               // Opening angle (default: 0.5)
 extern bool tree_grad_dipole;            // FSI gradient: cell acceleration dipole on accepted cells
 extern int tree_n_leaf;                 // Max particles per leaf (default: 32)
 extern int tree_n_group;                // Particles per traversal group (default: 64)
+
+// Fast Multipole Method configuration (collisionless single-rank FSI)
+extern bool use_fmm;                    // USE_FMM config toggle
+extern int fmm_threshold;               // Particle count above which FMM is used
+extern int fmm_order;                   // Solid-harmonic expansion order p (1..20)
+extern double fmm_theta;                // Opening angle
+extern int fmm_n_leaf;                  // Max particles per leaf
 // Forward declaration for distributed particles
 struct DistributedParticles;
 

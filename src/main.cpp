@@ -876,6 +876,11 @@ int main(int argc, char** argv) {
                 std::printf("Barnes-Hut tree: theta=%.2f, n_leaf=%d, n_group=%d, threshold=%d\n",
                             tree_theta, tree_n_leaf, tree_n_group, tree_threshold);
             }
+            if (use_fmm) {
+                std::printf("FMM self-gravity: p=%d, theta=%.2f, n_leaf=%d, threshold=%d, kernel=%s\n",
+                            fmm_order, fmm_theta, fmm_n_leaf, fmm_threshold,
+                            (g_softening.spline && soft_pc > 0.0) ? "spline" : "none");
+            }
 #ifdef ENABLE_COLLISIONAL
             if (g_collisional.enabled) {
                 std::printf("Collisional mode: r_ngb=%.2e, r_ngb_max=%.2e, eta_gbs=%.2e\n",

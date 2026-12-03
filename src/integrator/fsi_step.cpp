@@ -5,6 +5,7 @@
 #include "mpi_comm.h"
 #include "profiling.h"
 #include "tree.h"
+#include "fmm.h"
 #ifdef ENABLE_COLLISIONAL
 #include "collisional_config.h"
 #include "subsystem.h"
@@ -123,11 +124,27 @@ void drift_field_only(Particles& p, int start, int count, double dt) {
 #endif
 }
 
+namespace {
+void fmm_self_acceleration(Particles& p, const Kokkos::View<double*>& x, const Kokkos::View<double*>& y,
+                           const Kokkos::View<double*>& z, int start, int count, double G, double soft2) {
+    FmmParams prm;
+    prm.p = fmm_order;
+    prm.theta = fmm_theta;
+    prm.n_leaf = fmm_n_leaf;
+    prm.kernel = (g_softening.spline && soft2 > 0.0) ? 2 : 0;
+    prm.eps = prm.kernel == 2 ? std::sqrt(soft2) : 0.0;
+    prm.G = G;
+    Kokkos::View<int*> empty_sid;
+    fmm_accelerations(x, y, z, p.mass, empty_sid, start, count, prm, p.ax, p.ay, p.az);
+}
+}  // namespace
+
 void fsi_step(Particles& p, int start, int count,
               double G, double soft2, double dt, bool forces_valid,
               bool force_direct_n2) {
     g_subset_hist.record(SubsetHistogram::FSI_STEP, count);
     bool tree_mode = !force_direct_n2 && (use_tree && count >= tree_threshold);
+    bool fmm_mode = !force_direct_n2 && (use_fmm && count >= fmm_threshold);
     bool tree_built = false;
 #ifdef ENABLE_COLLISIONAL
     cm_tide::KickSrcScope cmt_src(start, count, dt, G);   // self kicks: the set is its own source
@@ -135,6 +152,14 @@ void fsi_step(Particles& p, int start, int count,
 
     // U kick (dt/6)
     if (forces_valid) {
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else if (fmm_mode) {
+        g_profiler.start();
+        fmm_self_acceleration(p, p.x, p.y, p.z, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE);
         g_profiler.start();
         force_err_inject(p, start, count, count);
         kick_velocities(p, start, count, dt * FSI_KICK);
@@ -180,7 +205,31 @@ void fsi_step(Particles& p, int start, int count,
     }
 
     // U-tilde kick (2dt/3)
-    if (tree_mode) {
+    if (fmm_mode) {
+        // Chin & Chen (2005) / Rowlands (1991) 4th-order FSI modified force:
+        // a_tilde(x) = a(x + (dt^2 / 24) a(x)) = a(x) + (dt^2 / 24) (da/dx) a(x) + O(dt^4),
+        // preserving exact pairwise momentum conservation and both unsoftened & spline near fields.
+        g_profiler.start();
+        fmm_self_acceleration(p, p.x, p.y, p.z, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE);
+        g_profiler.start();
+        const double tau = dt * dt * GRAD_COEFF;
+        RawView px{p.x.data()}, py{p.y.data()}, pz{p.z.data()};
+        RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+        RawView sx{p.scratch1.data()}, sy{p.scratch2.data()}, sz{p.scratch3.data()};
+        small_for("fmm_chin_shift", count, KOKKOS_LAMBDA(int ii) {
+            int i = start + ii;
+            sx(i) = px(i) + tau * pax(i);
+            sy(i) = py(i) + tau * pay(i);
+            sz(i) = pz(i) + tau * paz(i);
+        });
+        fmm_self_acceleration(p, p.scratch1, p.scratch2, p.scratch3, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_GRAD);
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_MOD_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else if (tree_mode) {
         g_profiler.start();
         if (!tree_built) {
             g_octree.n_leaf = tree_n_leaf;
@@ -233,7 +282,15 @@ void fsi_step(Particles& p, int start, int count,
     }
 
     // U kick (dt/6)
-    if (tree_mode) {
+    if (fmm_mode) {
+        g_profiler.start();
+        fmm_self_acceleration(p, p.x, p.y, p.z, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE);
+        g_profiler.start();
+        force_err_inject(p, start, count, count);
+        kick_velocities(p, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else if (tree_mode) {
         g_profiler.start();
         g_octree.refresh_positions(p);
         tree_self_acceleration(p, g_octree, start, count, G, soft2);

@@ -165,6 +165,7 @@ int configure(const char* config_file, int verbose) {
     auto fail = [](const char* m) { std::fprintf(stderr, "RUMI++ library: %s\n", m); return 1; };
     if (!g_collisional.enabled) return fail("needs COLLISIONAL = true");
     if (use_tree) return fail("USE_TREE is not supported");
+    if (use_fmm) return fail("USE_FMM is not supported");
     if (cfg.get_str("INTEGRATOR") != "hhs") return fail("needs INTEGRATOR = hhs");
     if (g_collisional.eta_restart > 0.0) return fail("ETA_RESTART > 0 (step restarts) is not supported: use PRESET = cluster or ETA_RESTART = 0");
     if (g_collisional.sse_enabled) return fail("SSE_ENABLED: the host evolves the stars");
@@ -360,6 +361,16 @@ void kick(const double* dv) {
     if (!bcast_flag(dv != nullptr)) return;
     const std::vector<double> d = from_root(dv, 3 * (size_t)nslots);
     const double dK = add_by_slot(d, W().vx, W().vy, W().vz, true);
+    if (dK != 0.0) {
+        for (auto& sub : g_subsystem_mgr.active) {
+            if (!sub.has_aux_vel) continue;
+            for (int b = 0; b < sub.n_bodies; b++) {
+                const int k = sub.particle_ids[b];
+                if (k >= 0 && k < nslots)
+                    for (int c = 0; c < 3; c++) sub.aux_vel_phys[b * 3 + c] += d[3 * k + c];
+            }
+        }
+    }
     L.W_kick += dK; L.W_kick_abs += std::fabs(dK);
     T.h2d += secs(t0);
 }
@@ -410,6 +421,7 @@ void set_mass(const double* m_in, const double* r_in, double G) {
         Kokkos::deep_copy(p.mass, hm);
         const double dU = potential_change(p, touched, dmass, mbar, G);   // with the new masses on the device
         g_energy_books.E_sse += -KE_change - dU;
+        for (auto& sub : g_subsystem_mgr.active) { sub.scales_set = false; sub.has_aux_vel = false; }
         T.n_set_mass++;
     }
     if (radius_changed) Kokkos::deep_copy(p.stellar_radius, hr);
