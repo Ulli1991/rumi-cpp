@@ -571,6 +571,23 @@ if(ENABLE_COLLISIONAL)
     endif()
     add_test(NAME rumi_lib_unit COMMAND rumi-lib-test)
     set_tests_properties(rumi_lib_unit PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+
+    # GIZMO, KETJU, and classic literature hard few-body benchmarks (tests/fewbody_literature_test.cpp; ctest fewbody_literature)
+    add_executable(fewbody-literature-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/fewbody_literature_test.cpp)
+    target_include_directories(fewbody-literature-test PRIVATE
+        ${SRC_DIR}/lib ${SRC_DIR}/core ${SRC_DIR}/collisional ${SRC_DIR}/gravity ${SRC_DIR}/integrator)
+    target_compile_definitions(fewbody-literature-test PRIVATE ENABLE_COLLISIONAL)
+    target_compile_features(fewbody-literature-test PRIVATE cxx_std_17)
+    target_link_libraries(fewbody-literature-test ${_rumi_test_lib})
+    if(ENABLE_MSTAR)
+        target_compile_definitions(fewbody-literature-test PRIVATE ENABLE_MSTAR)
+        target_link_libraries(fewbody-literature-test mstar::mstar)
+    endif()
+    if(USE_HDF5 AND HDF5_FOUND AND TARGET rumi)
+        target_link_libraries(fewbody-literature-test ${HDF5_C_LIBRARIES})
+    endif()
+    add_test(NAME fewbody_literature COMMAND fewbody-literature-test)
+    set_tests_properties(fewbody_literature PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
 endif()
 
 # KETJU integrator unit-test cases (tests/mstar_reference/README.md): integration and mergers through the library path
