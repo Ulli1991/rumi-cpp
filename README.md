@@ -61,8 +61,7 @@ Requires a C++17 compiler (Kokkos 5.0 enables C++20), CMake $\ge 3.16$, and a Ko
 ```bash
 git clone https://github.com/Ulli1991/rumi-cpp.git && cd rumi-cpp
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DKokkos_ROOT=/path/to/kokkos \
-  -DENABLE_COLLISIONAL=ON
+  -DKokkos_ROOT=/path/to/kokkos
 cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure -j$(nproc)
 ```
@@ -71,16 +70,12 @@ ctest --test-dir build --output-on-failure -j$(nproc)
 
 | Option | Default | Description |
 |---|---|---|
-| `ENABLE_COLLISIONAL` | `OFF` | Unsoftened collisional $N$-body: subsystems (LogH/GBS, SDAR, Kepler, secular), 1–3.5PN, spins, mergers, TDEs, runtime SSE |
+| `ENABLE_COLLISIONAL` | `ON` | Unsoftened collisional $N$-body: subsystems (LogH/GBS, SDAR, Kepler, secular), 1–3.5PN, spins, mergers, TDEs, runtime SSE |
 | `ENABLE_MSTAR` | `OFF` | Link optional Kokkos GPU MSTAR regulariser (`extern/mstar` submodule, **GPLv3**) for $N > 8$ groups ([docs/MSTAR.md](docs/MSTAR.md)) |
 | `BUILD_RUMI_LIBRARY` | `OFF` | Build & install `librumi.a`, `rumi_lib.h` and `rumi-lib.mk` for host hydro codes ([docs/LIBRARY.md](docs/LIBRARY.md)) |
-| `USE_MPI` | `OFF` | MPI parallelisation (replicated particles, distributed force/potential slices; sub-communicator safe in library mode) |
-| `USE_GPU_AWARE_MPI` | `OFF` | Pass device pointers directly to CUDA/ROCm-aware MPI |
-| `USE_NCCL` | `OFF` | Per-particle device allgathers over NCCL on multi-GPU CUDA nodes |
-| `USE_HDF5` | `ON` (if found) | Bit-exact HDF5 restart files and LUNA-compatible snapshots |
-| `RSQRT_NEWTON` | `ON` | Refine device `rsqrt` with one Newton–Raphson step (~0.5 ulp, matching CPU FP64 accuracy at ~4% cost) |
-| `ACCURATE_RSQRT` | `OFF` | Force IEEE `1.0 / sqrt(x)` on device kernels instead of hardware `rsqrt` |
-| `DT_FP32_PREREJECT` | `ON` | Conservative FP32 pair pre-rejection in the device time-step kernel (bit-identical to full FP64) |
+| `USE_MPI` | `ON` (if found) | MPI parallelisation (auto-detected; GPU-aware MPI probed automatically at runtime; sub-communicator safe in library mode) |
+| `USE_NCCL` | `ON` (if found) | Per-particle device allgathers over NCCL on multi-GPU CUDA + MPI builds |
+| `USE_HDF5` | `ON` (if found) | Bit-exact HDF5 restart files and single-file GADGET-4/GIZMO/LUNA snapshots |
 | `RUMI_KETJU_REFERENCE_TESTS` | `ON` | Build & register the 29 KETJU reference tests (`ctest -L ketju_reference`) when `ENABLE_COLLISIONAL=ON` |
 | `RUMI_ENZYME_TESTS` | `OFF` | Build Enzyme LLVM-18 AD symplecticity & Hamiltonian gradient tests ([docs/ENZYME.md](docs/ENZYME.md)) |
 | `LUNA_PYTHON` | empty | Python interpreter with `luna` installed, enabling the `luna_reader` HDF5 snapshot compatibility test |
@@ -91,10 +86,7 @@ ctest --test-dir build --output-on-failure -j$(nproc)
 module load gcc/13 cuda/12.6 openmpi_gpu/5.0 hdf5-serial/1.14.1
 
 cmake -S . -B build-mpi -DCMAKE_BUILD_TYPE=Release \
-  -DKokkos_ROOT=$HOME/kokkos-cuda-mpi \
-  -DUSE_MPI=ON \
-  -DUSE_GPU_AWARE_MPI=ON \
-  -DENABLE_COLLISIONAL=ON
+  -DKokkos_ROOT=$HOME/kokkos-cuda-mpi
 cmake --build build-mpi -j$(nproc)
 ```
 

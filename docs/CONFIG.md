@@ -1,6 +1,6 @@
 # Config reference
 
-All 181 keys of the config file (`config.txt`, or `--config <file>`), generated from the parameter table in `src/core/params.cpp` by `scripts/gen_config_md.py`. Every key has one default, in that table; an unknown key in a config file is an error. Each run writes the effective value of every key, and whether it came from the file or the default, to `run_params.txt`.
+All 183 keys of the config file (`config.txt`, or `--config <file>`), generated from the parameter table in `src/core/params.cpp` by `scripts/gen_config_md.py`. Every key has one default, in that table; an unknown key in a config file is an error. Each run writes the effective value of every key, and whether it came from the file or the default, to `run_params.txt`.
 
 Levels:
 
@@ -202,12 +202,14 @@ Levels:
 | `TREE_N_LEAF` | int | `32` | internal |  | Largest leaf cell |
 | `TREE_N_GROUP` | int | `64` | internal |  | Particles per tree traversal group |
 | `TREE_GRAD_DIPOLE` | bool | `true` | internal |  | FSI gradient term of accepted tree cells with the acceleration dipole (monopole only: false) |
-| `USE_FMM` | bool | `false` | internal |  | Spherical-harmonics FMM self-forces above FMM_THRESHOLD (INTEGRATOR = fsi, single rank, not with COLLISIONAL or USE_TREE) |
-| `FMM_THRESHOLD` | int | `10000` | internal |  | FMM self-forces above this count |
+| `USE_FMM` | bool | `false` | internal |  | Spherical-harmonics FMM self-forces above FMM_THRESHOLD (INTEGRATOR = fsi, or INTEGRATOR = hhs with FMM_HHS_MODE != off; single rank, not with USE_TREE) |
+| `FMM_THRESHOLD` | int | `10000` | internal |  | FMM self/cross-forces above this count |
 | `FMM_ORDER` | int | `8` | internal |  | FMM solid-harmonic expansion order p (1..20) |
 | `FMM_THETA` | double | `0.5` | internal |  | FMM opening angle: r_A + r_B < theta \|z_A - z_B\| |
 | `FMM_N_LEAF` | int | `64` | internal |  | Particles per FMM leaf cell |
-| `FMM_PLURALISM` | int | `0` | internal |  | Barnes (2026) FMM root-box pluralism: 0 = fixed lab octree; M >= 1 = average M rotated/scaled/shifted trees |
+| `FMM_GRID_ROTATIONS` | int | `0` | internal |  | Randomized FMM domain rotations + octave origin shifts: 0 = fixed lab octree; M >= 1 = average M rotated/shifted trees |
+| `FMM_HHS_MODE` | string | `off` | **experiment** | off\|depth0_slow\|depth0_all | Hybrid FMM + N^2 in HHS-FSI (single rank, depth == 0 only; depth >= 1 stays exact O(N^2)): depth0_slow = FMM on depth-0 slow bulk & dt_sums only (S<->F stays exact N^2); depth0_all = also FMM on depth-0 S<->F cross kicks |
+| `FMM_MIN_FAR_SEP_PC` | double | `-1.0` | **experiment** |  | Hard near-field P2P radius (pc) for FMM: any cell pair closer than this uses exact fp64 P2P (-1: max(2 * R_NGB_MAX, 0.2) when COLLISIONAL, 0 otherwise) |
 | `TREE_DT_MIN_N` | int | `-1` | internal |  | Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, 300000 with FLYBY_CM_VELOCITY) |
 | `TREE_NGB_MIN_N` | int | `-1` | internal |  | The same for the neighbour search (-1: host builds 2048, GPU 32768) |
 | `TREE_DT_CPU_MAX` | int | `0` | internal |  | Host-thread tree search for sets up to this size (host builds / APUs; 0: off) |
@@ -323,6 +325,7 @@ Levels:
 | `NBODY_TILE256_MIN` | N^2 kernel: 256-thread tiles from this set size (GPUs; default 131072) |
 | `NBODY_N2_P` | N^2 kernels: force P = 1, 2, 4 threads per sink (default per kernel, results identical) |
 | `NBODY_N2_R` | N^2 kernels: force teams of TS / R threads, R = 1, 2 (default per kernel, results identical) |
+| `NBODY_GPU_AWARE_MPI` | =0/1: override auto-detected CUDA/ROCm GPU-aware MPI buffer support for tree allreduces |
 
 <!-- notes: written by hand below this line; gen_config_md.py keeps them -->
 

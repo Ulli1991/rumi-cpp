@@ -478,11 +478,10 @@ int main(int argc, char** argv) {
             std::cout << std::flush;
             if (n_ranks > 1) {
                 std::printf("\nMPI: %d ranks\n", n_ranks);
-#if EFFECTIVE_GPU_AWARE_MPI
-                std::printf("GPU-aware MPI: ENABLED\n");
-#else
-                std::printf("GPU-aware MPI: disabled (host-staged transfers)\n");
-#endif
+                if (gpu_aware_mpi_enabled())
+                    std::printf("GPU-aware MPI: ENABLED\n");
+                else
+                    std::printf("GPU-aware MPI: disabled (host-staged transfers)\n");
             }
         }
         MPIComm::barrier();
@@ -898,9 +897,12 @@ int main(int argc, char** argv) {
                             tree_theta, tree_n_leaf, tree_n_group, tree_threshold);
             }
             if (use_fmm) {
-                std::printf("FMM self-gravity: p=%d, theta=%.2f, n_leaf=%d, threshold=%d, kernel=%s\n",
+                std::printf("FMM self-gravity: p=%d, theta=%.2f, n_leaf=%d, threshold=%d, kernel=%s%s\n",
                             fmm_order, fmm_theta, fmm_n_leaf, fmm_threshold,
-                            (g_softening.spline && soft_pc > 0.0) ? "spline" : "none");
+                            (g_softening.spline && soft_pc > 0.0) ? "spline" : "none",
+                            (integrator == "hhs" && fmm_hhs_mode > 0)
+                                ? (fmm_hhs_mode == 1 ? ", hhs_mode=depth0_slow" : ", hhs_mode=depth0_all")
+                                : "");
             }
 #ifdef ENABLE_COLLISIONAL
             if (g_collisional.enabled) {
@@ -1400,12 +1402,14 @@ int main(int argc, char** argv) {
 #endif
             if (my_rank == 0) std::printf("FSI global step: %.4e Myr\n", dt_global * g_units.time_unit_myr);
             g_step_in_progress = step + 1;
+            bool fsi_forces_valid = false;
             while (t < t_final) {
                 auto step_t0 = std::chrono::high_resolution_clock::now();
                 g_profiler.start();   // STEP
                 { StepProfiler::Region r_(g_profiler, StepProfiler::TIDAL); tidal_kick(work_p, 0.5 * dt_global, G, g_energy_books); }
-                // In replicated mode, work_p contains all particles on all ranks
-                { StepProfiler::Region r_(g_profiler, StepProfiler::HHS); fsi_step(work_p, 0, work_p.N, G, soft2, dt_global); }
+                // In replicated mode, work_p contains all particles on all ranks; FSAL-chain closing self-accelerations
+                { StepProfiler::Region r_(g_profiler, StepProfiler::HHS); fsi_step(work_p, 0, work_p.N, G, soft2, dt_global, fsi_forces_valid); }
+                fsi_forces_valid = can_reuse_slow_forces(work_p);
                 tidal_drift_reference(dt_global);
                 { StepProfiler::Region r_(g_profiler, StepProfiler::TIDAL); tidal_kick(work_p, 0.5 * dt_global, G, g_energy_books); }
 #ifdef ENABLE_COLLISIONAL
@@ -1415,6 +1419,7 @@ int main(int argc, char** argv) {
                     if (use_distributed) dp.sync_count();
                     g_subsystem_mgr.rebuild_pid_to_idx(work_p);
                     g_subsystem_mgr.update_particle_flags(work_p);
+                    fsi_forces_valid = false;
                 }
 #endif
                 t += dt_global;

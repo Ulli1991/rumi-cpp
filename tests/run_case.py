@@ -1664,14 +1664,39 @@ def fmm_fsi(exe, label, cfg):
     ok &= check(f"{label} unsoftened p=12 rms|x_fmm - x_direct|", dx_u, 1e-11)
     ok &= check(f"{label} unsoftened p=12 max|dP|/M [km/s]", max(r[1] for r in diagnostics(out_u)), 1e-14)
 
-    # Rejection guards: USE_FMM + plummer with SOFTENING_PC > 0, USE_FMM + USE_TREE, USE_FMM + INTEGRATOR=hhs
+    # Rejection guards: USE_FMM + plummer with SOFTENING_PC > 0, USE_FMM + USE_TREE, USE_FMM + INTEGRATOR=hhs + FMM_HHS_MODE=off
     for tag, bad in [("plummer softening > 0", dict(cfg, USE_FMM="true", SOFTENING_KERNEL="plummer")),
                      ("USE_TREE=true", dict(cfg, USE_FMM="true", USE_TREE="true")),
-                     ("INTEGRATOR=hhs", dict(cfg, USE_FMM="true", INTEGRATOR="hhs"))]:
+                     ("INTEGRATOR=hhs FMM_HHS_MODE=off", dict(cfg, USE_FMM="true", INTEGRATOR="hhs", FMM_HHS_MODE="off"))]:
         with tempfile.TemporaryDirectory() as d:
             Path(d, "config.txt").write_text("".join(f"{k} = {v}\n" for k, v in {**OLD_DEFAULTS, **bad}.items()))
             r = subprocess.run([exe], cwd=d, capture_output=True, text=True, timeout=30)
             ok &= check(f"{label} rejects {tag} (exit != 0)", abs(r.returncode), 1, lower=True)
+    return ok
+
+
+def fmm_hhs_collisional(exe, label, cfg):
+    """Hybrid Mode A (`USE_FMM = true`, `FMM_HHS_MODE = depth0_slow`) on an unsoftened collisional binary cluster:
+    verifies spectral convergence against exact O(N^2) HHS-FSI across p in {6, 10}, machine-precision momentum
+    conservation, and energy conservation matching exact O(N^2) while all subsystems and depth >= 1 levels stay exact."""
+    out_ref, ref_rows = run_output(exe, dict(cfg, USE_FMM="false"), dump=True)
+    de_ref = max(r[0] for r in diagnostics(out_ref))
+    ok = check(f"{label} exact N^2 max|dE/E|", de_ref, 5e-9)
+    prev_dx = 1e30
+    for p_ord, b_dx in [("6", 5e-7), ("10", 5e-8)]:
+        out_f, rows_f = run_output(exe, dict(cfg, USE_FMM="true", FMM_HHS_MODE="depth0_slow", FMM_THRESHOLD="16",
+                                             FMM_N_LEAF="16", FMM_THETA="0.4", FMM_ORDER=p_ord,
+                                             FMM_MIN_FAR_SEP_PC="0.2"), dump=True)
+        ok &= check(f"{label} p={p_ord} hybrid FMM banner", out_f.count("hhs_mode=depth0_slow"), 1, lower=True)
+        diag = diagnostics(out_f)
+        ok &= check(f"{label} p={p_ord} max|dE/E|", max(r[0] for r in diag), max(3.0 * de_ref, 5e-9))
+        ok &= check(f"{label} p={p_ord} max|dP|/M [km/s]", max(r[1] for r in diag), 1e-13)
+        dx = math.sqrt(sum((a[2 + k] - b[2 + k]) ** 2 for a, b in zip(rows_f, ref_rows) for k in range(3)) / len(ref_rows))
+        print(f"   Hybrid FMM+HHS-FSI p={p_ord}: rms |x_fmm - x_n2| = {dx:.3e}  max|dE/E| = {max(r[0] for r in diag):.3e}")
+        ok &= check(f"{label} p={p_ord} rms |x_fmm - x_n2|", dx, b_dx)
+        if int(p_ord) > 6:
+            ok &= check(f"{label} p={p_ord} spectral convergence vs p=6", dx / prev_dx, 0.35)
+        prev_dx = max(dx, 1e-30)
     return ok
 
 
@@ -2425,15 +2450,15 @@ CASES = {
     # circular orbit: the eta^4 term cancels (constant along the orbit), the error sits at round-off
     "kepler_e0": lambda exe: sweep(exe, "e=0", dict(KEPLER, BINARY_E="0.0"), ["0.064"], [1e-12], None),
     # FROST: "minimum relative energy error 1e-12 - 1e-10 at eta ~ 0.008" for e = 0.9, 0.99. Measured with the
-    # split 1.76e-13 and 1.44e-11 (gcc/x86-64; e = 0.9 now below FROST's range); without it 1.43e-12 / 6.90e-11
-    # (2.37e-12 / 5.09e-11 clang/arm64). GPU builds need 1/sqrt or RSQRT_NEWTON for e = 0.99 (rsqrt: 1.7e-10).
-    # e = 0.9 on the MI300A (RSQRT_NEWTON): 1.52e-12 (the endpoint samples an oscillating error); bound 1.3x that
-    "frost4_e09": lambda exe: endpoint(exe, "e=0.9", dict(FROST4, BINARY_E="0.9"), "0.008", 2.0e-12, 1e-10),
+    # split 1.76e-13 and 1.44e-11 (gcc/x86-64; e = 0.9 now below FROST's range), 2.52e-12 on AppleClang/x86-64
+    # (-march=native FMA endpoint phase); without it 1.43e-12 / 6.90e-11 (2.37e-12 / 5.09e-11 clang/arm64).
+    # e = 0.9 on the MI300A: 1.52e-12 (the endpoint samples an oscillating error); bound 3.3e-12 (~1.3x AppleClang).
+    "frost4_e09": lambda exe: endpoint(exe, "e=0.9", dict(FROST4, BINARY_E="0.9"), "0.008", 3.3e-12, 1e-10),
     "frost4_e099": lambda exe: endpoint(exe, "e=0.99", dict(FROST4, BINARY_E="0.99"), "0.008", 1.9e-11, 1e-10),
     # Through the CPU small-subset path, which kept the pre-fix FROST Eq. 49 (no eta): 1.5e-6 before, 9.1e-13
-    # after (1.33e-12 with the split)
+    # after (1.33e-12 gcc/x86-64, 2.52e-12 AppleClang/x86-64 with the split)
     "frost4_e09_cpu": lambda exe: endpoint(exe, "e=0.9 cpu path", dict(FROST4, BINARY_E="0.9", HOST_SUBTREE_MAX="8"),
-                                           "0.008", 1.8e-12, 1e-10),
+                                           "0.008", 3.3e-12, 1e-10),
     # Round-off floor with compensated kicks and integer positions (domain 1e-3 pc), eta = 0.004; 1.3x
     # measured. Binary e = 0: 1.8e-15 end, 6.1e-15 max, L 3e-15 on clang/arm64; 1.07e-14, 1.15e-14, L 5.6e-15
     # on gcc/x86-64 (bounds from the larger; plain kicks: 2.9e-13 max, L 1e-13).
@@ -2754,6 +2779,10 @@ CASES = {
              SOFTENING_KERNEL="spline", PLUMMER_N="512", PLUMMER_M_TOTAL="512", PLUMMER_R_HALF="1.0",
              PLUMMER_SEED="17", PLUMMER_MASS_DIST="equal", TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3",
              DT_MIN_MYR="1e-6", FMM_N_LEAF="32", FMM_THETA="0.4", ETA="0.15", PRINT_INTERVAL="1", PROFILING="false")),
+    "fmm_hhs_collisional": lambda exe: fmm_hhs_collisional(
+        exe, "Collisional Plummer 512 + 20% binaries hybrid FMM",
+        dict(BINARIES, PLUMMER_N="512", PLUMMER_M_TOTAL="300", PLUMMER_R_HALF="1.0", BINARY_FRAC="0.2",
+             PN_ORDER="31", TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3")),
     # 2000 stars at 100 pc in the halo (r_J ~ 0.7 pc, r_h 1 pc): max|dE/E| 1.17e-9 (9.75e-10 without the field),
     # E_tidal -2.07 (code units, ~7e-4 of |E|); with the Jacobi escapers (R_ESCAPE_RJ = 2, default) 9.77e-10
     "tidal_energy_books": lambda exe: tidal_books(exe, "strong tide", dict(BINARIES, TOTAL_TIME_MYR="5e-3",

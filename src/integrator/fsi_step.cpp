@@ -125,7 +125,7 @@ void drift_field_only(Particles& p, int start, int count, double dt) {
 }
 
 namespace {
-uint64_t g_fmm_plural_call = 0;
+uint64_t g_fmm_rot_call = 0;
 
 FmmParams make_fmm_params(const Particles& p, double G, double soft2) {
     (void)p;
@@ -133,11 +133,12 @@ FmmParams make_fmm_params(const Particles& p, double G, double soft2) {
     prm.p = fmm_order;
     prm.theta = fmm_theta;
     prm.n_leaf = fmm_n_leaf;
-    prm.pluralism = fmm_pluralism;
-    if (fmm_pluralism > 0) prm.seed = 0x9e3779b97f4a7c15ULL + 0xbf58476d1ce4e5b9ULL * (++g_fmm_plural_call);
+    prm.grid_rotations = fmm_grid_rotations;
+    if (fmm_grid_rotations > 0) prm.seed = 0x9e3779b97f4a7c15ULL + 0xbf58476d1ce4e5b9ULL * (++g_fmm_rot_call);
     prm.kernel = (g_softening.spline && soft2 > 0.0) ? 2 : 0;
     prm.eps = prm.kernel == 2 ? std::sqrt(soft2) : 0.0;
     prm.G = G;
+    prm.min_far_sep = std::max(prm.min_far_sep, fmm_min_far_sep);
 #ifdef ENABLE_COLLISIONAL
     if (p.collisional) prm.min_far_sep = std::max(prm.min_far_sep, g_collisional.r_ngb_max);
 #endif
@@ -159,6 +160,78 @@ void fmm_self_acceleration(Particles& p, const Kokkos::View<double*>& x, const K
     fmm_accelerations(x, y, z, p.mass, fmm_sid_view(p), start, count, prm, p.ax, p.ay, p.az);
 }
 }  // namespace
+
+void fmm_self_acceleration_range(Particles& p, int start, int count, double G, double soft2) {
+    fmm_self_acceleration(p, p.x, p.y, p.z, start, count, G, soft2);
+}
+
+void fmm_cross_acceleration(Particles& p, int slow_start, int slow_count, int fast_count, double G, double soft2) {
+    if (slow_count <= 0 || fast_count <= 0) return;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cross_split = slow_count;
+    fmm_accelerations(p.x, p.y, p.z, p.mass, fmm_sid_view(p), slow_start, slow_count + fast_count,
+                      prm, p.ax, p.ay, p.az);
+}
+
+void fmm_cross_acceleration_and_gradient(Particles& p, int slow_start, int slow_count, int fast_count,
+                                         double G, double soft2, double dt) {
+    if (slow_count <= 0 || fast_count <= 0) return;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cross_split = slow_count;
+    const int tot = slow_count + fast_count;
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), slow_start, tot,
+                                   prm, dt * dt * GRAD_COEFF, p.ax, p.ay, p.az,
+                                   p.scratch1, p.scratch2, p.scratch3, -1);
+    RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+    RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+#ifdef ENABLE_COLLISIONAL
+    RawView gm{p.collisional ? p.grad_mag.data() : nullptr};
+    const double inv_dt2 = 1.0 / (dt * dt);
+    small_for("fmm_cross_grad_apply", tot, KOKKOS_LAMBDA(int ii) {
+        const int i = slow_start + ii;
+        const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+        pax(i) += dgx; pay(i) += dgy; paz(i) += dgz;
+        if (gm.ptr) gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz) * inv_dt2;
+    });
+#else
+    small_for("fmm_cross_grad_apply", tot, KOKKOS_LAMBDA(int ii) {
+        const int i = slow_start + ii;
+        pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+    });
+#endif
+}
+
+void fmm_cross_gradient_from_snapshot(Particles& p, int slow_start, int slow_count, int fast_count,
+                                      const Kokkos::View<double*>& snap_ax, const Kokkos::View<double*>& snap_ay,
+                                      const Kokkos::View<double*>& snap_az, double G, double soft2, double dt) {
+    if (slow_count <= 0 || fast_count <= 0) return;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cross_split = slow_count;
+    const int tot = slow_count + fast_count;
+    // Pass 1 writes S<->F cross accelerations into scratch4..6 (leaving p.ax..az untouched!), while Pass 2 contracts
+    // the bipartite Jacobian against snap_ax..az into scratch1..3.
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), slow_start, tot,
+                                   prm, dt * dt * GRAD_COEFF, p.scratch4, p.scratch5, p.scratch6,
+                                   p.scratch1, p.scratch2, p.scratch3, -1, nullptr,
+                                   snap_ax, snap_ay, snap_az);
+    RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+    RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+#ifdef ENABLE_COLLISIONAL
+    RawView gm{p.collisional ? p.grad_mag.data() : nullptr};
+    const double inv_dt2 = 1.0 / (dt * dt);
+    small_for("fmm_cross_snap_apply", tot, KOKKOS_LAMBDA(int ii) {
+        const int i = slow_start + ii;
+        const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+        pax(i) += dgx; pay(i) += dgy; paz(i) += dgz;
+        if (gm.ptr) gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz) * inv_dt2;
+    });
+#else
+    small_for("fmm_cross_snap_apply", tot, KOKKOS_LAMBDA(int ii) {
+        const int i = slow_start + ii;
+        pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+    });
+#endif
+}
 
 void fsi_step(Particles& p, int start, int count,
               double G, double soft2, double dt, bool forces_valid,

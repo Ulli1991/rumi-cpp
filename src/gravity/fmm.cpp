@@ -25,7 +25,6 @@ namespace {
 using kc = Kokkos::complex<double>;
 constexpr int PMAX = 20;
 constexpr int TRI_MAX = (PMAX + 1) * (PMAX + 2) / 2;
-constexpr int NR_MAX = (PMAX + 1) * (PMAX + 1);
 constexpr int MORTON_BITS = 21;
 
 KOKKOS_INLINE_FUNCTION int tri(int n, int m) { return n * (n + 1) / 2 + m; }
@@ -217,7 +216,7 @@ struct State {
     Kokkos::View<double*> sax, say, saz, sw, gx, gy, gz;
     Kokkos::View<double*> px, py, pz, pax, pay, paz, pgx, pgy, pgz;
     Kokkos::View<double*> aax, aay, aaz, agx, agy, agz, eax, eay, eaz;
-    Kokkos::View<int*> ssid;
+    Kokkos::View<int*> ssid, sgrp;
     Kokkos::View<int*> cbeg, cend, cparent, cfirst, cnchild;
     Kokkos::View<double*[4]> cz;                    // centre of mass, rmax
     Kokkos::View<double**, Kokkos::LayoutRight> M, L;
@@ -282,7 +281,7 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     ensure(S.keys, n, "fmm_keys"); ensure(S.perm, n, "fmm_perm");
     ensure(S.sx, n, "fmm_sx"); ensure(S.sy, n, "fmm_sy"); ensure(S.sz, n, "fmm_sz"); ensure(S.sm, n, "fmm_sm");
     ensure(S.ax, n, "fmm_ax"); ensure(S.ay, n, "fmm_ay"); ensure(S.az, n, "fmm_az"); ensure(S.ssid, n, "fmm_ssid");
-    ensure(S.leaf_of, n, "fmm_leaf_of");
+    ensure(S.sgrp, n, "fmm_sgrp"); ensure(S.leaf_of, n, "fmm_leaf_of");
     double lo[3], hi[3];
     {
         Kokkos::MinMaxScalar<double> rx, ry, rz;
@@ -333,12 +332,15 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     auto perm_n = Kokkos::subview(perm, Kokkos::make_pair(0, n));
     Kokkos::Experimental::sort_by_key(Kokkos::DefaultExecutionSpace(), keys_n, perm_n);
     auto sx = S.sx, sy = S.sy, sz = S.sz, sm = S.sm;
-    auto ssid = S.ssid;
+    auto ssid = S.ssid, sgrp = S.sgrp;
     const bool has_sid = sid.extent(0) > 0;
+    const bool cross_mode = prm.cross_split >= 0 && prm.cross_split <= n;
+    const int csplit = prm.cross_split;
     Kokkos::parallel_for("fmm_gather", n, KOKKOS_LAMBDA(int k) {
-        int i = i0 + perm(k);
+        const int orig = perm(k), i = i0 + orig;
         sx(k) = x(i); sy(k) = y(i); sz(k) = z(i); sm(k) = m(i);
         ssid(k) = has_sid ? sid(i) : -1;
+        sgrp(k) = cross_mode ? (orig < csplit ? 0 : 1) : 0;
     });
 
     // ---- tree topology on the host from the sorted keys (BFS order: levels contiguous) ------------------------
@@ -452,7 +454,7 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     Kokkos::fence();
     double t1 = now();
 
-    // ---- upward pass: P2M at leaves, M2M level by level ---------------------------------------------------------
+    // ---- upward pass + downward pass helpers (reused for bipartite cross mode & Rantala Pass-2 dipole) ----------
     const int n_levels = (int)level_start.size() - 1;
     auto run_m2m = [&]() {
         for (int lev = n_levels - 2; lev >= 0; lev--) {
@@ -480,20 +482,23 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             });
         }
     };
-    Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, nc), Kokkos::ALL), 0.0);
-    Kokkos::parallel_for("fmm_p2m", nl, KOKKOS_LAMBDA(int q) {
-        const int c = leaves(q);
-        kc Y[TRI_MAX];
-        double* Mc = &M(c, 0);
-        for (int k = cbeg(c); k < cend(c); k++) {
-            reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
-            for (int nn = 0; nn <= p; nn++)
-                for (int mm = 0; mm <= nn; mm++) addR(Mc, nn, mm, sm(k) * Kokkos::conj(Y[tri(nn, mm)]));
-        }
-    });
-    run_m2m();
-    Kokkos::fence();
-    double t2 = now();
+    double t2 = t1;
+    if (!cross_mode) {
+        Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, nc), Kokkos::ALL), 0.0);
+        Kokkos::parallel_for("fmm_p2m", nl, KOKKOS_LAMBDA(int q) {
+            const int c = leaves(q);
+            kc Y[TRI_MAX];
+            double* Mc = &M(c, 0);
+            for (int k = cbeg(c); k < cend(c); k++) {
+                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
+                for (int nn = 0; nn <= p; nn++)
+                    for (int mm = 0; mm <= nn; mm++) addR(Mc, nn, mm, sm(k) * Kokkos::conj(Y[tri(nn, mm)]));
+            }
+        });
+        run_m2m();
+        Kokkos::fence();
+        t2 = now();
+    }
 
     // ---- interaction lists: dual walk on the host --------------------------------------------------------------
     auto hcz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cz);
@@ -617,44 +622,6 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { L(c, i) = Lacc(i); });
         });
     };
-    run_m2l();
-    Kokkos::fence();
-    double t4 = now();
-
-    // ---- P2P: one team per target leaf, directed --------------------------------------------------------------
-    auto ax = S.ax, ay = S.ay, az = S.az;
-    {
-        const double G = prm.G, h = h_soft;
-        const int ktype = prm.kernel;
-        Kokkos::parallel_for("fmm_p2p", team_policy(nl, Kokkos::AUTO), KOKKOS_LAMBDA(const member& t) {
-            const int c = leaves(t.league_rank());
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(t, cbeg(c), cend(c)), [&](int i) {
-                double sxa = 0, sya = 0, sza = 0, cx = 0, cy = 0, cz2 = 0;
-                const double xi = sx(i), yi = sy(i), zi = sz(i);
-                const int si = ssid(i);
-                for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
-                    const int sc = near_idx(q);
-                    double bx = 0, by = 0, bz = 0;
-                    for (int j = cbeg(sc); j < cend(sc); j++) {
-                        const bool w = (j != i) & !((si >= 0) & (ssid(j) == si));
-                        double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
-                        double r2 = w ? dx * dx + dy * dy + dz * dz : 1.0;
-                        double g = (w ? sm(j) : 0.0) * kernel_g(r2, ktype, h);
-                        bx += g * dx; by += g * dy; bz += g * dz;
-                    }
-                    // compensated sum over source leaves
-                    double yv = bx - cx, tv = sxa + yv; cx = (tv - sxa) - yv; sxa = tv;
-                    yv = by - cy; tv = sya + yv; cy = (tv - sya) - yv; sya = tv;
-                    yv = bz - cz2; tv = sza + yv; cz2 = (tv - sza) - yv; sza = tv;
-                }
-                ax(i) = G * (sxa - cx); ay(i) = G * (sya - cy); az(i) = G * (sza - cz2);
-            });
-        });
-    }
-    Kokkos::fence();
-    double t5 = now();
-
-    // ---- downward pass: L2L level by level, L2P per particle, scatter -------------------------------------------
     auto run_l2l = [&]() {
         for (int lev = 1; lev < n_levels; lev++) {
             const int c0 = level_start[lev], c1 = level_start[lev + 1];
@@ -678,14 +645,57 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             });
         }
     };
-    run_l2l();
+
+    double t4 = t3;
+    if (!cross_mode) {
+        run_m2l();
+        Kokkos::fence();
+        t4 = now();
+    }
+
+    // ---- P2P: one team per target leaf, directed (in cross_mode, skip same-subset pairs sgrp(i)==sgrp(j)) --------
+    auto ax = S.ax, ay = S.ay, az = S.az;
     {
+        const double G = prm.G, h = h_soft;
+        const int ktype = prm.kernel;
+        Kokkos::parallel_for("fmm_p2p", team_policy(nl, Kokkos::AUTO), KOKKOS_LAMBDA(const member& t) {
+            const int c = leaves(t.league_rank());
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(t, cbeg(c), cend(c)), [&](int i) {
+                double sxa = 0, sya = 0, sza = 0, cx = 0, cy = 0, cz2 = 0;
+                const double xi = sx(i), yi = sy(i), zi = sz(i);
+                const int si = ssid(i), gi = sgrp(i);
+                for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
+                    const int sc = near_idx(q);
+                    double bx = 0, by = 0, bz = 0;
+                    for (int j = cbeg(sc); j < cend(sc); j++) {
+                        const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) && !((si >= 0) && (ssid(j) == si));
+                        double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
+                        double r2 = w ? dx * dx + dy * dy + dz * dz : 1.0;
+                        double g = (w ? sm(j) : 0.0) * kernel_g(r2, ktype, h);
+                        bx += g * dx; by += g * dy; bz += g * dz;
+                    }
+                    // compensated sum over source leaves
+                    double yv = bx - cx, tv = sxa + yv; cx = (tv - sxa) - yv; sxa = tv;
+                    yv = by - cy; tv = sya + yv; cy = (tv - sya) - yv; sya = tv;
+                    yv = bz - cz2; tv = sza + yv; cz2 = (tv - sza) - yv; sza = tv;
+                }
+                ax(i) = G * (sxa - cx); ay(i) = G * (sya - cy); az(i) = G * (sza - cz2);
+            });
+        });
+    }
+    Kokkos::fence();
+    double t5 = now();
+
+    // ---- downward pass: L2L level by level, L2P per particle, scatter -------------------------------------------
+    if (!cross_mode) {
+        run_l2l();
         const double G = prm.G;
         Kokkos::parallel_for("fmm_l2p", n, KOKKOS_LAMBDA(int k) {
             const int c = leaf_of(k);
             kc Y[TRI_MAX];
             reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
             const double* Lc = &L(c, 0);
+            // Pass-1 L2P solid-harmonic gradient contraction
             kc fx(0.0), fy(0.0), fz(0.0);
             for (int kk = 1; kk <= p; kk++)
                 for (int l = -kk; l <= kk; l++) {
@@ -697,6 +707,76 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             const int i = i0 + perm(k);
             oax(i) = ax(k) + G * fx.real(); oay(i) = ay(k) + G * fy.real(); oaz(i) = az(k) + G * fz.real();
         });
+    } else {
+        // Bipartite cross-force on one frozen tree:
+        //   sub-pass src_grp = 0 (S sources -> F sinks, sgrp == 1) first, then
+        //   sub-pass src_grp = 1 (F sources -> S sinks, sgrp == 0) second.
+        // If want_grad && slow_count < 0 (FROST symmetric cross gradient), F sinks also need their diagonal Hessian
+        // from L^{<-S}_c right after src_grp == 0 before src_grp == 1 overwrites L with L^{<-F}_c (zero extra M2L!).
+        if (want_grad) { ensure(S.gx, n, "fmm_gx"); ensure(S.gy, n, "fmm_gy"); ensure(S.gz, n, "fmm_gz"); }
+        auto gx_pre = S.gx, gy_pre = S.gy, gz_pre = S.gz;
+        const bool use_ext_pre = ext_ax.extent(0) > 0;
+        const double G = prm.G;
+        for (int src_grp = 0; src_grp < 2; src_grp++) {
+            const int sink_grp = 1 - src_grp;
+            Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, nc), Kokkos::ALL), 0.0);
+            Kokkos::parallel_for("fmm_cross_p2m", nl, KOKKOS_LAMBDA(int q) {
+                const int c = leaves(q);
+                kc Y[TRI_MAX];
+                double* Mc = &M(c, 0);
+                for (int k = cbeg(c); k < cend(c); k++) {
+                    if (sgrp(k) != src_grp) continue;
+                    reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
+                    for (int nn = 0; nn <= p; nn++)
+                        for (int mm = 0; mm <= nn; mm++) addR(Mc, nn, mm, sm(k) * Kokkos::conj(Y[tri(nn, mm)]));
+                }
+            });
+            run_m2m();
+            run_m2l();
+            run_l2l();
+            Kokkos::parallel_for("fmm_cross_l2p", n, KOKKOS_LAMBDA(int k) {
+                if (sgrp(k) != sink_grp) return;
+                const int c = leaf_of(k);
+                kc Y[TRI_MAX];
+                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
+                const double* Lc = &L(c, 0);
+                kc fx(0.0), fy(0.0), fz(0.0);
+                for (int kk = 1; kk <= p; kk++)
+                    for (int l = -kk; l <= kk; l++) {
+                        const kc Lk = getR(Lc, kk, l);
+                        kc dxY, dyY, dzY;
+                        grad_conjY(Y, kk, l, dxY, dyY, dzY);
+                        fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
+                    }
+                const int i = i0 + perm(k);
+                const double akx = ax(k) + G * fx.real(), aky = ay(k) + G * fy.real(), akz = az(k) + G * fz.real();
+                oax(i) = akx; oay(i) = aky; oaz(i) = akz;
+                if (want_grad && src_grp == 0 && slow_count < 0 && p >= 2) {
+                    const double qx = use_ext_pre ? ext_ax(i) : akx;
+                    const double qy = use_ext_pre ? ext_ay(i) : aky;
+                    const double qz = use_ext_pre ? ext_az(i) : akz;
+                    kc Y2[TRI_MAX];
+                    reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y2);
+                    double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
+                    for (int kk = 2; kk <= p; kk++)
+                        for (int l = -kk; l <= kk; l++) {
+                            const kc Lk = getR(Lc, kk, l);
+                            const kc y0  = Kokkos::conj(getY(Y2, kk - 2, l));
+                            const kc ym1 = Kokkos::conj(getY(Y2, kk - 2, l - 1)), yp1 = Kokkos::conj(getY(Y2, kk - 2, l + 1));
+                            const kc ym2 = Kokkos::conj(getY(Y2, kk - 2, l - 2)), yp2 = Kokkos::conj(getY(Y2, kk - 2, l + 2));
+                            hxx += (Lk * 0.25 * (ym2 - 2.0 * y0 + yp2)).real();
+                            hyy += (Lk * (-0.25) * (ym2 + 2.0 * y0 + yp2)).real();
+                            hzz += (Lk * y0).real();
+                            hxy += (Lk * kc(0.0, -0.25) * (ym2 - yp2)).real();
+                            hxz += (Lk * 0.5 * (ym1 - yp1)).real();
+                            hyz += (Lk * kc(0.0, -0.5) * (ym1 + yp1)).real();
+                        }
+                    gx_pre(k) = G * (hxx * qx + hxy * qy + hxz * qz);
+                    gy_pre(k) = G * (hxy * qx + hyy * qy + hyz * qz);
+                    gz_pre(k) = G * (hxz * qx + hyz * qy + hzz * qz);
+                }
+            });
+        }
     }
     Kokkos::fence();
     double t6 = now();
@@ -710,7 +790,9 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
         const int ktype = prm.kernel;
 
         const bool use_ext_a = ext_ax.extent(0) > 0;
-        // 1. Gather Pass-1 total accelerations + S-subset weights and contract Pass-1 local Hessian L(c, :) (0 extra M2L)
+        // 1. Gather Pass-1 total accelerations + S-subset weights; in cross_mode with slow_count < 0, F sinks (sgrp==1)
+        //    needed L^{<-S}_c before Pass 1 overwrote L with L^{<-F}_c — so save Fast diagonal Hessian at the end of
+        //    src_grp == 0 below if needed, or recompute L^{<-S}_c only when (cross_mode && slow_count < 0).
         Kokkos::parallel_for("fmm_grad_diag", n, KOKKOS_LAMBDA(int k) {
             const int orig = perm(k), i = i0 + orig;
             const double akx = use_ext_a ? ext_ax(i) : oax(i);
@@ -718,6 +800,10 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             const double akz = use_ext_a ? ext_az(i) : oaz(i);
             const double wk = (slow_count < 0 || orig < slow_count) ? 1.0 : 0.0;
             sax(k) = akx; say(k) = aky; saz(k) = akz; sw(k) = wk;
+            if (cross_mode && sgrp(k) != 0) {
+                if (wk == 0.0 || p < 2 || slow_count >= 0) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; }
+                return;   // slow_count < 0 && p >= 2: gx..gz(k) already populated from L^{<-S}_c above
+            }
             if (wk == 0.0 || p < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
             const int c = leaf_of(k);
             kc Y[TRI_MAX];
@@ -743,19 +829,19 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             gz(k) = fac * (hxz * akx + hyz * aky + hzz * akz);
         });
 
-        // 2. Near-field P2P exact Jacobian contraction (both unsoftened & spline, with subsystem exclusion & Kahan sum)
+        // 2. Near-field P2P exact Jacobian contraction (both unsoftened & spline, with subsystem & cross-group exclusion)
         Kokkos::parallel_for("fmm_grad_p2p", team_policy(nl, Kokkos::AUTO), KOKKOS_LAMBDA(const member& t) {
             const int c = leaves(t.league_rank());
             Kokkos::parallel_for(Kokkos::TeamThreadRange(t, cbeg(c), cend(c)), [&](int i) {
                 double sxa = 0.0, sya = 0.0, sza = 0.0, cx = 0.0, cy = 0.0, cz2 = 0.0;
                 const double xi = sx(i), yi = sy(i), zi = sz(i);
                 const double wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
-                const int si = ssid(i);
+                const int si = ssid(i), gi = sgrp(i);
                 for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
                     const int sc = near_idx(q);
                     double bx = 0.0, by = 0.0, bz = 0.0;
                     for (int j = cbeg(sc); j < cend(sc); j++) {
-                        const bool w = (j != i) & !((si >= 0) & (ssid(j) == si));
+                        const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) && !((si >= 0) && (ssid(j) == si));
                         const double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
                         const double wj = sw(j);
                         const double dax = w ? (wj * sax(j) - axi) : 0.0;
@@ -778,46 +864,82 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             });
         });
 
-        // 3. Off-diagonal far-field contraction: point-dipole P2M (d_k = w_k m_k a_k) -> M2M -> M2L -> L2L -> L2P
-        Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, nc), Kokkos::ALL), 0.0);
-        Kokkos::parallel_for("fmm_dip_p2m", nl, KOKKOS_LAMBDA(int q) {
-            const int c = leaves(q);
-            kc Y[TRI_MAX];
-            double* Mc = &M(c, 0);
-            for (int k = cbeg(c); k < cend(c); k++) {
-                const double wk = sw(k);
-                if (wk == 0.0) continue;
-                const double d0 = wk * sm(k) * sax(k), d1 = wk * sm(k) * say(k), d2 = wk * sm(k) * saz(k);
-                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
-                for (int nn = 1; nn <= p; nn++)
-                    for (int mm = 0; mm <= nn; mm++) {
-                        kc dxY, dyY, dzY;
-                        grad_conjY(Y, nn, mm, dxY, dyY, dzY);
-                        addR(Mc, nn, mm, d0 * dxY + d1 * dyY + d2 * dzY);
-                    }
-            }
-        });
-        run_m2m();
-        run_m2l();
-        run_l2l();
-        Kokkos::parallel_for("fmm_dip_l2p", n, KOKKOS_LAMBDA(int k) {
-            const int c = leaf_of(k);
-            kc Y[TRI_MAX];
-            reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
-            const double* Lc = &L(c, 0);
-            kc fx(0.0), fy(0.0), fz(0.0);
-            for (int kk = 1; kk <= p; kk++)
-                for (int l = -kk; l <= kk; l++) {
-                    const kc Lk = getR(Lc, kk, l);
-                    kc dxY, dyY, dzY;
-                    grad_conjY(Y, kk, l, dxY, dyY, dzY);
-                    fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
+        // 3. Off-diagonal far-field contraction:
+        //    - self mode (!cross_mode): S-dipoles d_k = w_k m_k a_k scatter to ALL sinks (k = 0..n-1).
+        //    - cross_mode: S-dipoles (sgrp == 0) scatter ONLY to F sinks (sgrp == 1)! S sinks have zero off-diagonal
+        //      cross-dipole term because U_SF couples each slow particle i in S only to fast particles j in F (w_j = 0).
+        //      Wait: in Rantala+ 2021 Eq. 31-32 vs Eq. 28-30:
+        //        - If slow_count == csplit (Rantala Slow-only modified potential 1/2 sum_{j in S} m_j |a_{j,SF}|^2):
+        //          only S-dipoles exist (wk=1 iff sgrp==0), and they act ONLY on F sinks (sgrp == 1)!
+        //        - If slow_count < 0 (FROST symmetric cross_gradient_correction: 1/2 sum_{j in S} m_j |a_{j,SF}|^2 +
+        //          1/2 sum_{j in F} m_j |a_{j,FS}|^2): BOTH S-dipoles -> F sinks AND F-dipoles -> S sinks act!
+        const int n_dip_passes = (cross_mode && slow_count < 0) ? 2 : 1;
+        for (int dp_pass = 0; dp_pass < n_dip_passes; dp_pass++) {
+            Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, nc), Kokkos::ALL), 0.0);
+            Kokkos::parallel_for("fmm_dip_p2m", nl, KOKKOS_LAMBDA(int q) {
+                const int c = leaves(q);
+                kc Y[TRI_MAX];
+                double* Mc = &M(c, 0);
+                for (int k = cbeg(c); k < cend(c); k++) {
+                    if (cross_mode && sgrp(k) != dp_pass) continue;
+                    const double wk = sw(k);
+                    if (wk == 0.0) continue;
+                    const double d0 = wk * sm(k) * sax(k), d1 = wk * sm(k) * say(k), d2 = wk * sm(k) * saz(k);
+                    reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
+                    for (int nn = 1; nn <= p; nn++)
+                        for (int mm = 0; mm <= nn; mm++) {
+                            kc dxY, dyY, dzY;
+                            grad_conjY(Y, nn, mm, dxY, dyY, dzY);
+                            addR(Mc, nn, mm, d0 * dxY + d1 * dyY + d2 * dzY);
+                        }
                 }
-            const int i = i0 + perm(k);
-            ogx(i) = coeff_dt2 * (gx(k) + G * fx.real());
-            ogy(i) = coeff_dt2 * (gy(k) + G * fy.real());
-            ogz(i) = coeff_dt2 * (gz(k) + G * fz.real());
-        });
+            });
+            run_m2m();
+            run_m2l();
+            run_l2l();
+            Kokkos::parallel_for("fmm_dip_l2p", n, KOKKOS_LAMBDA(int k) {
+                const bool take = !cross_mode || (sgrp(k) == (1 - dp_pass));
+                if (dp_pass == 0) {
+                    double addx = 0.0, addy = 0.0, addz = 0.0;
+                    if (take) {
+                        const int c = leaf_of(k);
+                        kc Y[TRI_MAX];
+                        reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
+                        const double* Lc = &L(c, 0);
+                        kc fx(0.0), fy(0.0), fz(0.0);
+                        for (int kk = 1; kk <= p; kk++)
+                            for (int l = -kk; l <= kk; l++) {
+                                const kc Lk = getR(Lc, kk, l);
+                                kc dxY, dyY, dzY;
+                                grad_conjY(Y, kk, l, dxY, dyY, dzY);
+                                fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
+                            }
+                        addx = G * fx.real(); addy = G * fy.real(); addz = G * fz.real();
+                    }
+                    const int i = i0 + perm(k);
+                    ogx(i) = coeff_dt2 * (gx(k) + addx);
+                    ogy(i) = coeff_dt2 * (gy(k) + addy);
+                    ogz(i) = coeff_dt2 * (gz(k) + addz);
+                } else if (take) {
+                    const int c = leaf_of(k);
+                    kc Y[TRI_MAX];
+                    reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
+                    const double* Lc = &L(c, 0);
+                    kc fx(0.0), fy(0.0), fz(0.0);
+                    for (int kk = 1; kk <= p; kk++)
+                        for (int l = -kk; l <= kk; l++) {
+                            const kc Lk = getR(Lc, kk, l);
+                            kc dxY, dyY, dzY;
+                            grad_conjY(Y, kk, l, dxY, dyY, dzY);
+                            fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
+                        }
+                    const int i = i0 + perm(k);
+                    ogx(i) += coeff_dt2 * G * fx.real();
+                    ogy(i) += coeff_dt2 * G * fy.real();
+                    ogz(i) += coeff_dt2 * G * fz.real();
+                }
+            });
+        }
         Kokkos::fence();
         st.t_grad = now() - t6;
     }
@@ -827,7 +949,7 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
 }
 
 namespace {
-struct PluralFrame {
+struct RotatedFrame {
     double Q[3][3];
     double box_scale = 1.0;
     double box_shift[3] = {0.0, 0.0, 0.0};
@@ -841,9 +963,9 @@ uint64_t splitmix64(uint64_t& s) {
 }
 double u01(uint64_t& s) { return (double)(splitmix64(s) >> 11) * (1.0 / 9007199254740992.0); }
 
-// Shoemake (1992) uniform Haar random rotation on SO(3) + Barnes (2026, arXiv:2602.06295) octave scale & shift
-PluralFrame sample_plural_frame(uint64_t& s) {
-    PluralFrame f;
+// Shoemake (1992) uniform Haar random rotation on SO(3) + octave root-box scale & origin shift
+RotatedFrame sample_rotated_frame(uint64_t& s) {
+    RotatedFrame f;
     const double u1 = u01(s), u2 = 2.0 * M_PI * u01(s), u3 = 2.0 * M_PI * u01(s);
     const double a = std::sqrt(1.0 - u1), b = std::sqrt(u1);
     const double x = a * std::sin(u2), y = a * std::cos(u2), z = b * std::sin(u3), w = b * std::cos(u3);
@@ -859,31 +981,32 @@ PluralFrame sample_plural_frame(uint64_t& s) {
 static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<double*>& y, const Kokkos::View<double*>& z,
                          const Kokkos::View<double*>& m, const Kokkos::View<int*>& sid, int i0, int n,
                          const FmmParams& prm, bool want_grad, double coeff_dt2, int slow_count,
+                         const Kokkos::View<double*>& pre_ax, const Kokkos::View<double*>& pre_ay, const Kokkos::View<double*>& pre_az,
                          Kokkos::View<double*> oax, Kokkos::View<double*> oay, Kokkos::View<double*> oaz,
                          Kokkos::View<double*> ogx, Kokkos::View<double*> ogy, Kokkos::View<double*> ogz,
                          FmmStats* stats) {
     if (n <= 0) return;
     Kokkos::View<double*> empty_v;
     const double zero_shift[3] = {0.0, 0.0, 0.0};
-    if (prm.pluralism <= 0) {
+    if (prm.grid_rotations <= 0) {
         fmm_run_impl(x, y, z, m, sid, i0, n, prm, want_grad, coeff_dt2, slow_count, 1.0, zero_shift,
-                     empty_v, empty_v, empty_v, oax, oay, oaz, ogx, ogy, ogz, stats);
+                     pre_ax, pre_ay, pre_az, oax, oay, oaz, ogx, ogy, ogz, stats);
         return;
     }
 
     if (!g_state) g_state = new State;
     State& S = *g_state;
-    const int tot = i0 + n, M = prm.pluralism;
+    const int tot = i0 + n, M = prm.grid_rotations;
     ensure(S.px, tot, "fmm_px"); ensure(S.py, tot, "fmm_py"); ensure(S.pz, tot, "fmm_pz");
     ensure(S.pax, tot, "fmm_pax"); ensure(S.pay, tot, "fmm_pay"); ensure(S.paz, tot, "fmm_paz");
     if (want_grad) { ensure(S.pgx, tot, "fmm_pgx"); ensure(S.pgy, tot, "fmm_pgy"); ensure(S.pgz, tot, "fmm_pgz"); }
     auto px = S.px, py = S.py, pz = S.pz, pax = S.pax, pay = S.pay, paz = S.paz, pgx = S.pgx, pgy = S.pgy, pgz = S.pgz;
 
     uint64_t rng = prm.seed ? prm.seed : 0x9e3779b97f4a7c15ULL;
-    std::vector<PluralFrame> frames(M);
-    for (int r = 0; r < M; r++) frames[r] = sample_plural_frame(rng);
+    std::vector<RotatedFrame> frames(M);
+    for (int r = 0; r < M; r++) frames[r] = sample_rotated_frame(rng);
 
-    auto rot_fwd = [&](const PluralFrame& f, const Kokkos::View<double*>& vx, const Kokkos::View<double*>& vy,
+    auto rot_fwd = [&](const RotatedFrame& f, const Kokkos::View<double*>& vx, const Kokkos::View<double*>& vy,
                        const Kokkos::View<double*>& vz, Kokkos::View<double*> ox, Kokkos::View<double*> oy, Kokkos::View<double*> oz) {
         const double q00 = f.Q[0][0], q01 = f.Q[0][1], q02 = f.Q[0][2];
         const double q10 = f.Q[1][0], q11 = f.Q[1][1], q12 = f.Q[1][2];
@@ -897,11 +1020,19 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
         });
     };
 
+    const bool has_pre = pre_ax.extent(0) > 0;
     if (M == 1) {
-        const PluralFrame& f = frames[0];
+        const RotatedFrame& f = frames[0];
         rot_fwd(f, x, y, z, px, py, pz);
+        if (want_grad && has_pre) {
+            ensure(S.eax, tot, "fmm_eax"); ensure(S.eay, tot, "fmm_eay"); ensure(S.eaz, tot, "fmm_eaz");
+            rot_fwd(f, pre_ax, pre_ay, pre_az, S.eax, S.eay, S.eaz);
+        }
         fmm_run_impl(px, py, pz, m, sid, i0, n, prm, want_grad, coeff_dt2, slow_count, f.box_scale, f.box_shift,
-                     empty_v, empty_v, empty_v, pax, pay, paz, pgx, pgy, pgz, stats);
+                     (want_grad && has_pre) ? S.eax : empty_v,
+                     (want_grad && has_pre) ? S.eay : empty_v,
+                     (want_grad && has_pre) ? S.eaz : empty_v,
+                     pax, pay, paz, pgx, pgy, pgz, stats);
         const double q00 = f.Q[0][0], q01 = f.Q[0][1], q02 = f.Q[0][2];
         const double q10 = f.Q[1][0], q11 = f.Q[1][1], q12 = f.Q[1][2];
         const double q20 = f.Q[2][0], q21 = f.Q[2][1], q22 = f.Q[2][2];
@@ -930,7 +1061,7 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
     FmmStats agg{};
     const double invM = 1.0 / (double)M;
     for (int r = 0; r < M; r++) {
-        const PluralFrame& f = frames[r];
+        const RotatedFrame& f = frames[r];
         rot_fwd(f, x, y, z, px, py, pz);
         FmmStats st_r{};
         fmm_run_impl(px, py, pz, m, sid, i0, n, prm, false, 0.0, -1, f.box_scale, f.box_shift,
@@ -962,10 +1093,13 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
         Kokkos::deep_copy(Kokkos::subview(agx, Kokkos::make_pair(0, n)), 0.0);
         Kokkos::deep_copy(Kokkos::subview(agy, Kokkos::make_pair(0, n)), 0.0);
         Kokkos::deep_copy(Kokkos::subview(agz, Kokkos::make_pair(0, n)), 0.0);
+        const auto& src_ax = has_pre ? pre_ax : oax;
+        const auto& src_ay = has_pre ? pre_ay : oay;
+        const auto& src_az = has_pre ? pre_az : oaz;
         for (int r = 0; r < M; r++) {
-            const PluralFrame& f = frames[r];
+            const RotatedFrame& f = frames[r];
             rot_fwd(f, x, y, z, px, py, pz);
-            rot_fwd(f, oax, oay, oaz, eax, eay, eaz);   // contract each tree's Jacobian against Q_r * a_bar!
+            rot_fwd(f, src_ax, src_ay, src_az, eax, eay, eaz);
             FmmStats st_r{};
             fmm_run_impl(px, py, pz, m, sid, i0, n, prm, true, coeff_dt2, slow_count, f.box_scale, f.box_shift,
                          eax, eay, eaz, pax, pay, paz, pgx, pgy, pgz, &st_r);
@@ -994,8 +1128,9 @@ void fmm_accelerations(const Kokkos::View<double*>& x, const Kokkos::View<double
                        const Kokkos::View<double*>& m, const Kokkos::View<int*>& sid, int i0, int n,
                        const FmmParams& prm, Kokkos::View<double*> ax, Kokkos::View<double*> ay,
                        Kokkos::View<double*> az, FmmStats* stats) {
-    Kokkos::View<double*> empty_g;
-    fmm_dispatch(x, y, z, m, sid, i0, n, prm, false, 0.0, -1, ax, ay, az, empty_g, empty_g, empty_g, stats);
+    Kokkos::View<double*> empty_v;
+    fmm_dispatch(x, y, z, m, sid, i0, n, prm, false, 0.0, -1, empty_v, empty_v, empty_v,
+                 ax, ay, az, empty_v, empty_v, empty_v, stats);
 }
 
 void fmm_accelerations_and_gradient(
@@ -1004,6 +1139,9 @@ void fmm_accelerations_and_gradient(
     const FmmParams& prm, double coeff_dt2,
     Kokkos::View<double*> ax, Kokkos::View<double*> ay, Kokkos::View<double*> az,
     Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
-    int slow_count, FmmStats* stats) {
-    fmm_dispatch(x, y, z, m, sid, i0, n, prm, true, coeff_dt2, slow_count, ax, ay, az, gx, gy, gz, stats);
+    int slow_count, FmmStats* stats,
+    const Kokkos::View<double*>& pre_ax, const Kokkos::View<double*>& pre_ay,
+    const Kokkos::View<double*>& pre_az) {
+    fmm_dispatch(x, y, z, m, sid, i0, n, prm, true, coeff_dt2, slow_count, pre_ax, pre_ay, pre_az,
+                 ax, ay, az, gx, gy, gz, stats);
 }

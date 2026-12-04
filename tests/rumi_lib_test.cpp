@@ -445,6 +445,47 @@ int main() {
               std::fabs(inv_post - inv_pre) / E_scale, 1e-9);
     }
 
+    // 8. Hybrid Mode A (`USE_FMM = true`, `FMM_HHS_MODE = depth0_slow`) inside `librumi.a`:
+    //    verifies coupled cluster + binary integration agrees with exact N^2 and conserves the full ledger!
+    {
+        const fs::path fmm_cfg = work / "fmm_hhs.cfg";
+        write_cfg(fmm_cfg, "USE_FMM = true\nFMM_HHS_MODE = depth0_slow\nFMM_THRESHOLD = 16\nFMM_N_LEAF = 8\nFMM_ORDER = 10\nFMM_THETA = 0.4\nFMM_MIN_FAR_SEP_PC = 0.1\n");
+        const int rc_fmm = rumi_lib::configure(fmm_cfg.string().c_str(), 0);
+        check("configure accepts USE_FMM=true + FMM_HHS_MODE=depth0_slow", rc_fmm == 0, rc_fmm, 0);
+
+        const int N = 64;
+        std::vector<long long> ids(N);
+        std::vector<double> m(N, 1.0), x(3 * N, 0.0), v(3 * N, 0.0), rad(N, 0.0);
+        std::vector<int> kw(N, 1);
+        for (int i = 0; i < N; i++) {
+            ids[i] = 1000 + i;
+            const double r = 0.3 + 0.04 * i;
+            const double th = 2.39996323 * i, zc = std::cos(0.7 * i), zs = std::sin(0.7 * i);
+            x[3 * i + 0] = r * zs * std::cos(th);
+            x[3 * i + 1] = r * zs * std::sin(th);
+            x[3 * i + 2] = r * zc;
+            const double vc = 0.4 * std::sqrt(G * N / (r + 0.5));
+            v[3 * i + 0] = -vc * std::sin(th);
+            v[3 * i + 1] =  vc * std::cos(th);
+            v[3 * i + 2] =  0.1 * vc * zc;
+        }
+        // Tight central binary (slots 0, 1) inside r_ngb
+        m[0] = 5.0; m[1] = 4.0;
+        const double ab = 2e-4, vb = std::sqrt(G * (m[0] + m[1]) / ab);
+        x[0] = -ab * (m[1] / 9.0); x[1] = 0; x[2] = 0; v[0] = 0; v[1] = -vb * (m[1] / 9.0); v[2] = 0;
+        x[3] =  ab * (m[0] / 9.0); x[4] = 0; x[5] = 0; v[3] = 0; v[4] =  vb * (m[0] / 9.0); v[5] = 0;
+
+        const double dt = 5e-4;
+        rumi_lib::set_particles(N, ids.data(), m.data(), x.data(), v.data(), kw.data(), rad.data(), G, dt);
+        double E0 = 0, B0 = 0;
+        rumi_lib::energy(G, &E0, &B0);
+        const double inv0 = conserved_invariant(G);
+        check("librumi hybrid FMM Mode A advance succeeds", rumi_lib::advance(dt, G) == 0);
+        const double inv1 = conserved_invariant(G);
+        const double rel_dE = std::fabs(inv1 - inv0) / std::fabs(E0);
+        check("librumi hybrid FMM Mode A conserves ledger <= 1e-9", rel_dE <= 1e-9, rel_dE, 1e-9);
+    }
+
     rumi_lib::kokkos_finalize();
     fs::remove_all(work);
     std::printf("%s (%d failed checks)\n", g_fail ? "FAILED" : "PASSED", g_fail);

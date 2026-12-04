@@ -22,29 +22,12 @@
 #endif
 
 // =============================================================================
-// GPU-aware MPI detection
+// GPU-aware MPI runtime detection
 // =============================================================================
-// Set USE_GPU_AWARE_MPI=1 at compile time if your MPI supports direct GPU buffers
-// - NVIDIA: CUDA-aware OpenMPI (--mca mpi_cuda_support 1)
-// - AMD: ROCm-aware OpenMPI
-//
-// When enabled, MPI calls use device pointers directly (no host staging)
-// When disabled, data is copied to host before MPI transfer (portable fallback)
+// Automatically queries CUDA/ROCm MPI buffer support at runtime (OpenMPI MPIX_Query_*_support
+// or NBODY_GPU_AWARE_MPI=0/1 override), falling back cleanly to pinned host staging.
 // =============================================================================
-
-#ifndef USE_GPU_AWARE_MPI
-#define USE_GPU_AWARE_MPI 0
-#endif
-
-// Check if we're on a GPU backend
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
-#define HAVE_GPU_BACKEND 1
-#else
-#define HAVE_GPU_BACKEND 0
-#endif
-
-// Effective GPU-aware MPI: only use if both compiled with support AND on GPU backend
-#define EFFECTIVE_GPU_AWARE_MPI (USE_GPU_AWARE_MPI && HAVE_GPU_BACKEND)
+bool gpu_aware_mpi_enabled();
 
 // MPI_TRANSPORT of the per-particle allgathers (mpi_comm.cpp allgather_fields): host = pack on the device, stage
 // through pinned host memory; nccl = ncclAllGather on the Kokkos stream (USE_NCCL builds). Default (auto): nccl

@@ -17,11 +17,21 @@ namespace {
 double wall_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 bool port_path(MstarGroup& g, bool on_host) {
-    static std::mutex mtx;
-    std::lock_guard<std::mutex> lock(mtx);
-    static mstar::System* M = nullptr;   // kept between calls (buffers reused when sizes match)
-    if (!M) M = new mstar::System(g.n_pn, g.n - g.n_pn);
-    else M->reset(g.n_pn, g.n - g.n_pn);
+    static std::mutex dev_mtx;
+    std::unique_lock<std::mutex> dev_lock(dev_mtx, std::defer_lock);
+    mstar::System* M = nullptr;
+    if (on_host) {
+        thread_local mstar::System* tl_M = nullptr;
+        if (!tl_M) tl_M = new mstar::System(g.n_pn, g.n - g.n_pn);
+        else tl_M->reset(g.n_pn, g.n - g.n_pn);
+        M = tl_M;
+    } else {
+        dev_lock.lock();
+        static mstar::System* dev_M = nullptr;
+        if (!dev_M) dev_M = new mstar::System(g.n_pn, g.n - g.n_pn);
+        else dev_M->reset(g.n_pn, g.n - g.n_pn);
+        M = dev_M;
+    }
     M->options = mstar::Options();
     mstar::Options& opt = M->options;
     opt.host_engine = on_host;

@@ -51,10 +51,7 @@
 
 namespace dtt {
 
-#ifndef DTT_LEAF
-#define DTT_LEAF 8
-#endif
-constexpr int LEAF = DTT_LEAF;    // points per leaf
+constexpr int LEAF = 8;           // points per leaf
 constexpr int NB = 15;            // node record: key box lo[3] hi[3], position box lo[3] hi[3] ... see below
 constexpr int STACK = 64;
 // node record layout: [0..2] position lo, [3..5] position hi, [6..8] velocity lo, [9..11] velocity hi, [12] m max,

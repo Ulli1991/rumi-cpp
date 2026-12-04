@@ -129,6 +129,10 @@ struct FerrField {
 
 }  // namespace
 
+bool force_err_enabled() {
+    return force_err_cfg().eps > 0.0;
+}
+
 void force_err_inject(Particles& p, int start, int count, int set_count) {
     const ForceErr& c = force_err_cfg();
     if (!(c.eps > 0.0) || set_count < c.nmin || count <= 0) return;

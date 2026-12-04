@@ -54,10 +54,9 @@ def spec(X, B):
     X.block(
         "ext_l2p_body.inc",
         "src/gravity/fmm.cpp",
-        "kc fx(0.0), fy(0.0), fz(0.0);",
+        "// Pass-1 L2P solid-harmonic gradient contraction",
         "const int i = i0 + perm(k);",
         include_stop=False,
-        start_after='Kokkos::parallel_for("fmm_dip_l2p"',
     )
     X.block(
         "ext_grad_diag.inc",

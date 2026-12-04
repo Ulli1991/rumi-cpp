@@ -428,7 +428,9 @@ static void eval_pass2_grad(const double* x, const TreeFixture& F, int slow_coun
         for (int i = F.cbeg[c]; i < F.cend[c]; i++) {
             const double xi = sx(i), yi = sy(i), zi = sz(i);
             const double wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
-            const int si = ssid(i);
+            const int si = ssid(i), gi = 0;
+            const bool cross_mode = false;
+            IntVec1D sgrp{F.sid.data()};   // unused when cross_mode == false
             double bx = 0.0, by = 0.0, bz = 0.0;
             for (int j = F.cbeg[sc]; j < F.cend[sc]; j++) {
 #include "ext_grad_p2p.inc"
@@ -829,7 +831,9 @@ static void eval_pass2_grad_ad(const Dual* x, const TreeFixture& F, int slow_cou
     for (auto [c, sc] : F.near_pairs)
         for (int i = F.cbeg[c]; i < F.cend[c]; i++) {
             const Dual xi = sx(i), yi = sy(i), zi = sz(i), wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
-            const int si = ssid(i);
+            const int si = ssid(i), gi = 0;
+            const bool cross_mode = false;
+            IntVec1D sgrp{F.sid.data()};   // unused when cross_mode == false
             Dual bx = 0.0, by = 0.0, bz = 0.0;
             for (int j = F.cbeg[sc]; j < F.cend[sc]; j++) {
 #define double Dual

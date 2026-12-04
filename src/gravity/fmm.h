@@ -17,11 +17,15 @@ struct FmmParams {
     double G = 1.0;
     double min_far_sep = 0.0;   // far pairs need |z_A - z_B| - r_A - r_B > this: closer particle pairs (subsystem
                                 // partners, within r_ngb) always go through the near field, where exclusion applies
+    int cross_split = -1;       // < 0: all-to-all self interactions on [i0, i0+n);
+                                // 0 <= cross_split <= n: bipartite cross interactions ONLY between
+                                //   S = [i0, i0 + cross_split) and F = [i0 + cross_split, i0 + n)
+                                // (disjoint subsets receive forces exclusively from the opposite subset)
     bool geometric_centers = true;   // true: fixed octree box centres (conservative curl = 0, F = -grad U_FMM);
                                      // false: cell centres of mass (Dehnen 2002; curl = O(theta^{p+1}))
-    int pluralism = 0;               // Barnes (2026, arXiv:2602.06295) root-box pluralism: 0 = fixed lab octree;
-                                     // M >= 1 = average over M random Haar-SO(3) rotated, octave-scaled, shifted trees
-    uint64_t seed = 0x9e3779b97f4a7c15ULL;   // deterministic PRNG seed for pluralism >= 1
+    int grid_rotations = 0;          // randomized domain rotations + octave box shifts (0 = fixed lab octree;
+                                     // M >= 1 = average over M random Haar-SO(3) rotated, octave-scaled, shifted trees)
+    uint64_t seed = 0x9e3779b97f4a7c15ULL;   // deterministic PRNG seed for grid_rotations >= 1
 };
 
 struct FmmStats {
@@ -41,14 +45,16 @@ void fmm_accelerations(const Kokkos::View<double*>& x, const Kokkos::View<double
 // lists (docs/FMM_FSI_MATH.md Theorem 5):
 //   ax, ay, az <- Pass-1 FMM accelerations on [i0, i0+n)
 //   gx, gy, gz <- coeff_dt2 * (1 / m_i) d/dx_i (1/2 sum_{j in S} m_j |a_j|^2)
-// where coeff_dt2 = dt^2 * GRAD_COEFF (pass 1.0 for unscaled g_i). When 0 <= slow_count < n, S = [i0, i0 + slow_count)
-// is the slow subset of Rantala+ (2021) Eq. 31-32 (HHS-FSI); slow_count < 0 includes all n particles (flat FSI).
+//   slow_count < 0 includes all n particles (flat FSI or symmetric cross). Optional pre_ax..az: external accelerations
+//   contracted into the analytical Jacobian instead of Pass 1's own oax..oaz (e.g. when HHS_CC adds component-inter forces).
 void fmm_accelerations_and_gradient(
     const Kokkos::View<double*>& x, const Kokkos::View<double*>& y, const Kokkos::View<double*>& z,
     const Kokkos::View<double*>& m, const Kokkos::View<int*>& sid, int i0, int n,
     const FmmParams& prm, double coeff_dt2,
     Kokkos::View<double*> ax, Kokkos::View<double*> ay, Kokkos::View<double*> az,
     Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
-    int slow_count = -1, FmmStats* stats = nullptr);
+    int slow_count = -1, FmmStats* stats = nullptr,
+    const Kokkos::View<double*>& pre_ax = {}, const Kokkos::View<double*>& pre_ay = {},
+    const Kokkos::View<double*>& pre_az = {});
 
 void fmm_release();   // before Kokkos::finalize

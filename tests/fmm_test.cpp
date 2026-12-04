@@ -489,23 +489,23 @@ int run_unit_suite() {
         }
     }
 
-    // 7. Barnes (2026, arXiv:2602.06295) Root-Box Pluralism: 1/sqrt(M) static force & torque improvement +
-    //    exact conservative gradient identity for plural-averaged acceleration (M = 4, slow_count = Ng / 2)
+    // 7. Randomized Domain Rotations & Octave Shifts (grid_rotations): 1/sqrt(M) static force & torque improvement +
+    //    exact conservative gradient identity for rotation-averaged acceleration (M = 4, slow_count = Ng / 2)
     {
         FmmParams p0; p0.p = 5; p0.theta = 0.55; p0.n_leaf = 32;
-        FmmParams p8 = p0; p8.pluralism = 8; p8.seed = 20260206ULL;
+        FmmParams p8 = p0; p8.grid_rotations = 8; p8.seed = 20260206ULL;
         const FmmMetrics r0 = evaluate_fmm(x, y, z, m, nosid, p0, N, true);
         const FmmMetrics r8 = evaluate_fmm(x, y, z, m, nosid, p8, N, true);
-        std::printf("FMM Barnes pluralism (p=5, theta=0.55): M=0 rms=%.3e torque=%.3e | M=8 rms=%.3e torque=%.3e dP=%.2e\n",
+        std::printf("FMM randomized grid rotations (p=5, theta=0.55): M=0 rms=%.3e torque=%.3e | M=8 rms=%.3e torque=%.3e dP=%.2e\n",
                     r0.rms, r0.torque, r8.rms, r8.torque, r8.dP);
-        check("pluralism M=8: rms force error shrinks vs single lab tree (< 0.55x)", r8.rms < 0.55 * r0.rms, r8.rms, 0.55 * r0.rms);
-        check("pluralism M=8: momentum conservation dP/Pa <= 1e-14", r8.dP <= 1e-14, r8.dP, 1e-14);
+        check("grid_rotations M=8: rms force error shrinks vs single lab tree (< 0.55x)", r8.rms < 0.55 * r0.rms, r8.rms, 0.55 * r0.rms);
+        check("grid_rotations M=8: momentum conservation dP/Pa <= 1e-14", r8.dP <= 1e-14, r8.dP, 1e-14);
 
         const int Ng = 64, slow_c = Ng / 2;
         Kokkos::View<double*> xp, yp, zp, mp;
         make_plummer(Ng, 314, xp, yp, zp, mp);
         auto hmp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), mp);
-        FmmParams prm; prm.p = 4; prm.theta = 0.55; prm.n_leaf = 8; prm.pluralism = 4; prm.seed = 99991ULL;
+        FmmParams prm; prm.p = 4; prm.theta = 0.55; prm.n_leaf = 8; prm.grid_rotations = 4; prm.seed = 99991ULL;
         Kokkos::View<double*> ax("ax", Ng), ay("ay", Ng), az("az", Ng);
         Kokkos::View<double*> gx("gx", Ng), gy("gy", Ng), gz("gz", Ng);
         fmm_accelerations_and_gradient(xp, yp, zp, mp, nosid, 0, Ng, prm, 1.0, ax, ay, az, gx, gy, gz, slow_c);
@@ -553,9 +553,101 @@ int run_unit_suite() {
             const double ref = std::hypot(gfd[0], std::hypot(gfd[1], gfd[2]));
             max_rel_fd = std::max(max_rel_fd, err / std::max(ref, 1e-20));
         }
-        std::printf("FMM pluralism M=4 Slow-Fast gradient FD check: max_rel_fd=%.3e dP_g=%.2e\n", max_rel_fd, dPg);
-        check("pluralism M=4 grad: momentum sum m_i g_i <= 1e-13", dPg <= 1e-13, dPg, 1e-13);
-        check("pluralism M=4 grad: matches -1/m grad W_S FD <= 2e-7", max_rel_fd <= 2e-7, max_rel_fd, 2e-7);
+        std::printf("FMM grid_rotations M=4 Slow-Fast gradient FD check: max_rel_fd=%.3e dP_g=%.2e\n", max_rel_fd, dPg);
+        check("grid_rotations M=4 grad: momentum sum m_i g_i <= 1e-13", dPg <= 1e-13, dPg, 1e-13);
+        check("grid_rotations M=4 grad: matches -1/m grad W_S FD <= 2e-7", max_rel_fd <= 2e-7, max_rel_fd, 2e-7);
+    }
+
+    // 8. Bipartite cross_split mode (HHS-FSI Slow<->Fast cross-force & symmetric cross-gradient):
+    //    verify against exact O(N_S * N_F) direct cross-force + GradK
+    {
+        const int Nx = 256, Ns = 180;
+        Kokkos::View<double*> xx, yx, zx, mx;
+        make_plummer(Nx, 314, xx, yx, zx, mx);
+        Kokkos::View<int*> sidx("sidx", Nx);
+        auto hsidx = Kokkos::create_mirror_view(sidx);
+        for (int i = 0; i < Nx; i++) hsidx(i) = -1;
+        hsidx(4) = 0; hsidx(185) = 0;   // cross-boundary subsystem pair excluded!
+        hsidx(10) = 1; hsidx(11) = 1;
+        Kokkos::deep_copy(sidx, hsidx);
+
+        FmmParams prm;
+        prm.p = 12;
+        prm.theta = 0.45;
+        prm.n_leaf = 16;
+        prm.min_far_sep = 0.15;
+        prm.cross_split = Ns;
+        Kokkos::View<double*> axf("axf", Nx), ayf("ayf", Nx), azf("azf", Nx);
+        Kokkos::View<double*> gxf("gxf", Nx), gyf("gyf", Nx), gzf("gzf", Nx);
+        FmmStats stx{};
+        fmm_accelerations_and_gradient(xx, yx, zx, mx, sidx, 0, Nx, prm, 1.0,
+                                       axf, ayf, azf, gxf, gyf, gzf, -1, &stx);
+
+        auto hxx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), xx);
+        auto hyx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), yx);
+        auto hzx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), zx);
+        auto hmx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), mx);
+        auto hax = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), axf);
+        auto hay = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ayf);
+        auto haz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), azf);
+        auto hgx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gxf);
+        auto hgy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gyf);
+        auto hgz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gzf);
+
+        std::vector<double> dax(Nx, 0.0), day(Nx, 0.0), daz(Nx, 0.0);
+        for (int i = 0; i < Nx; i++) {
+            const int gi = i < Ns ? 0 : 1;
+            for (int j = 0; j < Nx; j++) {
+                const int gj = j < Ns ? 0 : 1;
+                if (gi == gj || (hsidx(i) >= 0 && hsidx(i) == hsidx(j))) continue;
+                const double dx = hxx(j) - hxx(i), dy = hyx(j) - hyx(i), dz = hzx(j) - hzx(i);
+                const double r2 = dx * dx + dy * dy + dz * dz, ir3 = 1.0 / (r2 * std::sqrt(r2));
+                dax[i] += hmx(j) * dx * ir3; day[i] += hmx(j) * dy * ir3; daz[i] += hmx(j) * dz * ir3;
+            }
+        }
+        double err_a2 = 0.0, ref_a2 = 0.0, err_g2 = 0.0, ref_g2 = 0.0;
+        std::vector<double> rel_av(Nx), rel_gv(Nx);
+        double px_a = 0.0, py_a = 0.0, pz_a = 0.0, pa_s = 0.0;
+        double px_g = 0.0, py_g = 0.0, pz_g = 0.0, pg_s = 0.0;
+        for (int i = 0; i < Nx; i++) {
+            const int gi = i < Ns ? 0 : 1;
+            double dgx = 0.0, dgy = 0.0, dgz = 0.0;
+            for (int j = 0; j < Nx; j++) {
+                const int gj = j < Ns ? 0 : 1;
+                if (gi == gj || (hsidx(i) >= 0 && hsidx(i) == hsidx(j))) continue;
+                const double dx = hxx(j) - hxx(i), dy = hyx(j) - hyx(i), dz = hzx(j) - hzx(i);
+                const double dvx = dax[j] - dax[i], dvy = day[j] - day[i], dvz = daz[j] - daz[i];
+                const double r2 = dx * dx + dy * dy + dz * dz, ir5 = 1.0 / (r2 * r2 * std::sqrt(r2));
+                const double rda = dx * dvx + dy * dvy + dz * dvz;
+                dgx += hmx(j) * ir5 * (r2 * dvx - 3.0 * rda * dx);
+                dgy += hmx(j) * ir5 * (r2 * dvy - 3.0 * rda * dy);
+                dgz += hmx(j) * ir5 * (r2 * dvz - 3.0 * rda * dz);
+            }
+            const double ea = std::pow(hax(i) - dax[i], 2) + std::pow(hay(i) - day[i], 2) + std::pow(haz(i) - daz[i], 2);
+            const double ra = dax[i] * dax[i] + day[i] * day[i] + daz[i] * daz[i];
+            const double eg = std::pow(hgx(i) - dgx, 2) + std::pow(hgy(i) - dgy, 2) + std::pow(hgz(i) - dgz, 2);
+            const double rg = dgx * dgx + dgy * dgy + dgz * dgz;
+            err_a2 += ea; ref_a2 += ra; err_g2 += eg; ref_g2 += rg;
+            rel_av[i] = std::sqrt(ea / std::max(ra, 1e-30));
+            rel_gv[i] = std::sqrt(eg / std::max(rg, 1e-30));
+            px_a += hmx(i) * hax(i); py_a += hmx(i) * hay(i); pz_a += hmx(i) * haz(i);
+            pa_s += hmx(i) * std::hypot(hax(i), std::hypot(hay(i), haz(i)));
+            px_g += hmx(i) * hgx(i); py_g += hmx(i) * hgy(i); pz_g += hmx(i) * hgz(i);
+            pg_s += hmx(i) * std::hypot(hgx(i), std::hypot(hgy(i), hgz(i)));
+        }
+        std::sort(rel_av.begin(), rel_av.end());
+        std::sort(rel_gv.begin(), rel_gv.end());
+        const double rel_a = std::sqrt(err_a2 / ref_a2), rel_g = std::sqrt(err_g2 / ref_g2);
+        const double med_a = rel_av[Nx / 2], med_g = rel_gv[Nx / 2];
+        const double dPa = std::hypot(px_a, std::hypot(py_a, pz_a)) / pa_s;
+        const double dPg = std::hypot(px_g, std::hypot(py_g, pz_g)) / pg_s;
+        std::printf("FMM bipartite cross_split (Ns=%d/Nx=%d, m2l=%lld): med_a=%.3e med_g=%.3e L2_a=%.3e L2_g=%.3e dPa=%.2e dPg=%.2e\n",
+                    Ns, Nx, stx.n_m2l, med_a, med_g, rel_a, rel_g, dPa, dPg);
+        check("cross_split: M2L active (> 0)", stx.n_m2l > 0, (double)stx.n_m2l, 1.0);
+        check("cross_split: median rel force error <= 2e-6", med_a <= 2e-6, med_a, 2e-6);
+        check("cross_split: global L2 rel grad error <= 2e-5", rel_g <= 2e-5, rel_g, 2e-5);
+        check("cross_split: force momentum dP <= 1e-14", dPa <= 1e-14, dPa, 1e-14);
+        check("cross_split: grad momentum dP <= 1e-13", dPg <= 1e-13, dPg, 1e-13);
     }
 
     fmm_release();

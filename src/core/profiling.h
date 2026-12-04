@@ -307,10 +307,8 @@ struct StepProfiler {
     void start(Timer ctx = NUM_TIMERS) {
         (void)ctx;
         NBODY_NVTX_PUSH("P");
-#ifndef DISABLE_PROFILING_FENCES
         if (!enabled) return;
         push_frame();
-#endif
     }
 
     // Pops the frames above `level` that an early return left open: their nested time stays charged, their own
@@ -349,11 +347,7 @@ struct StepProfiler {
     }
 
     void stop(Timer t, long long n_pairs = 0) {
-#ifndef DISABLE_PROFILING_FENCES
         if (enabled) pop_frame(t, n_pairs);
-#else
-        (void)t; (void)n_pairs;
-#endif
 #if defined(NBODY_NVTX) && defined(KOKKOS_ENABLE_CUDA)
         NBODY_NVTX_POP();
         char buf[48];
@@ -364,7 +358,6 @@ struct StepProfiler {
 
     // A lap dt of a sequential phase clock inside the open frame, charged to bucket t (no fence)
     void add_child_time(Timer t, double dt) {
-#ifndef DISABLE_PROFILING_FENCES
         if (!enabled) return;
         if (n_frames == 0) { charge(t, dt, 0); return; }
         Frame& f = frames[n_frames - 1];
@@ -373,9 +366,6 @@ struct StepProfiler {
         charge(t, excl, 0);
         f.child += excl;
         f.child_lapped = f.child;
-#else
-        (void)t; (void)dt;
-#endif
     }
 
     // Scoped frame with a named NVTX range; closes frames an early return left open inside it
@@ -385,9 +375,7 @@ struct StepProfiler {
         int level = -1;
         Region(StepProfiler& p_, Timer t_) : p(p_), t(t_) {
             NBODY_NVTX_PUSH(timer_name(t_));
-#ifndef DISABLE_PROFILING_FENCES
             if (p.enabled && p.n_frames < MAX_FRAMES) { level = p.n_frames; p.push_frame(); }
-#endif
         }
         ~Region() {
             if (level >= 0 && p.enabled) {

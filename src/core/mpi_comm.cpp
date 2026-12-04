@@ -1,13 +1,37 @@
 #include "mpi_comm.h"
 #include "profiling.h"
 #include "constants.h"
+#ifdef USE_MPI
+#if __has_include(<mpi-ext.h>)
+#include <mpi-ext.h>
+#endif
+#endif
 #ifdef USE_NCCL
 #include <nccl.h>
 #endif
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <numeric>
+
+bool gpu_aware_mpi_enabled() {
+#if defined(USE_MPI) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL))
+    static const bool ok = [] {
+        if (const char* e = std::getenv("NBODY_GPU_AWARE_MPI")) return std::atoi(e) != 0;
+#if defined(MPIX_CUDA_AWARE_SUPPORT) && defined(KOKKOS_ENABLE_CUDA)
+        return MPIX_Query_cuda_support() == 1;
+#elif defined(MPIX_ROCM_AWARE_SUPPORT) && defined(KOKKOS_ENABLE_HIP)
+        return MPIX_Query_rocm_support() == 1;
+#else
+        return false;
+#endif
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
 
 // =============================================================================
 // MPIComm namespace implementation
@@ -618,64 +642,63 @@ void DistributedParticles::allreduce_accelerations_subset(int start, int count) 
 
     Kokkos::fence("mpi_comm.cpp:695");
 
-#if EFFECTIVE_GPU_AWARE_MPI
-    // GPU-aware: pack ax/ay/az into buffer, allreduce in-place, unpack
-    auto buf = mpi_acc_recv_buf;  // reuse recv buffer (size: 3 * N_total)
-    auto lax = local.ax; auto lay = local.ay; auto laz = local.az;
-    int st = start;
+    if (gpu_aware_mpi_enabled()) {
+        // GPU-aware: pack ax/ay/az into buffer, allreduce in-place, unpack
+        auto buf = mpi_acc_recv_buf;  // reuse recv buffer (size: 3 * N_total)
+        auto lax = local.ax; auto lay = local.ay; auto laz = local.az;
+        int st = start;
 
-    Kokkos::parallel_for("pack_allreduce", count, KOKKOS_LAMBDA(int ii) {
-        int i = st + ii;
-        buf(3*ii)   = lax(i);
-        buf(3*ii+1) = lay(i);
-        buf(3*ii+2) = laz(i);
-    });
-    Kokkos::fence("mpi_comm.cpp:709");
+        Kokkos::parallel_for("pack_allreduce", count, KOKKOS_LAMBDA(int ii) {
+            int i = st + ii;
+            buf(3*ii)   = lax(i);
+            buf(3*ii+1) = lay(i);
+            buf(3*ii+2) = laz(i);
+        });
+        Kokkos::fence("mpi_comm.cpp:709");
 
-    g_profiler.mpi_start();
-    MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, buf.data(), 3 * count, MPI_DOUBLE,
-                  MPI_SUM, MPIComm::comm()));
-    g_profiler.mpi_stop(16.0 * 3 * count);   // bytes sent + received by this rank
+        g_profiler.mpi_start();
+        MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, buf.data(), 3 * count, MPI_DOUBLE,
+                      MPI_SUM, MPIComm::comm()));
+        g_profiler.mpi_stop(16.0 * 3 * count);   // bytes sent + received by this rank
 
-    Kokkos::parallel_for("unpack_allreduce", count, KOKKOS_LAMBDA(int ii) {
-        int i = st + ii;
-        lax(i) = buf(3*ii);
-        lay(i) = buf(3*ii+1);
-        laz(i) = buf(3*ii+2);
-    });
-    Kokkos::fence("mpi_comm.cpp:722");
+        Kokkos::parallel_for("unpack_allreduce", count, KOKKOS_LAMBDA(int ii) {
+            int i = st + ii;
+            lax(i) = buf(3*ii);
+            lay(i) = buf(3*ii+1);
+            laz(i) = buf(3*ii+2);
+        });
+        Kokkos::fence("mpi_comm.cpp:722");
+    } else {
+        // Host-staged: copy to host, allreduce, copy back
+        std::vector<double> buf(3 * count);
+        auto h_ax = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+            Kokkos::subview(local.ax, Kokkos::make_pair(start, start + count)));
+        auto h_ay = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+            Kokkos::subview(local.ay, Kokkos::make_pair(start, start + count)));
+        auto h_az = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+            Kokkos::subview(local.az, Kokkos::make_pair(start, start + count)));
 
-#else
-    // Host-staged: copy to host, allreduce, copy back
-    std::vector<double> buf(3 * count);
-    auto h_ax = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
-        Kokkos::subview(local.ax, Kokkos::make_pair(start, start + count)));
-    auto h_ay = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
-        Kokkos::subview(local.ay, Kokkos::make_pair(start, start + count)));
-    auto h_az = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
-        Kokkos::subview(local.az, Kokkos::make_pair(start, start + count)));
+        for (int i = 0; i < count; i++) {
+            buf[3*i]   = h_ax(i);
+            buf[3*i+1] = h_ay(i);
+            buf[3*i+2] = h_az(i);
+        }
 
-    for (int i = 0; i < count; i++) {
-        buf[3*i]   = h_ax(i);
-        buf[3*i+1] = h_ay(i);
-        buf[3*i+2] = h_az(i);
+        g_profiler.mpi_start();
+        MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, buf.data(), 3 * count, MPI_DOUBLE,
+                      MPI_SUM, MPIComm::comm()));
+        g_profiler.mpi_stop(16.0 * 3 * count);   // bytes sent + received by this rank
+
+        for (int i = 0; i < count; i++) {
+            h_ax(i) = buf[3*i];
+            h_ay(i) = buf[3*i+1];
+            h_az(i) = buf[3*i+2];
+        }
+
+        Kokkos::deep_copy(Kokkos::subview(local.ax, Kokkos::make_pair(start, start + count)), h_ax);
+        Kokkos::deep_copy(Kokkos::subview(local.ay, Kokkos::make_pair(start, start + count)), h_ay);
+        Kokkos::deep_copy(Kokkos::subview(local.az, Kokkos::make_pair(start, start + count)), h_az);
     }
-
-    g_profiler.mpi_start();
-    MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, buf.data(), 3 * count, MPI_DOUBLE,
-                  MPI_SUM, MPIComm::comm()));
-    g_profiler.mpi_stop(16.0 * 3 * count);   // bytes sent + received by this rank
-
-    for (int i = 0; i < count; i++) {
-        h_ax(i) = buf[3*i];
-        h_ay(i) = buf[3*i+1];
-        h_az(i) = buf[3*i+2];
-    }
-
-    Kokkos::deep_copy(Kokkos::subview(local.ax, Kokkos::make_pair(start, start + count)), h_ax);
-    Kokkos::deep_copy(Kokkos::subview(local.ay, Kokkos::make_pair(start, start + count)), h_ay);
-    Kokkos::deep_copy(Kokkos::subview(local.az, Kokkos::make_pair(start, start + count)), h_az);
-#endif
 
 #endif // USE_MPI
 }
@@ -686,44 +709,42 @@ void DistributedParticles::allreduce_timestep_subset(int start, int count) {
 
     Kokkos::fence("mpi_comm.cpp:763");
 
-#if EFFECTIVE_GPU_AWARE_MPI
-    // GPU-aware: allreduce dt_adapt in-place via a contiguous buffer
-    auto buf = Kokkos::subview(mpi_acc_recv_buf, Kokkos::make_pair(0, count));
-    auto dt_f = local.dt_adapt;
-    int st = start;
+    if (gpu_aware_mpi_enabled()) {
+        // GPU-aware: allreduce dt_adapt in-place via a contiguous buffer
+        auto buf = Kokkos::subview(mpi_acc_recv_buf, Kokkos::make_pair(0, count));
+        auto dt_f = local.dt_adapt;
+        int st = start;
 
-    // Copy to contiguous buffer
-    Kokkos::parallel_for("pack_dt_allreduce", count, KOKKOS_LAMBDA(int ii) {
-        buf(ii) = dt_f(st + ii);
-    });
-    Kokkos::fence("mpi_comm.cpp:775");
+        Kokkos::parallel_for("pack_dt_allreduce", count, KOKKOS_LAMBDA(int ii) {
+            buf(ii) = dt_f(st + ii);
+        });
+        Kokkos::fence("mpi_comm.cpp:775");
 
-    g_profiler.mpi_start();
-    MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, buf.data(), count, MPI_DOUBLE,
-                  MPI_MIN, MPIComm::comm()));
-    g_profiler.mpi_stop(16.0 * count);   // bytes sent + received by this rank
+        g_profiler.mpi_start();
+        MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, buf.data(), count, MPI_DOUBLE,
+                      MPI_MIN, MPIComm::comm()));
+        g_profiler.mpi_stop(16.0 * count);   // bytes sent + received by this rank
 
-    Kokkos::parallel_for("unpack_dt_allreduce", count, KOKKOS_LAMBDA(int ii) {
-        dt_f(st + ii) = buf(ii);
-    });
-    Kokkos::fence("mpi_comm.cpp:785");
+        Kokkos::parallel_for("unpack_dt_allreduce", count, KOKKOS_LAMBDA(int ii) {
+            dt_f(st + ii) = buf(ii);
+        });
+        Kokkos::fence("mpi_comm.cpp:785");
+    } else {
+        // Host-staged
+        auto h_dt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+            Kokkos::subview(local.dt_adapt, Kokkos::make_pair(start, start + count)));
 
-#else
-    // Host-staged
-    auto h_dt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
-        Kokkos::subview(local.dt_adapt, Kokkos::make_pair(start, start + count)));
+        std::vector<double> buf(count);
+        for (int i = 0; i < count; i++) buf[i] = h_dt(i);
 
-    std::vector<double> buf(count);
-    for (int i = 0; i < count; i++) buf[i] = h_dt(i);
+        g_profiler.mpi_start();
+        MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, buf.data(), count, MPI_DOUBLE,
+                      MPI_MIN, MPIComm::comm()));
+        g_profiler.mpi_stop(16.0 * count);   // bytes sent + received by this rank
 
-    g_profiler.mpi_start();
-    MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, buf.data(), count, MPI_DOUBLE,
-                  MPI_MIN, MPIComm::comm()));
-    g_profiler.mpi_stop(16.0 * count);   // bytes sent + received by this rank
-
-    for (int i = 0; i < count; i++) h_dt(i) = buf[i];
-    Kokkos::deep_copy(Kokkos::subview(local.dt_adapt, Kokkos::make_pair(start, start + count)), h_dt);
-#endif
+        for (int i = 0; i < count; i++) h_dt(i) = buf[i];
+        Kokkos::deep_copy(Kokkos::subview(local.dt_adapt, Kokkos::make_pair(start, start + count)), h_dt);
+    }
 
 #endif // USE_MPI
 }

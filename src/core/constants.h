@@ -26,13 +26,11 @@ constexpr double FSI_MOD_KICK = 2.0 / 3.0;
 // Gradient correction coefficient: G * dt² / 24 (from Eq. 29 of Rantala+2020: factor 2 in g_i × 1/48 = 1/24)
 constexpr double GRAD_COEFF = 1.0 / 24.0;
 
-// Portable reciprocal square root: hardware rsqrt on GPU, std::sqrt on CPU.
+// Portable reciprocal square root: hardware rsqrt + one Newton-Raphson step (~0.5 ulp, matching CPU) on GPU, std::sqrt on CPU.
 KOKKOS_INLINE_FUNCTION double fast_rsqrt(double x) {
-#if (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)) && defined(RSQRT_NEWTON)
-    double y = rsqrt(x);                 // ~1 ulp; one Newton step brings it to ~0.5 ulp at 3 FMAs
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    double y = rsqrt(x);
     return y * (1.5 - 0.5 * x * y * y);
-#elif (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)) && !defined(ACCURATE_RSQRT)
-    return rsqrt(x);  // ~1 ulp on the device; ACCURATE_RSQRT uses the correctly rounded 1/sqrt
 #else
     return 1.0 / std::sqrt(x);
 #endif

@@ -31,13 +31,15 @@ extern bool tree_grad_dipole;            // FSI gradient: cell acceleration dipo
 extern int tree_n_leaf;                 // Max particles per leaf (default: 32)
 extern int tree_n_group;                // Particles per traversal group (default: 64)
 
-// Fast Multipole Method configuration (collisionless single-rank FSI)
+// Fast Multipole Method configuration (collisionless FSI + optional depth-0 hybrid HHS-FSI)
 extern bool use_fmm;                    // USE_FMM config toggle
 extern int fmm_threshold;               // Particle count above which FMM is used
 extern int fmm_order;                   // Solid-harmonic expansion order p (1..20)
 extern double fmm_theta;                // Opening angle
 extern int fmm_n_leaf;                  // Max particles per leaf
-extern int fmm_pluralism;               // Barnes (2026) root-box pluralism count M (0: off)
+extern int fmm_grid_rotations;          // FMM_GRID_ROTATIONS: randomized domain rotations/shifts per evaluation (0: off)
+extern int fmm_hhs_mode;                // FMM_HHS_MODE: 0 = off, 1 = depth0_slow, 2 = depth0_all
+extern double fmm_min_far_sep;          // FMM_MIN_FAR_SEP_PC in code units (>= 0)
 // Forward declaration for distributed particles
 struct DistributedParticles;
 
@@ -93,6 +95,9 @@ void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
 
 // Release global Kokkos Views held by the integrator (call before Kokkos::finalize)
 void release_integrator_globals();
+
+// True when closing self-accelerations in p.ax..az from one fsi_step can be reused directly by the next fsi_step
+bool can_reuse_slow_forces(const Particles& p);
 
 #ifdef ENABLE_COLLISIONAL
 // Remove massless particles from [start, start + count) (merger remnants' partners; placeholders of bodies merged

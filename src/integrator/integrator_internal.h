@@ -32,6 +32,7 @@ struct PhaseClock {
 // =============================================================================
 // Synthetic force-error injection (src/integrator/force_err_inject.cpp)
 // =============================================================================
+bool force_err_enabled();
 void force_err_inject(Particles& p, int start, int count, int set_count);
 
 // =============================================================================
@@ -72,6 +73,15 @@ void cross_acceleration_and_gradient_global_tree(Particles& p,
                                                  int slow_start, int slow_count,
                                                  int fast_start, int fast_count,
                                                  double G, double soft2, double dt);
+
+// FMM self & bipartite cross wrappers (src/integrator/fsi_step.cpp)
+void fmm_self_acceleration_range(Particles& p, int start, int count, double G, double soft2);
+void fmm_cross_acceleration(Particles& p, int slow_start, int slow_count, int fast_count, double G, double soft2);
+void fmm_cross_acceleration_and_gradient(Particles& p, int slow_start, int slow_count, int fast_count,
+                                         double G, double soft2, double dt);
+void fmm_cross_gradient_from_snapshot(Particles& p, int slow_start, int slow_count, int fast_count,
+                                      const Kokkos::View<double*>& snap_ax, const Kokkos::View<double*>& snap_ay,
+                                      const Kokkos::View<double*>& snap_az, double G, double soft2, double dt);
 
 // =============================================================================
 // Host-resident subtrees (src/integrator/host_subtree.cpp)

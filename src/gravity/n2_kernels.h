@@ -100,8 +100,8 @@ KOKKOS_INLINE_FUNCTION double pair_dt(double r2s, double ir, double dx, double d
     return n2_fmin(eta_ff * tff, eta_fb * tfb);
 }
 
-// Single-precision pre-rejects of the pair time step (AUDIT G row 2a) and of the tidal-sampling step (device code with
-// DT_FP32_PREREJECT, default on; DtK and AccDtK). The time-step kernels are FP64-throughput bound and the FP32 pipe
+// Single-precision pre-rejects of the pair time step (AUDIT G row 2a) and of the tidal-sampling step (always active on
+// CUDA/HIP device kernels; DtK and AccDtK). The time-step kernels are FP64-throughput bound and the FP32 pipe
 // idles, while most pairs are distant and rejected by the fp64 test of pair_dt_below. The fp32 tests decide the same
 // question and only ever say "reject" when the pair cannot lower the minimum, so skipping its fp64 evaluation leaves
 // the minimum bit-identical:
@@ -132,7 +132,7 @@ KOKKOS_INLINE_FUNCTION double pair_dt(double r2s, double ir, double dx, double d
 //    tests), v2 >= 1e-30, r max(G m, 1e-20) >= 1e-35 (replacing G m by max(G m, 1e-20) only lowers t_ff and raises
 //    d_fb: conservative). The cur-dependent factors 3 (1 + 4e-5) cur and (1 + 4e-5) cur are kept in the sink (DtSink),
 //    the eta factors are launch constants; each regrouping adds at most a rounding (u) inside the 20 u budget.
-#if (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)) && defined(DT_FP32_PREREJECT)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #define N2_DT_F32 1
 #endif
 KOKKOS_INLINE_FUNCTION float rsqrt_f32_normal(float x) {   // x normal, or the result is not used
@@ -280,7 +280,7 @@ KOKKOS_INLINE_FUNCTION double tidal_sampling_dt(double ki, double kj, double mi,
     return n2_fmax(n2_fmin(ki / mj, kj / mi) * r2s * Kokkos::sqrt(r2s), n2_fmax(fi, fj));
 }
 
-// fp32 pre-reject of tidal_sampling_dt (device code with DT_FP32_PREREJECT): the step is >= min(k_i / m_j, k_j / m_i)
+// fp32 pre-reject of tidal_sampling_dt (always active on CUDA/HIP device kernels): the step is >= min(k_i / m_j, k_j / m_i)
 // r^3, evaluated as min(k_i (1/m_j), k_j (1/m_i)) r2 r with fp32 k and 1/m (k rel. u, 1/m = 1 / (float)m rel. 2u) and
 // r = r2 rsqrtf(r2) (rsqrtf <= 2 ulp): rel. error < 1e-6, covered by the factors 1 -+ 4e-5; an overflow to inf means a
 // true value beyond FLT_MAX > cur, NaN fails. Non-members carry k = 1e30, so almost every pair skips the two fp64

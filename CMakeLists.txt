@@ -1,11 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(nbody-kokkos LANGUAGES CXX)
 
-# Option to enable MPI
-option(USE_MPI "Enable MPI for multi-node support" OFF)
-option(USE_GPU_AWARE_MPI "Enable GPU-aware MPI (CUDA-aware/ROCm-aware)" OFF)
-option(ENABLE_COLLISIONAL "Compile collisional (unsoftened) support" OFF)
-# HDF5 restart files and LUNA-compatible snapshots (src/io/restart.*, src/io/snapshot.*): on when HDF5 is found
+# Auto-detect optional dependencies (all enabled automatically when found; COLLISIONAL on by default)
+option(USE_MPI "Enable MPI for multi-node support (auto-detected when ON)" ON)
+option(ENABLE_COLLISIONAL "Compile collisional (unsoftened) support" ON)
+# HDF5 restart files and snapshots (src/io/restart.*, src/io/snapshot.*): on when HDF5 is found
 # Optional GPLv3 MSTAR library (submodule extern/mstar: KETJU integrator, C++/Kokkos); binaries built with it are GPLv3
 option(ENABLE_MSTAR "Build with the MSTAR library (extern/mstar submodule, GPLv3; needs ENABLE_COLLISIONAL)" OFF)
 option(USE_HDF5 "HDF5 restart files and snapshots (needs the HDF5 C library, e.g. module hdf5-serial)" ON)
@@ -13,9 +12,13 @@ option(USE_HDF5 "HDF5 restart files and snapshots (needs the HDF5 C library, e.g
 # Find Kokkos (set Kokkos_ROOT or CMAKE_PREFIX_PATH)
 find_package(Kokkos REQUIRED)
 
-# Find MPI if enabled
+# Auto-detect MPI when USE_MPI is ON (falls back cleanly to single-rank when absent)
 if(USE_MPI)
-    find_package(MPI REQUIRED)
+    find_package(MPI QUIET)
+    if(NOT MPI_FOUND)
+        message(STATUS "MPI not found: building single-rank (pass -DUSE_MPI=OFF to silence)")
+        set(USE_MPI OFF)
+    endif()
 endif()
 
 set(SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -132,9 +135,6 @@ target_include_directories(dt-tree-bench PRIVATE ${SRC_DIR}/core ${SRC_DIR}/grav
 target_link_libraries(dt-tree-bench Kokkos::kokkos)
 target_compile_features(dt-tree-bench PRIVATE cxx_std_17)
 target_compile_options(dt-tree-bench PRIVATE $<$<CONFIG:Release>:-O3 -march=native>)
-if(RSQRT_NEWTON)
-    target_compile_definitions(dt-tree-bench PRIVATE RSQRT_NEWTON)
-endif()
 
 # UnitSystem presets, CGS conversions, and bitwise astro compatibility (tests/units_test.cpp; ctest case units_unit)
 add_executable(units-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/units_test.cpp)
@@ -225,10 +225,6 @@ add_executable(tree-forces-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/tree_forces_te
 target_include_directories(tree-forces-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity ${SRC_DIR}/integrator)
 target_link_libraries(tree-forces-test Kokkos::kokkos)
 target_compile_features(tree-forces-test PRIVATE cxx_std_17)
-if(RSQRT_NEWTON)
-    target_compile_definitions(fmm-test PRIVATE RSQRT_NEWTON)
-    target_compile_definitions(tree-forces-test PRIVATE RSQRT_NEWTON)
-endif()
 target_compile_features(nbody-kokkos PRIVATE cxx_std_17)
 
 # Build type: Release (default), RelWithDebInfo, Debug
@@ -245,54 +241,23 @@ target_compile_options(nbody-kokkos PRIVATE
     $<$<CONFIG:Debug>:-g -O0>
 )
 
-# Add MPI support if enabled
-if(USE_MPI)
+# Add MPI + auto-detected NCCL (CUDA builds) when MPI is available
+if(USE_MPI AND MPI_FOUND)
     target_compile_definitions(nbody-kokkos PRIVATE USE_MPI)
     target_link_libraries(nbody-kokkos MPI::MPI_CXX)
+    message(STATUS "MPI enabled (GPU-aware MPI probed automatically at runtime)")
 
-    # GPU-aware MPI (CUDA-aware / ROCm-aware)
-    if(USE_GPU_AWARE_MPI)
-        target_compile_definitions(nbody-kokkos PRIVATE USE_GPU_AWARE_MPI=1)
-        message(STATUS "GPU-aware MPI enabled - ensure your MPI supports CUDA/ROCm")
+    option(USE_NCCL "Per-particle allgathers through NCCL (auto-detected on CUDA builds)" ON)
+    if(USE_NCCL AND Kokkos_ENABLE_CUDA)
+        find_path(NCCL_INCLUDE_DIR nccl.h HINTS ${NCCL_ROOT} $ENV{NCCL_HOME} PATH_SUFFIXES include QUIET)
+        find_library(NCCL_LIBRARY nccl HINTS ${NCCL_ROOT} $ENV{NCCL_HOME} PATH_SUFFIXES lib lib64 QUIET)
+        if(NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
+            target_include_directories(nbody-kokkos PRIVATE ${NCCL_INCLUDE_DIR})
+            target_link_libraries(nbody-kokkos ${NCCL_LIBRARY})
+            target_compile_definitions(nbody-kokkos PRIVATE USE_NCCL)
+            message(STATUS "NCCL allgathers auto-enabled: ${NCCL_LIBRARY}")
+        endif()
     endif()
-
-    # NCCL allgathers (MPI_TRANSPORT = nccl, the default when built in; CUDA only). NCCL_ROOT or $NCCL_HOME
-    # (raven: module load nccl/2.23.4 after cuda/12.6)
-    option(USE_NCCL "Per-particle allgathers through NCCL (CUDA builds)" OFF)
-    if(USE_NCCL)
-        find_path(NCCL_INCLUDE_DIR nccl.h HINTS ${NCCL_ROOT} $ENV{NCCL_HOME} PATH_SUFFIXES include REQUIRED)
-        find_library(NCCL_LIBRARY nccl HINTS ${NCCL_ROOT} $ENV{NCCL_HOME} PATH_SUFFIXES lib lib64 REQUIRED)
-        target_include_directories(nbody-kokkos PRIVATE ${NCCL_INCLUDE_DIR})
-        target_link_libraries(nbody-kokkos ${NCCL_LIBRARY})
-        target_compile_definitions(nbody-kokkos PRIVATE USE_NCCL)
-        message(STATUS "NCCL allgathers: ${NCCL_LIBRARY}")
-    endif()
-
-endif()
-
-# Disable profiling fences (removes Kokkos::fence() around profiler regions for production runs)
-option(ACCURATE_RSQRT "Device kernels use 1/sqrt (correctly rounded) instead of rsqrt (~1 ulp)" OFF)
-if(ACCURATE_RSQRT)
-    target_compile_definitions(nbody-kokkos PRIVATE ACCURATE_RSQRT)
-    target_compile_definitions(n2-bench PRIVATE ACCURATE_RSQRT)   # the benchmark times the production kernels
-endif()
-
-option(RSQRT_NEWTON "Device rsqrt refined by one Newton step (~0.5 ulp; +4 % per 200k step, GPU accuracy = CPU)" ON)
-if(RSQRT_NEWTON)
-    target_compile_definitions(nbody-kokkos PRIVATE RSQRT_NEWTON)
-    target_compile_definitions(n2-bench PRIVATE RSQRT_NEWTON)   # the benchmark times the production kernels
-endif()
-
-option(DT_FP32_PREREJECT "Device time-step kernel: single-precision conservative pre-reject of distant pairs (bit-identical)" ON)
-if(DT_FP32_PREREJECT)
-    target_compile_definitions(nbody-kokkos PRIVATE DT_FP32_PREREJECT)
-    target_compile_definitions(n2-bench PRIVATE DT_FP32_PREREJECT)   # the benchmark times the production kernels
-endif()
-
-option(DISABLE_PROFILING_FENCES "Remove Kokkos::fence() around profiler regions" OFF)
-if(DISABLE_PROFILING_FENCES)
-    target_compile_definitions(nbody-kokkos PRIVATE DISABLE_PROFILING_FENCES)
-    message(STATUS "Profiling fences disabled")
 endif()
 
 
@@ -331,15 +296,6 @@ if(BUILD_RUMI_LIBRARY)
     if(USE_HDF5 AND HDF5_FOUND)
         target_include_directories(rumi PRIVATE ${HDF5_INCLUDE_DIRS})
         target_compile_definitions(rumi PRIVATE USE_HDF5 ${HDF5_DEFINITIONS})
-    endif()
-    if(RSQRT_NEWTON)
-        target_compile_definitions(rumi PRIVATE RSQRT_NEWTON)
-    endif()
-    if(ACCURATE_RSQRT)
-        target_compile_definitions(rumi PRIVATE ACCURATE_RSQRT)
-    endif()
-    if(DT_FP32_PREREJECT)
-        target_compile_definitions(rumi PRIVATE DT_FP32_PREREJECT)
     endif()
     target_compile_options(rumi PRIVATE -Wall -Wextra -Wno-unknown-pragmas
         $<$<CONFIG:Release>:-O3 -march=native> $<$<CONFIG:RelWithDebInfo>:-O2 -g -march=native> $<$<CONFIG:Debug>:-g -O0>)
@@ -427,7 +383,7 @@ set(_COLLISIONAL_CASES
     triple_stability ic_mass_size_rh ic_binary_com_virial ic_r_break
     secular_drift_e0 secular_drift_e1e-8
     kepler2_norb05 kepler2_norb2 kepler2_hyperbolic kepler2_contact
-    profile_accounting)
+    fmm_hhs_collisional profile_accounting)
 set(_ACTIVE_CASES ${_COLLISIONLESS_CASES})
 if(ENABLE_COLLISIONAL)
     list(APPEND _ACTIVE_CASES ${_COLLISIONAL_CASES})
