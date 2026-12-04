@@ -136,6 +136,11 @@ if(RSQRT_NEWTON)
     target_compile_definitions(dt-tree-bench PRIVATE RSQRT_NEWTON)
 endif()
 
+# UnitSystem presets, CGS conversions, and bitwise astro compatibility (tests/units_test.cpp; ctest case units_unit)
+add_executable(units-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/units_test.cpp)
+target_include_directories(units-test PRIVATE ${SRC_DIR}/core)
+target_link_libraries(units-test Kokkos::kokkos)
+target_compile_features(units-test PRIVATE cxx_std_17)
 # GW recoil formula with spins (tests/recoil_test.cpp; ctest case gw_recoil_unit)
 add_executable(recoil-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/recoil_test.cpp)
 target_include_directories(recoil-test PRIVATE ${SRC_DIR}/collisional)
@@ -393,6 +398,7 @@ RUMI_LIB_LIBS = \$(RUMI_LIB_ROOT)/lib/librumi.a ${_rumi_mstar_libs}$<TARGET_FILE
 endif()
 
 # Tests: `ctest --test-dir <build>` runs each case through tests/run_case.py (enable_testing() is at the top)
+add_test(NAME units_unit COMMAND units-test)
 add_test(NAME gw_recoil_unit COMMAND recoil-test)
 add_test(NAME sse_vms_unit COMMAND sse-test)
 add_test(NAME fmm_unit COMMAND fmm-test)
@@ -404,7 +410,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME config_table COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/scripts/gen_config_md.py --check)
 set(_COLLISIONLESS_CASES
     kepler_e09 kepler_e0 frost4_e09 frost4_e099 planets_hhs planets_fsi floor_binary_e0 floor_planets
-    frost4_e09_cpu barnes_hut_fsi fmm_fsi particle_file_roundtrip tree_dt_softened)
+    frost4_e09_cpu barnes_hut_fsi fmm_fsi particle_file_roundtrip nbody_units_g1 tree_dt_softened)
 set(_COLLISIONAL_CASES
     mergers_gpu_path mergers_cpu_path logh_big_group
     pn1_global_single_rank
@@ -488,7 +494,7 @@ if(USE_HDF5 AND HDF5_FOUND)
     set(LUNA_PYTHON "" CACHE FILEPATH "Python with LUNA importable (luna_reader test)")
     foreach(case restart_binaries restart_walltime restart_triples stall_capture restart_mergers restart_ngb_mergers restart_tidal restart_mergers_sse restart_natal_kicks restart_pn_logh
                  restart_spin restart_secular restart_secular_triple restart_sdar restart_tidal_sampling restart_cm_velocity restart_spin_imbh
-                 restart_fsi snapshot_roundtrip snapshot_cluster_header luna_reader gw_restart gw_off_identical)
+                 restart_fsi snapshot_roundtrip snapshot_cluster_header hdf5_ic_roundtrip luna_reader gw_restart gw_off_identical)
         add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
                  $<TARGET_FILE:nbody-kokkos> ${case})
         set_tests_properties(${case} PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT

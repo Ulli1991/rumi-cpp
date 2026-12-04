@@ -8,6 +8,7 @@
 #include "cluster_diag.h"
 #include "tidal_field.h"
 #include "constants.h"
+#include "units.h"
 #include "mpi_comm.h"
 #include "profiling.h"
 #include "params.h"
@@ -78,7 +79,8 @@ struct BinaryTracker {
         // Analytic PN1 precession: dw/orbit = 6*pi*G*M / (a*c^2*(1-e^2))
         // Sign: prograde (same direction as orbital motion).
         // Lz > 0 (CCW) → dw > 0;  Lz < 0 (CW) → dw < 0.
-        double c2 = C_CODE * C_CODE;
+        const double c_use = g_units.c_code > 0.0 ? g_units.c_code : C_CODE;
+        double c2 = c_use * c_use;
         double Lz = r[0]*v[1] - r[1]*v[0];
         double sign = (Lz >= 0) ? 1.0 : -1.0;
         omega_gr_per_orbit = sign * 6.0 * M_PI * mu / (oe.a * c2 * (1.0 - oe.e * oe.e));
@@ -92,7 +94,7 @@ struct BinaryTracker {
         e_at_apo = oe.e;
 
         std::printf("BinaryTracker: a=%.4e pc (%.4f AU), e=%.4f, P=%.4e yr\n",
-                    oe.a, oe.a / AU_TO_PC, oe.e, oe.period * TIME_UNIT_YR);
+                    oe.a, oe.a / g_units.au_in_code, oe.e, oe.period * g_units.time_unit_yr);
         std::printf("  PN1 precession: %.4e rad/orbit (%.4f deg/orbit)\n",
                     omega_gr_per_orbit, omega_gr_per_orbit * 180.0 / M_PI);
         std::fflush(stdout);
@@ -189,7 +191,8 @@ struct SpinTracker {
         x[0] = hx(i1) - hx(i2); x[1] = hy(i1) - hy(i2); x[2] = hz(i1) - hz(i2);
         v[0] = hvx(i1) - hvx(i2); v[1] = hvy(i1) - hvy(i2); v[2] = hvz(i1) - hvz(i2);
         m1 = hm(i1); m2 = hm(i2);
-        double f1 = G * m1 * m1 / C_CODE, f2 = G * m2 * m2 / C_CODE;
+        const double c_use = g_units.c_code > 0.0 ? g_units.c_code : C_CODE;
+        double f1 = G * m1 * m1 / c_use, f2 = G * m2 * m2 / c_use;
         for (int k = 0; k < 3; k++) { S1[k] = hs(i1, k) * f1; S2[k] = hs(i2, k) * f2; }
         chi[0] = std::sqrt(hs(i1, 0)*hs(i1, 0) + hs(i1, 1)*hs(i1, 1) + hs(i1, 2)*hs(i1, 2));
         chi[1] = std::sqrt(hs(i2, 0)*hs(i2, 0) + hs(i2, 1)*hs(i2, 1) + hs(i2, 2)*hs(i2, 2));
@@ -203,7 +206,8 @@ struct SpinTracker {
         if (p.N != 2 || !p.collisional) return;
         double x[3], v[3], S1[3], S2[3];
         if (!state(p, G, x, v, S1, S2, chi0) || chi0[0] + chi0[1] == 0.0) return;
-        binary_total_angular_momentum(x, v, m1, m2, S1, S2, G, C_CODE, g_collisional.pn_order & 1, J0);
+        const double c_use = g_units.c_code > 0.0 ? g_units.c_code : C_CODE;
+        binary_total_angular_momentum(x, v, m1, m2, S1, S2, G, c_use, g_collisional.pn_order & 1, J0);
         double J = std::sqrt(J0[0]*J0[0] + J0[1]*J0[1] + J0[2]*J0[2]);
         for (int k = 0; k < 3; k++) Jhat[k] = J0[k] / J;
         double sJ = S1[0]*Jhat[0] + S1[1]*Jhat[1] + S1[2]*Jhat[2];
@@ -213,7 +217,7 @@ struct SpinTracker {
         e2[0] = Jhat[1]*e1[2] - Jhat[2]*e1[1]; e2[1] = Jhat[2]*e1[0] - Jhat[0]*e1[2]; e2[2] = Jhat[0]*e1[1] - Jhat[1]*e1[0];
         auto oe = cartesian_to_elements(x, v, G * (m1 + m2));
         double ome2 = 1.0 - oe.e * oe.e;
-        rate = (2.0 + 1.5 * m2 / m1) * G * J / (C_CODE * C_CODE * oe.a * oe.a * oe.a * ome2 * std::sqrt(ome2));
+        rate = (2.0 + 1.5 * m2 / m1) * G * J / (c_use * c_use * oe.a * oe.a * oe.a * ome2 * std::sqrt(ome2));
         phi_prev = angle(S1);
         initialized = true;
         std::printf("SpinTracker: chi1=%.4f chi2=%.4f, S1 spin-orbit precession %.4e rad/TU\n", chi0[0], chi0[1], rate);
@@ -222,7 +226,8 @@ struct SpinTracker {
         if (!initialized) return;
         double x[3], v[3], S1[3], S2[3], chi[2], J[3];
         if (!state(p, G, x, v, S1, S2, chi)) return;
-        binary_total_angular_momentum(x, v, m1, m2, S1, S2, G, C_CODE, g_collisional.pn_order & 1, J);
+        const double c_use = g_units.c_code > 0.0 ? g_units.c_code : C_CODE;
+        binary_total_angular_momentum(x, v, m1, m2, S1, S2, G, c_use, g_collisional.pn_order & 1, J);
         double dJ = std::sqrt((J[0]-J0[0])*(J[0]-J0[0]) + (J[1]-J0[1])*(J[1]-J0[1]) + (J[2]-J0[2])*(J[2]-J0[2])) /
                     std::sqrt(J0[0]*J0[0] + J0[1]*J0[1] + J0[2]*J0[2]);
         double phi = angle(S1), d = phi - phi_prev;
@@ -351,9 +356,9 @@ struct TripleTracker {
         i_mut0 = i_mut;
 
         std::printf("TripleTracker: inner a=%.4e pc (%.4f AU), e=%.6f, P=%.4e yr\n",
-                    oe_in.a, oe_in.a / AU_TO_PC, oe_in.e, oe_in.period * TIME_UNIT_YR);
+                    oe_in.a, oe_in.a / g_units.au_in_code, oe_in.e, oe_in.period * g_units.time_unit_yr);
         std::printf("  outer a=%.4e pc (%.4f AU), e=%.6f, P=%.4e yr\n",
-                    oe_out.a, oe_out.a / AU_TO_PC, oe_out.e, oe_out.period * TIME_UNIT_YR);
+                    oe_out.a, oe_out.a / g_units.au_in_code, oe_out.e, oe_out.period * g_units.time_unit_yr);
         std::printf("  i_mut=%.2f deg, Kozai C_K=%.8f\n",
                     i_mut * 180.0 / M_PI, C_K0);
         std::fflush(stdout);
@@ -368,7 +373,7 @@ struct TripleTracker {
         compute_elements(p, G, oe_in, oe_out, i_mut, C_K);
 
         double dC = (std::fabs(C_K0) > 1e-30) ? (C_K - C_K0) / C_K0 : C_K - C_K0;
-        double t_yr = t_code * TIME_UNIT_YR;
+        double t_yr = t_code * g_units.time_unit_yr;
 
         std::printf("  Triple: t=%.4f yr  a_in=%.4e  e_in=%.6f  i_mut=%.2f deg"
                     "  a_out=%.4e  e_out=%.6f  C_K=%.8f  dC/C0=%.2e\n",
@@ -615,6 +620,7 @@ int main(int argc, char** argv) {
         snap_opt.dir = cfg.get_str("SNAPSHOT_DIR");
         snap_opt.base = cfg.get_str("SNAPSHOT_BASE");
         snap_opt.potential = cfg.get_bool("SNAPSHOT_POTENTIAL");
+        snap_opt.luna_cells = cfg.get_bool("SNAPSHOT_LUNA_CELLS");
         // "latest": the newest restart file in RESTART_DIR (must exist); "auto": the same, or a fresh start from
         // the initial conditions if there is none (one job script for every job of a chain)
         if (restart_arg == "latest" || restart_arg == "auto") {
@@ -636,17 +642,22 @@ int main(int argc, char** argv) {
 #endif
         const bool resuming = !restart_arg.empty();
 
-        double G = cfg.get_double("G_OVERRIDE") > 0.0 ? cfg.get_double("G_OVERRIDE") : G_CODE;
+        double G = cfg.get_double("G_OVERRIDE") > 0.0 ? cfg.get_double("G_OVERRIDE") : g_units.G;
+        if (cfg.get_double("G_OVERRIDE") > 0.0) g_units.G = G;
 #ifdef ENABLE_COLLISIONAL
         g_collisional.G = G;
 #endif
         double soft2 = soft_pc * soft_pc;
-        double dt_max = cfg.get_double("DT_MAX_CODE") > 0.0 ? cfg.get_double("DT_MAX_CODE") : dt_max_myr / TIME_UNIT_MYR;   // Myr → code TU
+        const double dt_max_cfg = cfg.get_double("DT_MAX");
+        const double dt_min_cfg = cfg.get_double("DT_MIN");
+        const double t_final_cfg = cfg.get_double("TOTAL_TIME");
+        double dt_max = dt_max_cfg > 0.0 ? dt_max_cfg
+                        : (cfg.get_double("DT_MAX_CODE") > 0.0 ? cfg.get_double("DT_MAX_CODE") : g_units.myr_to_code(dt_max_myr));
 #ifdef ENABLE_COLLISIONAL
         g_eattr.dt_cap = dt_max;
 #endif
-        double dt_min = dt_min_myr / TIME_UNIT_MYR;   // Myr → code TU
-        double t_final = t_final_myr / TIME_UNIT_MYR;  // Myr → code TU
+        double dt_min = dt_min_cfg > 0.0 ? dt_min_cfg : g_units.myr_to_code(dt_min_myr);
+        double t_final = t_final_cfg >= 0.0 ? t_final_cfg : g_units.myr_to_code(t_final_myr);
 
         if (use_integer_positions) {
             int_pos_scale = domain_halfsize / (double)(1LL << 62);
@@ -701,7 +712,7 @@ int main(int argc, char** argv) {
                              rs.integrator.c_str(), rs.test.c_str());
             if (my_rank == 0)
                 std::printf("Restart: %s, step %d, t = %.10e Myr, N = %d\n", restart_arg.c_str(), rs.step,
-                            rs.t * TIME_UNIT_MYR, p.N);
+                            rs.t * g_units.time_unit_myr, p.N);
         }
 #endif
         if (resuming) {
@@ -857,16 +868,26 @@ int main(int argc, char** argv) {
                             n_ranks, dp.N_local);
             }
             std::fflush(stdout);
-            std::printf("G=%.4e  soft=%.4e pc  dt_max=%.4e Myr  dt_min=%.4e Myr",
-                        G, soft_pc, dt_max_myr, dt_min_myr);
+            if (g_units.dimensionless) {
+                std::printf("Units: %s (dimensionless Henon, G=%.6g)\n", g_units.name.c_str(), G);
+            } else {
+                std::printf("Units: %s (L=%.4e cm, M=%.4e g, V=%.4e cm/s, T=%.4e s, G=%.6e)\n",
+                            g_units.name.c_str(), g_units.UnitLength_in_cm, g_units.UnitMass_in_g,
+                            g_units.UnitVelocity_in_cm_per_s, g_units.UnitTime_in_s, G);
+            }
+            const char* t_unit_str = g_units.dimensionless ? "TU" : "Myr";
+            const char* l_unit_str = g_units.dimensionless ? "LU" : "pc";
+            std::printf("G=%.4e  soft=%.4e %s  dt_max=%.4e %s  dt_min=%.4e %s",
+                        G, soft_pc, l_unit_str, dt_max * g_units.time_unit_myr, t_unit_str,
+                        dt_min * g_units.time_unit_myr, t_unit_str);
 #ifdef ENABLE_COLLISIONAL
             std::printf("  eta_ff=%.4f  eta_fb=%.4f\n",
                         g_collisional.eta_ff, g_collisional.eta_fb);
 #else
             std::printf("  eta=%.4f\n", eta);
 #endif
-            std::printf("t_final=%.4e Myr  print_interval=%d  profiling=%s\n",
-                        t_final_myr, print_interval,
+            std::printf("t_final=%.4e %s  print_interval=%d  profiling=%s\n",
+                        t_final * g_units.time_unit_myr, t_unit_str, print_interval,
                         profiling_enabled ? "true" : "false");
             if (use_integer_positions) {
                 std::printf("Integer positions: domain=%.1f pc, resolution=%.2e pc\n",
@@ -1015,7 +1036,7 @@ int main(int argc, char** argv) {
                 if (h_dt(i) < mn) mn = h_dt(i);
                 if (h_dt(i) > mx) mx = h_dt(i);
             }
-            std::printf("Particle dt range: [%.4e, %.4e] Myr\n\n", mn*TIME_UNIT_MYR, mx*TIME_UNIT_MYR);
+            std::printf("Particle dt range: [%.4e, %.4e] Myr\n\n", mn * g_units.time_unit_myr, mx * g_units.time_unit_myr);
         }
 
 #ifdef ENABLE_COLLISIONAL
@@ -1058,7 +1079,7 @@ int main(int argc, char** argv) {
 
         g_profiler.report_step = 0; g_profiler.report_t_myr = 0.0;   // the state the run starts from
 #ifdef USE_HDF5
-        if (resuming) { g_profiler.report_step = rs.step; g_profiler.report_t_myr = rs.t * TIME_UNIT_MYR; }
+        if (resuming) { g_profiler.report_step = rs.step; g_profiler.report_t_myr = rs.t * g_units.time_unit_myr; }
 #endif
         if (profiling_enabled) g_profiler.print_setup();   // collective; the first interval starts here
         if (my_rank == 0) {
@@ -1104,7 +1125,7 @@ int main(int argc, char** argv) {
             if (cluster_diag_interval <= 0 || step_now % cluster_diag_interval != 0 || my_rank != 0) return;
             StepProfiler::Region r_(g_profiler, StepProfiler::CLUSTER_DIAG);
             append_cluster_diag(cluster_diag_file, step_now,
-                                compute_cluster_diag(work_p, G, t_now * TIME_UNIT_MYR, cluster_diag_rpair));
+                                compute_cluster_diag(work_p, G, t_now * g_units.time_unit_myr, cluster_diag_rpair));
         };
         if (!resuming) cluster_diag_now(t, step);
 #ifdef ENABLE_COLLISIONAL
@@ -1125,6 +1146,7 @@ int main(int argc, char** argv) {
             StepProfiler::Region r_(g_profiler, StepProfiler::SNAPSHOT_IO);
             SnapshotMeta sm;
             sm.t = t_now; sm.step = step_now; sm.index = rs.snapshot_index; sm.G = G; sm.soft2 = soft2;
+            sm.integrator = integrator;
             sm.diag = compute_diagnostics(work_p, G, soft2);
             sm.diag0 = diag0;
             sm.config_json = config_json(cfg.params);
@@ -1134,7 +1156,7 @@ int main(int argc, char** argv) {
             if (my_rank == 0) {
                 if (snapshot_cluster_diag) {
                     sm.has_cluster = true;
-                    sm.cluster = compute_cluster_diag(work_p, G, t_now * TIME_UNIT_MYR, cluster_diag_rpair);
+                    sm.cluster = compute_cluster_diag(work_p, G, t_now * g_units.time_unit_myr, cluster_diag_rpair);
                 }
                 std::string path = write_snapshot(snap_opt, work_p, sm);
                 std::printf("Snapshot %d written: %s\n", rs.snapshot_index, path.c_str());
@@ -1157,7 +1179,7 @@ int main(int argc, char** argv) {
             if (my_rank == 0) {
                 std::string path = write_restart(restart_opt, work_p, rs, cfg.text, cfg.params);
                 std::printf("Restart file written: %s (step %d, t = %.10e Myr)\n", path.c_str(), step_now,
-                            t_now * TIME_UNIT_MYR);
+                            t_now * g_units.time_unit_myr);
                 std::fflush(stdout);
             }
             MPIComm::barrier();
@@ -1313,7 +1335,7 @@ int main(int argc, char** argv) {
             double dE, dP, dL;
             compute_errors(diag, diag0, work_p, is_cluster, dE, dP, dL);
             if (my_rank == 0) {
-                print_timebin_table(work_p, levels, dE, dP, dL, t_now*TIME_UNIT_MYR, step_now, is_cluster);
+                print_timebin_table(work_p, levels, dE, dP, dL, t_now * g_units.time_unit_myr, step_now, is_cluster);
                 dump_particles(work_p, step_now);
 #ifdef ENABLE_COLLISIONAL
                 // SDAR: |dE/E| above includes the booked slow-down energy E_sd; the physical energy alone is off
@@ -1331,13 +1353,13 @@ int main(int argc, char** argv) {
                                 g_eattr.logh / E0, g_eattr.logh_abs / E0, g_eattr.n_logh, g_energy_books.E_gw / E0,
                                 g_energy_books.E_pn / E0, g_energy_books.E_merge / E0, g_energy_books.E_escape / E0,
                                 g_eattr.worst / E0, g_eattr.worst_n, g_eattr.worst_type, g_eattr.worst_pid0,
-                                g_eattr.worst_pid1, g_eattr.worst_a, g_eattr.worst_e, g_eattr.worst_dt * TIME_UNIT_MYR,
+                                g_eattr.worst_pid1, g_eattr.worst_a, g_eattr.worst_e, g_eattr.worst_dt * g_units.time_unit_myr,
                                 g_eattr.worst_m[0], g_eattr.worst_m[1],
                                 g_eattr.worst_m[2], g_eattr.worst_m[3]);
                     std::printf("EATTR_TID step %d max_est %.6e pids %d %d m %.3f %.3f a=%.4e e=%.4f gamma=%.3e P=%.3e dt=%.3e\n",
                                 step_now, g_eattr.tid_max / E0, g_eattr.tid_pid0, g_eattr.tid_pid1, g_eattr.tid_m1,
                                 g_eattr.tid_m2, g_eattr.tid_a, g_eattr.tid_e, g_eattr.tid_gamma,
-                                g_eattr.tid_P * TIME_UNIT_MYR, g_eattr.tid_dt * TIME_UNIT_MYR);
+                                g_eattr.tid_P * g_units.time_unit_myr, g_eattr.tid_dt * g_units.time_unit_myr);
                     { extern double g_sec_nonpn_gw;
                       std::printf("EATTR_SEC step %d nonpn_gw_booked %.6e\n", step_now, g_sec_nonpn_gw / E0); }
                     g_eattr.reset();
@@ -1376,7 +1398,7 @@ int main(int argc, char** argv) {
             if (resuming) dt_global = rs.dt_global;   // fixed at the start of the run
             rs.dt_global = dt_global;
 #endif
-            if (my_rank == 0) std::printf("FSI global step: %.4e Myr\n", dt_global * TIME_UNIT_MYR);
+            if (my_rank == 0) std::printf("FSI global step: %.4e Myr\n", dt_global * g_units.time_unit_myr);
             g_step_in_progress = step + 1;
             while (t < t_final) {
                 auto step_t0 = std::chrono::high_resolution_clock::now();
@@ -1416,7 +1438,7 @@ int main(int argc, char** argv) {
                         print_progress(t, step);
                         diag_levels_end();
                     }
-                    g_profiler.report_step = step; g_profiler.report_t_myr = t * TIME_UNIT_MYR;
+                    g_profiler.report_step = step; g_profiler.report_t_myr = t * g_units.time_unit_myr;
                     if (profiling_enabled) g_profiler.print_report(N_display, n_ranks);   // collective
                     g_profiler.reset();
                     g_subset_hist.reset();
@@ -1467,7 +1489,7 @@ int main(int argc, char** argv) {
                 if (g_collisional.enabled && g_collisional.sse_enabled && g_sse_ctx) {
                     StepProfiler::Region r_(g_profiler, StepProfiler::STELLAR_EVOLUTION);
                     E_carry_N = -1;
-                    double dt_sse_myr = dt_max * TIME_UNIT_MYR;
+                    double dt_sse_myr = dt_max * g_units.time_unit_myr;
                     g_profiler.count(StepProfiler::C_SSE_STARS, work_p.N);
                     advance_stellar_evolution(work_p, *g_sse_ctx, dt_sse_myr,
                                               g_energy_books, G);
@@ -1658,7 +1680,7 @@ int main(int argc, char** argv) {
                     fence_stats::report(step, my_rank == 0);
                     if (my_rank == 0 && step <= 5) {
                         std::printf("Step %d: %.3fs, dt=%.2e Myr\n",
-                            step, step_wall, dt_max*TIME_UNIT_MYR);
+                            step, step_wall, dt_max * g_units.time_unit_myr);
                         std::fflush(stdout);
                     }
                 }
@@ -1704,7 +1726,7 @@ int main(int argc, char** argv) {
                     g_gw_log.flush();
 #endif
                     g_profiler.stop(StepProfiler::DIAG);
-                    g_profiler.report_step = step; g_profiler.report_t_myr = t * TIME_UNIT_MYR;
+                    g_profiler.report_step = step; g_profiler.report_t_myr = t * g_units.time_unit_myr;
                     if (profiling_enabled) g_profiler.print_report(N_display, n_ranks);   // collective
                     g_profiler.reset();
                     g_subset_hist.reset();
@@ -1759,7 +1781,7 @@ int main(int argc, char** argv) {
             work_p.partition_by_level();
         }
         print_progress(t, step);
-        g_profiler.report_step = step; g_profiler.report_t_myr = t * TIME_UNIT_MYR;
+        g_profiler.report_step = step; g_profiler.report_t_myr = t * g_units.time_unit_myr;
         if (profiling_enabled && g_profiler.step_count > 0) g_profiler.print_report(N_display, n_ranks);   // collective
         g_profiler.reset();
         g_subset_hist.reset();

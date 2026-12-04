@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include "constants.h"
+#include "units.h"
 
 // Collisional N-body configuration
 // All parameters under "Unsoftened direct N-body options" in config file
@@ -144,8 +145,8 @@ struct CollisionalConfig {
 
         r_ngb_sq = r_ngb * r_ngb;
         r_ngb_max_sq = r_ngb_max * r_ngb_max;
-        // Speed of light: 299792.458 km/s in code velocity units (1 km/s)
-        c_code = 299792.458;
+        // Speed of light in active code velocity units (299792.458 in astro mode, 0 in scale-free nbody mode)
+        c_code = g_units.c_code;
     }
 };
 

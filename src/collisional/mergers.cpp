@@ -219,7 +219,7 @@ std::vector<MergerEvent> detect_mergers(const SubsystemManager& mgr,
     auto h_stype = [&](int k) { return (int)h_buf(k * NF + 4); };
     auto h_srad = [&](int k) { return h_buf(k * NF + 5); };
 
-    double R_sun_to_pc = 2.254e-8;  // R_sun in parsecs
+    double R_sun_to_pc = g_units.rsun_in_code;  // R_sun in code length units (2.254e-8 pc in astro, 0 in scale-free nbody)
 
     for (size_t j = 0; j < bins.size(); j++) {
         const auto& sub = *bins[j];

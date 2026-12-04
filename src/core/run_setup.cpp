@@ -7,6 +7,7 @@
 #include "timestep.h"
 #include "diagnostics.h"
 #include "constants.h"
+#include "units.h"
 #include "mpi_comm.h"
 #include "profiling.h"
 #ifdef ENABLE_COLLISIONAL
@@ -21,6 +22,27 @@ CollisionalConfig g_collisional;
 #endif
 
 int apply_run_settings(const Config& cfg, RunSettings& rs) {
+    {
+        const std::string usys = cfg.get_str("UNIT_SYSTEM");
+        const double uL = cfg.get_double("UNIT_LENGTH_IN_CM");
+        const double uM = cfg.get_double("UNIT_MASS_IN_G");
+        const double uV = cfg.get_double("UNIT_VELOCITY_IN_CM_PER_S");
+        const std::string err = g_units.configure(usys, uL, uM, uV);
+        if (!err.empty()) {
+            if (MPIComm::rank() == 0) std::fprintf(stderr, "CONFIG ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        if (g_units.dimensionless && cfg.get_str("TEST_CASE") == "plummer") {
+            if (cfg.get_str("PLUMMER_MASS_DIST") == "kroupa_evolved" || cfg.get_str("PLUMMER_R_HALF") == "mass_size") {
+                if (MPIComm::rank() == 0)
+                    std::fprintf(stderr, "CONFIG ERROR: UNIT_SYSTEM = nbody (scale-free) requires explicit PLUMMER_R_HALF and non-SSE PLUMMER_MASS_DIST (equal or kroupa), or physical CGS scales\n");
+                return 1;
+            }
+        }
+    }
+    const double soft_override = cfg.get_double("SOFTENING");
+    rs.soft_pc = soft_override >= 0.0 ? soft_override : g_units.pc_to_code(rs.soft_pc);
+
     serial_n2_gpu = cfg.get_int("SERIAL_N2_GPU");
     host_subtree_max = cfg.get_int("HOST_SUBTREE_MAX");
     hhs_cc = cfg.get_bool("HHS_CC");
@@ -130,7 +152,7 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
         g_collisional.coll_mass_loss_c = cfg.get_double("COLL_MASS_LOSS_C");
         g_collisional.bh_merge_max_single = cfg.get_str("BH_MERGE_RADIUS") == "max_single";
         // Gravitational-wave table gw_events.dat (gw_output.h); NBODY_GW_OUTPUT=0: off (tests: identical dynamics)
-        g_gw_log.census_tgw = cfg.get_double("GW_CENSUS_TGW_MYR") / TIME_UNIT_MYR;
+        g_gw_log.census_tgw = g_units.myr_to_code(cfg.get_double("GW_CENSUS_TGW_MYR"));
         if (const char* e = std::getenv("NBODY_GW_OUTPUT")) g_gw_log.on = std::atoi(e) != 0;
         g_collisional.grad_fresh = cfg.get_bool("GRAD_FRESH");
         g_collisional.gbs_deuflhard = cfg.get_str("GBS_SEQUENCE") == "deuflhard";
@@ -174,6 +196,12 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
         g_collisional.sse_flbv        = cfg.get_double("SSE_FLBV");
         g_collisional.sse_natal_kicks = cfg.get_str("SSE_NATAL_KICKS");
         g_collisional.kick_seed       = cfg.get_int("PLUMMER_SEED");
+        if (g_units.dimensionless && (g_collisional.sse_enabled || g_collisional.pn_order > 0)) {
+            if (MPIComm::rank() == 0)
+                std::fprintf(stderr, "CONFIG ERROR: UNIT_SYSTEM = nbody (scale-free) cannot be combined with SSE_ENABLED = true or PN_ORDER > 0; set SSE_ENABLED = false and PN_ORDER = 0, or supply UNIT_LENGTH_IN_CM and UNIT_MASS_IN_G\n");
+            return 1;
+        }
+        g_collisional.G = g_units.G;
         g_collisional.compute_derived();
 
         // Collisional mode requires zero softening

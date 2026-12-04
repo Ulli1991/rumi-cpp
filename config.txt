@@ -7,6 +7,7 @@ TEST_CASE = plummer                     # plummer, or a test: outer_planets / bi
 TOTAL_TIME_MYR = 5.0                    # End time (Myr); Rantala et al. 2023, Fig. 9
 DT_MAX_MYR = 1.0e-3                     # Integration interval (Myr): the level-0 step
 PRESET = production                     # Accuracy defaults: production / cluster (N <~ 1e4: FLYBY_CM_EPS 1e-7, ETA_RESTART 0)
+UNIT_SYSTEM = astro                     # Unit system: astro (pc, Msun, km/s) / nbody (G = 1) / custom
 
 # ---- Star cluster (TEST_CASE = plummer) ----
 PLUMMER_N = 200000                      # Number of stars
@@ -72,6 +73,6 @@ RESTART_INTERVAL = 0                    # Restart file (and one at the end; need
 WALLTIME_LIMIT = 0                      # Hours: restart file and clean stop before this wall time
 RESTART_DIR = .                         # Directory of restart_<step>.h5
 RESTART_FILE =                          # Continue from this file; latest: newest in RESTART_DIR; auto: that or a fresh start
-SNAPSHOT_INTERVAL = 0                   # LUNA-layout snapshots (also at step 0 and at the end)
-SNAPSHOT_DIR = .                        # Directory of snapdir_NNN/
+SNAPSHOT_INTERVAL = 0                   # HDF5 snapshots (GADGET-4/GIZMO single-file layout; also at step 0 and at the end)
+SNAPSHOT_DIR = .                        # Directory of snapshot_NNN.hdf5
 CLUSTER_DIAG_INTERVAL = 0               # Density centre, core, Lagrangian radii, binaries to cluster_diag.dat

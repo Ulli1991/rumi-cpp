@@ -1410,6 +1410,93 @@ def particle_file_roundtrip(exe, cfg):
     return ok & check("particle_file: |final state - reference| (bit-identical)", diff, 0.0)
 
 
+def nbody_units_g1(exe):
+    """UNIT_SYSTEM = nbody (G = 1, dimensionless Henon units) and UNIT_SYSTEM = custom:
+    1. Chenciner & Montgomery (2000) figure-8 periodic 3-body orbit (m = 1, G = 1, T = 6.325913982926233) returns to
+       its initial phase-space state after one period with TOTAL_TIME, DT_MAX, DT_MIN, SOFTENING in code units.
+    2. Equal-mass circular binary (m1 = m2 = 0.5, a = 1, G = 1 => P = 2 pi) completes one exact orbit.
+    3. UNIT_SYSTEM = custom (AU, M_sun, km/s) derives G from CGS and conserves energy.
+    4. Error guards: HDF5 IC without USE_HDF5 (or collisional SSE/PN in scale-free nbody mode) rejected cleanly."""
+    # 1. Figure-8 choreography in pure G = 1 Henon units
+    T_fig8 = 6.325913982926233
+    n_steps = 320
+    dt = T_fig8 / n_steps
+    fig8 = [
+        (1.0,  0.97000436, -0.24308753, 0.0,  0.466203685,  0.43236573, 0.0),
+        (1.0, -0.97000436,  0.24308753, 0.0,  0.466203685,  0.43236573, 0.0),
+        (1.0,  0.0,         0.0,        0.0, -0.93240737,  -0.86473146, 0.0),
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        ic = Path(d, "fig8.txt")
+        ic.write_text("".join(f"{r[0]:.17g} {r[1]:.17g} {r[2]:.17g} {r[3]:.17g} "
+                              f"{r[4]:.17g} {r[5]:.17g} {r[6]:.17g}\n" for r in fig8))
+        cfg = dict(TEST_CASE="particle_file", IC_FILE=str(ic), INTEGRATOR="hhs", UNIT_SYSTEM="nbody",
+                   TOTAL_TIME=f"{(n_steps - 0.5) * dt:.17g}", DT_MAX=f"{dt:.17g}", DT_MIN="1e-12", SOFTENING="0",
+                   COLLISIONAL="false", ETA="0.02", ETA_FF="0.02", ETA_FB="0.02", PRINT_INTERVAL="80", PROFILING="false")
+        out, final_rows = run_output(exe, cfg, dump=True)
+    rows_diag = diagnostics(out)
+    ok = check("nbody_units_g1: startup banner reports Henon G=1",
+               int("Units: nbody (dimensionless Henon, G=1)" in out), 1, lower=True)
+    ok &= check("nbody_units_g1: figure-8 max|dE/E|", max(r[0] for r in rows_diag), 1e-10)
+    # In collisionless mode NBODY_DUMP writes slot index after level partitioning: match the 3 identical-mass bodies by x
+    got_sorted = sorted(final_rows, key=lambda r: (r[2], r[3]))
+    ref_sorted = sorted(fig8, key=lambda r: (r[1], r[2]))
+    dr_fig8 = max(abs(got_sorted[i][2 + k] - ref_sorted[i][1 + k]) for i in range(3) for k in range(3))
+    dv_fig8 = max(abs(got_sorted[i][5 + k] - ref_sorted[i][4 + k]) for i in range(3) for k in range(3))
+    ok &= check("nbody_units_g1: figure-8 |r(T) - r(0)| after 1 period", dr_fig8, 1e-6)
+    ok &= check("nbody_units_g1: figure-8 |v(T) - v(0)| after 1 period", dv_fig8, 1e-6)
+
+    # 2. Circular binary in nbody units: m1 = m2 = 0.5, a = 1, e = 0, G = 1 => P = 2 pi
+    dt_bin = 2.0 * math.pi / 64
+    cfg_bin = dict(TEST_CASE="binary_test", INTEGRATOR="hhs", UNIT_SYSTEM="nbody",
+                   BINARY_M1="0.5", BINARY_M2="0.5", BINARY_A_PC="1.0", BINARY_E="0.0",
+                   TOTAL_TIME=f"{(64 - 0.5) * dt_bin:.17g}", DT_MAX=f"{dt_bin:.17g}", DT_MIN="1e-12", SOFTENING="0",
+                   COLLISIONAL="false", ETA="0.02", ETA_FF="0.02", ETA_FB="0.02", PRINT_INTERVAL="16", PROFILING="false")
+    out_b, rows_b = run_output(exe, cfg_bin, dump=True)
+    rows_b_sorted = sorted(rows_b, key=lambda r: r[2])
+    dr_bin = max(abs(rows_b_sorted[0][2] + 0.5), abs(rows_b_sorted[0][3]),
+                 abs(rows_b_sorted[1][2] - 0.5), abs(rows_b_sorted[1][3]))
+    ok &= check("nbody_units_g1: circular binary |r(2 pi) - r(0)|", dr_bin, 1e-8)
+
+    # 3. Custom CGS unit system: L = 1 AU, M = 1 M_sun, V = 1 km/s
+    au_cm = 4.84814e-6 * 3.08567758e18
+    cfg_cust = dict(TEST_CASE="binary_test", INTEGRATOR="hhs", UNIT_SYSTEM="custom",
+                    UNIT_LENGTH_IN_CM=f"{au_cm:.17g}", UNIT_MASS_IN_G="1.9884099e33", UNIT_VELOCITY_IN_CM_PER_S="1e5",
+                    BINARY_M1="1.0", BINARY_M2="1.0", BINARY_A_PC="1.0", BINARY_E="0.5",
+                    TOTAL_TIME="0.1", DT_MAX="0.01", DT_MIN="1e-12", SOFTENING="0",
+                    COLLISIONAL="false", ETA="0.02", ETA_FF="0.02", ETA_FB="0.02", PRINT_INTERVAL="5", PROFILING="false")
+    rows_c = run(exe, cfg_cust)
+    ok &= check("nbody_units_g1: custom CGS binary max|dE/E|", max(r[0] for r in rows_c), 1e-9)
+
+    # 4. If built without HDF5, passing an .hdf5 IC_FILE gives the explicit USE_HDF5 message
+    if not Path(exe).with_name("h5-roundtrip").exists():
+        with tempfile.TemporaryDirectory() as d:
+            bad = dict(cfg_bin, TEST_CASE="particle_file", IC_FILE=str(Path(d, "test.hdf5")))
+            Path(d, "config.txt").write_text("".join(f"{k} = {v}\n" for k, v in {**OLD_DEFAULTS, **bad}.items()))
+            r = subprocess.run([exe], cwd=d, capture_output=True, text=True, timeout=30)
+            ok &= check("nbody_units_g1: non-HDF5 build rejects .hdf5 IC_FILE", abs(r.returncode), 1, lower=True)
+            ok &= check("nbody_units_g1: non-HDF5 error message mentions USE_HDF5",
+                        int("IC_FILE: HDF5 file requires -DUSE_HDF5=ON build" in r.stderr), 1, lower=True)
+
+    # 5. In collisional builds: scale-free nbody rejects SSE/PN, accepts Newtonian collisional, and accepts CGS-scaled nbody + PN
+    if Path(exe).with_name("kepler-test").exists():
+        for tag, bad in [("scale-free nbody + SSE", dict(cfg_bin, COLLISIONAL="true", SSE_ENABLED="true", PN_ORDER="0")),
+                         ("scale-free nbody + PN", dict(cfg_bin, COLLISIONAL="true", SSE_ENABLED="false", PN_ORDER="1"))]:
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, "config.txt").write_text("".join(f"{k} = {v}\n" for k, v in {**OLD_DEFAULTS, **bad}.items()))
+                r = subprocess.run([exe], cwd=d, capture_output=True, text=True, timeout=30)
+                ok &= check(f"nbody_units_g1: rejects {tag} (exit != 0)", abs(r.returncode), 1, lower=True)
+        # Newtonian collisional in scale-free nbody mode succeeds
+        rows_nc = run(exe, dict(cfg_bin, COLLISIONAL="true", SSE_ENABLED="false", PN_ORDER="0", R_NGB="0.01", R_NGB_MAX="0.1"))
+        ok &= check("nbody_units_g1: Newtonian collisional G=1 max|dE/E|", max(r[0] for r in rows_nc), 1e-10)
+        # Physically scaled nbody (L = 1 pc, M = 1000 M_sun => G = 1 with finite c_code) + PN1 succeeds
+        rows_snb = run(exe, dict(cfg_bin, COLLISIONAL="true", SSE_ENABLED="false", PN_ORDER="1", M_PN="0.1",
+                                 UNIT_LENGTH_IN_CM="3.08567758e18", UNIT_MASS_IN_G="1.9884099e36",
+                                 BINARY_A_PC="0.1", R_NGB="1e-4", R_NGB_MAX="1e-3"))
+        ok &= check("nbody_units_g1: CGS-scaled nbody + PN1 max|dE/E|", max(r[0] for r in rows_snb), 1e-9)
+    return ok
+
+
 def kepler_ae(p, q):
     """Osculating a (pc), e of two dump rows (pid, m, x, y, z, vx, vy, vz)."""
     r = [q[2 + k] - p[2 + k] for k in range(3)]
@@ -1816,8 +1903,8 @@ def restart_identical(exe, label, cfg, n, stop="interval", snapshots=False):
         ok &= check(f"{label} particle dumps (steps {k + 1}-{max(steps)}) differing", len(bad), 0)
         if snapshots:
             # snapshots of the restarted run: same numbering and identical particle data as the uninterrupted one
-            sa = sorted(Path(da).glob("snapdir_*/*.hdf5"))
-            sb = sorted(Path(db).glob("snapdir_*/*.hdf5"))
+            sa = sorted(Path(da).glob("snapshot_*.hdf5"))
+            sb = sorted(Path(db).glob("snapshot_*.hdf5"))
             ok &= check(f"{label} snapshot files (uninterrupted vs restarted)", abs(len(sa) - len(sb)), 0)
         return ok
 
@@ -2001,10 +2088,10 @@ def stall_capture(exe, label, cfg, n):
 def snapshot_roundtrip(exe, label, cfg):
     """Snapshot and restart file of the same state (the end of the run), read back by h5-roundtrip
     (tests/h5_roundtrip.cpp): positions, velocities, masses, ids, stellar types, radii and spins in the snapshot
-    equal the restart file's bit for bit, every particle is in its PartType group, the LUNA groups are complete."""
+    equal the restart file's bit for bit, every particle is in its PartType group, and GADGET-4/GIZMO groups exist."""
     with tempfile.TemporaryDirectory() as d:
         run_in(exe, dict(cfg, SNAPSHOT_INTERVAL="1000000", RESTART_INTERVAL="1000000"), d)
-        snaps = sorted(Path(d).glob("snapdir_*/snapshot_*.0.hdf5"))
+        snaps = sorted(Path(d).glob("snapshot_*.hdf5"))
         rsts = sorted(Path(d).glob("restart_*.h5"))
         ok = check(f"{label} snapshots written (start and end)", len(snaps), 2, lower=True)
         ok &= check(f"{label} restart files written", len(rsts), 1, lower=True)
@@ -2015,16 +2102,28 @@ def snapshot_roundtrip(exe, label, cfg):
         print("   " + res.stdout.rstrip().replace("\n", "\n   "))
         if res.returncode != 0:
             print(res.stderr[-2000:])
-        return ok & check(f"{label} snapshot vs restart file (h5-roundtrip exit code)", res.returncode, 0)
+        ok &= check(f"{label} snapshot vs restart file (h5-roundtrip exit code)", res.returncode, 0)
+    # Also verify SNAPSHOT_LUNA_CELLS = true writes legacy snapdir_NNN/*.0.hdf5 with /cells and /units
+    with tempfile.TemporaryDirectory() as d_luna:
+        run_in(exe, dict(cfg, SNAPSHOT_INTERVAL="1000000", RESTART_INTERVAL="1000000", SNAPSHOT_LUNA_CELLS="true"), d_luna)
+        lsnaps = sorted(Path(d_luna).glob("snapdir_*/snapshot_*.0.hdf5"))
+        lrsts = sorted(Path(d_luna).glob("restart_*.h5"))
+        ok &= check(f"{label} SNAPSHOT_LUNA_CELLS snapdir_*.0.hdf5 written", len(lsnaps), 2, lower=True)
+        if lsnaps and lrsts:
+            lres = subprocess.run([str(Path(exe).with_name("h5-roundtrip")), str(lsnaps[-1]), str(lrsts[-1])],
+                                  capture_output=True, text=True)
+            ok &= check(f"{label} SNAPSHOT_LUNA_CELLS h5-roundtrip (/cells + /units)", lres.returncode, 0)
+    return ok
 
 
 def snapshot_cluster_header(exe, label, cfg):
-    """The snapshot Header carries the cluster structure (SNAPSHOT_CLUSTER_DIAG) and the tidal reference: at the
-    final step the Cluster_* attributes equal the CLUSTER_DIAG_FILE row of the same step, Tidal_RefPosition the
-    last TIDAL line, Tidal_JacobiRadius_pc = (G M R^2 / 2 V_c^2)^(1/3) at the reference point + density centre."""
+    """The snapshot /Diagnostics/Cluster and /Diagnostics/Tidal groups carry the cluster structure
+    (SNAPSHOT_CLUSTER_DIAG) and tidal reference: at the final step the Cluster_* attributes equal the
+    CLUSTER_DIAG_FILE row of the same step, Tidal_RefPosition the last TIDAL line, and
+    Tidal_JacobiRadius = (G M R^2 / 2 V_c^2)^(1/3) at the reference point + density centre."""
     with tempfile.TemporaryDirectory() as d:
         out = run_in(exe, dict(cfg, SNAPSHOT_INTERVAL="1000000", RESTART_INTERVAL="1000000", CLUSTER_DIAG_INTERVAL="1"), d)
-        snaps = sorted(Path(d).glob("snapdir_*/snapshot_*.0.hdf5"))
+        snaps = sorted(Path(d).glob("snapshot_*.hdf5"))
         rsts = sorted(Path(d).glob("restart_*.h5"))
         rows = [l.split() for l in Path(d, "cluster_diag.dat").read_text().splitlines() if not l.startswith("#")]
         if not snaps or not rsts or not rows:
@@ -2033,26 +2132,96 @@ def snapshot_cluster_header(exe, label, cfg):
                              capture_output=True, text=True)
         hdr = {f[1]: [float(v) for v in f[2:]] for f in (l.split() for l in res.stdout.splitlines()) if f[0] == "header"}
     row = [float(v) for v in rows[-1]]
-    need = ("Cluster_MassTotal", "Cluster_CoreRadius_pc", "Cluster_LagrangianRadii_pc", "Cluster_NBinaries",
-            "Tidal_RefPosition", "Tidal_JacobiRadius_pc", "E_tidal")
+    need = ("Cluster_MassTotal", "Cluster_CoreRadius", "Cluster_LagrangianRadii", "Cluster_NBinaries",
+            "Tidal_RefPosition", "Tidal_JacobiRadius", "E_tidal")
     missing = [k for k in need if k not in hdr]
-    ok = check(f"{label} Header attributes missing", len(missing), 0)
+    ok = check(f"{label} Diagnostics/Cluster & Tidal attributes missing", len(missing), 0)
     if missing:
         print("   missing:", missing, res.stdout[-1500:])
         return False
     rel = lambda a, b: abs(a - b) / max(abs(b), 1e-300)
     # cluster_diag.dat: step t M cx cy cz r_core rho_core sigma_c r_lag[7] n_bin n_bin_hard E_bin (%.9e)
-    dev = max([rel(hdr["Cluster_MassTotal"][0], row[2]), rel(hdr["Cluster_CoreRadius_pc"][0], row[6])] +
-              [rel(a, b) for a, b in zip(hdr["Cluster_LagrangianRadii_pc"], row[9:16])])
-    ok &= check(f"{label} Header vs cluster_diag.dat row of step {int(row[0])} (max rel. dev.)", dev, 1e-8)
-    ok &= check(f"{label} Header vs cluster_diag.dat binaries", abs(hdr["Cluster_NBinaries"][0] - row[16]), 0)
+    dev = max([rel(hdr["Cluster_MassTotal"][0], row[2]), rel(hdr["Cluster_CoreRadius"][0], row[6])] +
+              [rel(a, b) for a, b in zip(hdr["Cluster_LagrangianRadii"], row[9:16])])
+    ok &= check(f"{label} Diagnostics/Cluster vs cluster_diag.dat row of step {int(row[0])} (max rel. dev.)", dev, 1e-8)
+    ok &= check(f"{label} Diagnostics/Cluster vs cluster_diag.dat binaries", abs(hdr["Cluster_NBinaries"][0] - row[16]), 0)
     t = [l.split() for l in out.splitlines() if l.startswith("TIDAL step")][-1]
     X = hdr["Tidal_RefPosition"]
     ok &= check(f"{label} Tidal_RefPosition vs TIDAL line", max(rel(a, float(b)) for a, b in zip(X, t[4:7])), 1e-8)
     Xg = [X[k] + row[3 + k] for k in range(3)]
     R2, Vc = sum(v * v for v in Xg), float(cfg["GALAXY_VC_KMS"])
     rj = (G_CODE * row[2] * R2 / (2 * Vc * Vc)) ** (1 / 3)
-    return ok & check(f"{label} Tidal_JacobiRadius_pc / (G M R^2 / 2 V_c^2)^(1/3) - 1", rel(hdr["Tidal_JacobiRadius_pc"][0], rj), 1e-6)
+    return ok & check(f"{label} Tidal_JacobiRadius / (G M R^2 / 2 V_c^2)^(1/3) - 1", rel(hdr["Tidal_JacobiRadius"][0], rj), 1e-6)
+
+
+def hdf5_ic_roundtrip(exe, label, cfg):
+    """Symmetric HDF5 IC reader (TEST_CASE = particle_file, IC_FILE = *.hdf5):
+    1. Writes snapshot_001.hdf5 at t1, launches a second run with IC_FILE = snapshot_001.hdf5, and verifies the loaded
+       initial state is bit-identical to step 1 of the first run and evolves cleanly to t2.
+    2. Rescales snapshot_001.hdf5 into custom CGS units (2 pc, 4 M_sun, 8 km/s via h5-roundtrip --make-scaled-ic),
+       loads it in default astro units, and checks automatic CGS unit conversion gives bit-identical evolution.
+    3. Loads a GADGET-style multi-PartType HDF5 IC with Header/MassTable only (no Masses or StellarType datasets)
+       and checks masses and PartType5 -> kw=14 BH default."""
+    tool = Path(exe).with_name("h5-roundtrip")
+    dt = float(cfg["DT_MAX_MYR"])
+
+    def read_dump(path):
+        raw = Path(path).read_bytes()
+        n = struct.unpack_from("i", raw)[0]
+        return sorted(struct.unpack_from("9d", raw, 4 + 72 * i)[:8] for i in range(n))
+
+    with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2, \
+         tempfile.TemporaryDirectory() as d3, tempfile.TemporaryDirectory() as d4:
+        # 1. Run 2 steps with SNAPSHOT_INTERVAL=1 -> snapshot_000.hdf5 (t=0), snapshot_001.hdf5 (t=dt), snapshot_002.hdf5 (t=2*dt)
+        run1 = dict(cfg, PRINT_INTERVAL="1", SNAPSHOT_INTERVAL="1", TOTAL_TIME_MYR=f"{1.5 * dt:.17g}")
+        run_in(exe, run1, d1, env={"NBODY_DUMP": "1"})
+        snap1 = Path(d1, "snapshot_001.hdf5")
+        ok = check(f"{label}: snapshot_001.hdf5 written", int(snap1.exists()), 1, lower=True)
+        if not ok:
+            return False
+        ref_t1 = read_dump(Path(d1, "dump_0001.bin"))
+        ref_t2 = read_dump(Path(d1, "dump_0002.bin"))
+
+        # Launch second run from snapshot_001.hdf5 for 1 step
+        run2 = dict(cfg, TEST_CASE="particle_file", IC_FILE=str(snap1), PRINT_INTERVAL="1",
+                    TOTAL_TIME_MYR=f"{0.5 * dt:.17g}")
+        run_in(exe, run2, d2, env={"NBODY_DUMP": "1"})
+        got_t0 = read_dump(Path(d2, "dump_0000.bin"))
+        got_t1 = read_dump(Path(d2, "dump_0001.bin"))
+        diff_load = max(abs(a - b) for ra, rb in zip(ref_t1, got_t0) for a, b in zip(ra, rb))
+        ok &= check(f"{label}: loaded HDF5 IC vs snapshot state (bit-identical)", diff_load, 0.0)
+        # Evolved state at t2 matches reference run at t2 within integrator tolerance (fresh aux_vel bootstrap vs continuation)
+        diff_evol = max(abs(ra[k] - rb[k]) for ra, rb in zip(ref_t2, got_t1) for k in range(1, 5))
+        ok &= check(f"{label}: evolved position from HDF5 IC vs uninterrupted run [pc]", diff_evol, 1e-9)
+
+        # 2. Custom-unit HDF5 IC (exact power-of-2 scales: L=2 pc, M=4 M_sun, V=8 km/s => bit-exact inverse scaling!)
+        scaled_ic = Path(d3, "scaled_ic.hdf5")
+        res = subprocess.run([str(tool), "--make-scaled-ic", str(snap1), str(scaled_ic), "2.0", "4.0", "8.0"],
+                             capture_output=True, text=True)
+        ok &= check(f"{label}: --make-scaled-ic exit code", res.returncode, 0)
+        out3 = run_in(exe, dict(run2, IC_FILE=str(scaled_ic)), d3, env={"NBODY_DUMP": "1"})
+        ok &= check(f"{label}: HDF5 unit conversion message printed",
+                    int("HDF5 unit conversion:" in out3), 1, lower=True)
+        got3_t0 = read_dump(Path(d3, "dump_0000.bin"))
+        got3_t1 = read_dump(Path(d3, "dump_0001.bin"))
+        diff_scale0 = max(abs(a - b) for ra, rb in zip(got_t0, got3_t0) for a, b in zip(ra, rb))
+        diff_scale1 = max(abs(a - b) for ra, rb in zip(got_t1, got3_t1) for a, b in zip(ra, rb))
+        ok &= check(f"{label}: rescaled HDF5 IC initial state vs astro IC", diff_scale0, 0.0)
+        ok &= check(f"{label}: rescaled HDF5 IC final state vs astro IC", diff_scale1, 0.0)
+
+        # 3. GADGET MassTable-only multi-PartType HDF5 IC (PartType1 + PartType5 without Masses or StellarType)
+        mt_ic = Path(d4, "masstable_ic.hdf5")
+        res_mt = subprocess.run([str(tool), "--make-masstable-ic", str(mt_ic)], capture_output=True, text=True)
+        ok &= check(f"{label}: --make-masstable-ic exit code", res_mt.returncode, 0)
+        mt_cfg = dict(SPIN_IMBH, TEST_CASE="particle_file", IC_FILE=str(mt_ic), PRINT_INTERVAL="1",
+                      TOTAL_TIME_MYR="1e-5", DT_MAX_MYR="1e-5", SNAPSHOT_INTERVAL="1")
+        run_in(exe, mt_cfg, d4, env={"NBODY_DUMP": "1"})
+        mt_t0 = read_dump(Path(d4, "dump_0000.bin"))
+        masses_got = sorted(r[1] for r in mt_t0)
+        ok &= check(f"{label}: MassTable particle count", len(mt_t0), 4)
+        ok &= check(f"{label}: MassTable masses [1.5, 1.5, 20, 20]",
+                    max(abs(a - b) for a, b in zip(masses_got, [1.5, 1.5, 20.0, 20.0])), 0.0)
+    return ok
 
 
 def luna_reader(exe, label, cfg):
@@ -2063,7 +2232,7 @@ def luna_reader(exe, label, cfg):
         print(f"skip {label}: set LUNA_PYTHON to a Python in which LUNA imports")
         return "skip"
     with tempfile.TemporaryDirectory() as d:
-        run_in(exe, {"SNAPSHOT_INTERVAL": "1000000", **cfg}, d)
+        run_in(exe, {"SNAPSHOT_INTERVAL": "1000000", "SNAPSHOT_LUNA_CELLS": "true", **cfg}, d)
         res = subprocess.run([py, str(Path(__file__).with_name("luna_read_check.py")), d], capture_output=True,
                              text=True, env={**os.environ, "JAX_PLATFORMS": "cpu"})
         print(res.stdout.rstrip())
@@ -2615,6 +2784,7 @@ CASES = {
     # login node; with NBODY_SDAR_PN=1: 0.44 s, kappa_max 8.9e4, max|dE/E| 2.1e-16 (bound: round-off floor)
     # TEST_CASE = particle_file reproduces binary_test (Kepler e = 0.9, 10 intervals) bit for bit from its initial dump
     "particle_file_roundtrip": lambda exe: particle_file_roundtrip(exe, dict(KEPLER, TOTAL_TIME_MYR="1e-4")),
+    "nbody_units_g1": lambda exe: nbody_units_g1(exe),
     # C21: 2+2 quadruple (a 2 AU, e 0.5 + 1.4 AU, e 0.7, outer 31 AU, e 0.3; ~500 inner orbits per interval), Newtonian,
     # SDAR on (no slow-down: tidal ratio > k_ref): Gauss-IRK, 200x smaller energy error than LogH+GBS
     "gauss_irk_quad22": lambda exe: gauss_irk_case(exe, "2+2 quadruple, Gauss-IRK", GIRK_QUAD, 15, GIRK_QUAD_BOUNDS),
@@ -2839,8 +3009,10 @@ CASES = {
                                                                                              TIDAL_FIELD="loghalo", GALAXY_VC_KMS="220",
                                                                                              GALAXY_R_PC="100")),
     "snapshot_roundtrip": lambda exe: snapshot_roundtrip(exe, "IMBH cluster", dict(SPIN_IMBH, TOTAL_TIME_MYR="3e-4")),
+    "hdf5_ic_roundtrip": lambda exe: hdf5_ic_roundtrip(exe, "IMBH cluster HDF5 IC", dict(SPIN_IMBH, TOTAL_TIME_MYR="2e-4")),
     "luna_reader": lambda exe: luna_reader(exe, "IMBH cluster", dict(SPIN_IMBH, TOTAL_TIME_MYR="3e-4",
-                                                                     SNAPSHOT_INTERVAL="1")),
+                                                                     SNAPSHOT_INTERVAL="1",
+                                                                     SNAPSHOT_LUNA_CELLS="true")),
     # MPI (2 ranks under NBODY_TEST_LAUNCHER): rank 0 writes, every rank reads; replicas checked before the write
     "restart_mpi2": lambda exe: restart_identical(exe, "10 % binaries, 2 ranks", dict(BINARIES, REPLICA_CHECK_INTERVAL="1"), 2),
     "restart_mpi2_mergers": lambda exe: restart_identical(exe, "mergers, 2 ranks", dict(MERGERS, HOST_SUBTREE_MAX="0",

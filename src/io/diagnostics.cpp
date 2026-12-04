@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include "diagnostics.h"
 #include "constants.h"
+#include "units.h"
 #include "forces.h"
 #include "mpi_comm.h"
 #ifdef ENABLE_COLLISIONAL
@@ -369,8 +370,10 @@ void print_timebin_table(const Particles& p, const std::vector<double>& levels,
 
     const char* e_label = "|dE/E|";
 
+    const char* dt_label = g_units.dimensionless ? "dt [TU] " : "dt [Myr]";
+    const char* t_label  = g_units.dimensionless ? "Time [TU]" : "Time [Myr]";
     std::printf("  %-6s %14s %6s   %12s %14s %12s %14s %8s\n",
-                "Level", "dt [Myr]", "count", e_label, p_label, "|dL/L|", "Time [Myr]", "Step");
+                "Level", dt_label, "count", e_label, p_label, "|dL/L|", t_label, "Step");
     std::printf("----------------------------------------------------------------------------------------------------\n");
 
     // Find last populated level
@@ -380,7 +383,7 @@ void print_timebin_table(const Particles& p, const std::vector<double>& levels,
     }
 
     for (int l = 0; l <= last_pop; l++) {
-        double dt_myr = levels[l] * TIME_UNIT_MYR;
+        double dt_myr = levels[l] * g_units.time_unit_myr;
         std::printf("  L%-5d %14.6e %6d", l, dt_myr, counts[l]);
         if (l == 0 && dE >= 0.0) {
             std::printf("   %12.6e %14.6e %12.6e %14.6f %8d", dE, dP, dL, t_myr, step);

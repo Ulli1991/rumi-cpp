@@ -19,6 +19,7 @@
 #include "timestep.h"
 #include "diagnostics.h"
 #include "constants.h"
+#include "units.h"
 #include "profiling.h"
 #include "fence_stats.h"
 #include "tidal_field.h"
@@ -172,7 +173,8 @@ int configure(const char* config_file, int verbose) {
     if (cfg.get_str("TIDAL_FIELD") != "none") return fail("TIDAL_FIELD: the host supplies the external field");
     if (use_integer_positions) return fail("INTEGER_POSITIONS is not supported");
     eta = cfg.get_double("ETA");
-    dt_min = cfg.get_double("DT_MIN_MYR") / TIME_UNIT_MYR;
+    const double dt_min_cfg = cfg.get_double("DT_MIN");
+    dt_min = dt_min_cfg > 0.0 ? dt_min_cfg : g_units.myr_to_code(cfg.get_double("DT_MIN_MYR"));
     soft2 = rs.soft_pc * rs.soft_pc;
     g_gw_log.on = false;                      // the host writes the outputs
     g_tidal.type = TidalField::NONE;

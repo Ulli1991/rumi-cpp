@@ -3,6 +3,10 @@
 #include <fstream>
 #include "initial_conditions.h"
 #include "constants.h"
+#include "units.h"
+#ifdef USE_HDF5
+#include "h5_util.h"
+#endif
 #ifdef ENABLE_COLLISIONAL
 #include "collisional_config.h"
 #include "kepler.h"
@@ -23,6 +27,7 @@
 #include <map>
 #include <utility>
 #include <cstdlib>
+#include <cstring>
 
 void init_outer_planets(Particles& p) {
     p.allocate(5, COLL_ENABLED);
@@ -54,16 +59,16 @@ void init_outer_planets(Particles& p) {
     auto h_vz = Kokkos::create_mirror_view(p.vz);
     auto h_mass = Kokkos::create_mirror_view(p.mass);
 
-    // Convert: positions AU→pc, velocities AU/day→km/s, masses already in M_sun
+    // Convert: positions AU->code, velocities AU/day->km/s->code, masses M_sun->code (exact bit-for-bit in astro mode)
     constexpr double AU_PER_DAY_TO_KMS = 149597870.7 / 86400.0;  // 1 AU/day ≈ 1731.457 km/s
     for (int i = 0; i < 5; i++) {
-        h_x(i)  = pos_au[i][0] * AU_TO_PC;
-        h_y(i)  = pos_au[i][1] * AU_TO_PC;
-        h_z(i)  = pos_au[i][2] * AU_TO_PC;
-        h_vx(i) = vel_aud[i][0] * AU_PER_DAY_TO_KMS;
-        h_vy(i) = vel_aud[i][1] * AU_PER_DAY_TO_KMS;
-        h_vz(i) = vel_aud[i][2] * AU_PER_DAY_TO_KMS;
-        h_mass(i) = mass_msun[i];
+        h_x(i)  = pos_au[i][0] * g_units.au_in_code;
+        h_y(i)  = pos_au[i][1] * g_units.au_in_code;
+        h_z(i)  = pos_au[i][2] * g_units.au_in_code;
+        h_vx(i) = g_units.kms_to_code(vel_aud[i][0] * AU_PER_DAY_TO_KMS);
+        h_vy(i) = g_units.kms_to_code(vel_aud[i][1] * AU_PER_DAY_TO_KMS);
+        h_vz(i) = g_units.kms_to_code(vel_aud[i][2] * AU_PER_DAY_TO_KMS);
+        h_mass(i) = g_units.msun_to_code(mass_msun[i]);
     }
 
     Kokkos::deep_copy(p.x, h_x);
@@ -201,7 +206,7 @@ void avoid_artificial_binaries(const std::vector<std::pair<int,int>>& pairs,
                     bool close = r < r_break_pc;
                     if (!close) {
                         double ux = hvx[i] - hvx[j], uy = hvy[i] - hvy[j], uz = hvz[i] - hvz[j];
-                        double mu = G_CODE * (m_obj[i] + m_obj[j]);
+                        double mu = g_units.G * (m_obj[i] + m_obj[j]);
                         double eps = 0.5 * (ux*ux + uy*uy + uz*uz) - mu / r;
                         close = eps < 0.0 && -mu / (2.0 * eps) < r_break_pc;
                     }
@@ -283,7 +288,7 @@ void print_ic_check(const std::vector<int>& partner,
         T += 0.5 * mb * (vx*vx + vy*vy + vz*vz);
         double rx = hx[i] - hx[j], ry = hy[i] - hy[j], rz = hz[i] - hz[j];
         double ux = hvx[i] - hvx[j], uy = hvy[i] - hvy[j], uz = hvz[i] - hvz[j];
-        E_bin += 0.5 * mi * mj / mb * (ux*ux + uy*uy + uz*uz) - G_CODE * mi * mj / std::sqrt(rx*rx + ry*ry + rz*rz);
+        E_bin += 0.5 * mi * mj / mb * (ux*ux + uy*uy + uz*uz) - g_units.G * mi * mj / std::sqrt(rx*rx + ry*ry + rz*rz);
     }
     const int n_obj = (int)om.size();
     double W = 0;
@@ -292,10 +297,10 @@ void print_ic_check(const std::vector<int>& partner,
         for (int k = 0; k < n_obj; k++)
             for (int l = k + 1; l < n_obj; l++) {
                 double dx = ox[k] - ox[l], dy = oy[k] - oy[l], dz = oz[k] - oz[l];
-                W -= G_CODE * om[k] * om[l] / std::sqrt(dx*dx + dy*dy + dz*dz);
+                W -= g_units.G * om[k] * om[l] / std::sqrt(dx*dx + dy*dy + dz*dz);
             }
     } else {
-        W = -3.0 * M_PI * G_CODE * M * M / (32.0 * a_plummer);
+        W = -3.0 * M_PI * g_units.G * M * M / (32.0 * a_plummer);
     }
     std::printf("  IC check: N_obj=%d r_h(measured)=%.6g pc Q_obj=%.6g E_bin/|E_obj|=%.6g (W %s)\n", n_obj, r_h,
                 T / std::fabs(W), std::fabs(E_bin) / std::fabs(T + W), direct ? "direct" : "Plummer");
@@ -345,8 +350,8 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
         for (int i = 0; i < N; i++) {
             hmass[i] = m_per;
             h_mzams[i] = m_per;
-            h_srad[i] = std::pow(m_per, 0.8);  // ZAMS R ~ M^0.8
-            h_lum[i] = std::pow(m_per, 3.5);   // ZAMS L ~ M^3.5
+            h_srad[i] = g_units.dimensionless ? 0.0 : std::pow(m_per, 0.8);  // ZAMS R ~ M^0.8 (0 for scale-free point masses)
+            h_lum[i] = g_units.dimensionless ? 0.0 : std::pow(m_per, 3.5);   // ZAMS L ~ M^3.5
         }
         std::printf("  Equal mass: %.4f M_sun per particle\n", M_total_msun / N);
     } else if (mass_distribution == "kroupa") {
@@ -435,9 +440,9 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
     const double a = r_half_pc / PLUMMER_SCALE_FACTOR;  // Plummer scale radius, r_h = (2^(2/3) - 1)^(-1/2) a_p
 
     // Crossing time
-    double t_cr_code = std::sqrt(r_half_pc * r_half_pc * r_half_pc / (G_CODE * M_total_msun));
-    double t_cr_myr = t_cr_code * TIME_UNIT_MYR;
-    std::printf("  Crossing time: %.3f Myr\n", t_cr_myr);
+    double t_cr_code = std::sqrt(r_half_pc * r_half_pc * r_half_pc / (g_units.G * M_total_msun));
+    double t_cr_myr = t_cr_code * g_units.time_unit_myr;
+    std::printf("  Crossing time: %.3f %s\n", t_cr_myr, g_units.dimensionless ? "TU" : "Myr");
 
     // =====================================================================
     // Sample Plummer positions and velocities
@@ -457,7 +462,7 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
         z = r * ct;
     };
     auto plummer_speed = [&](double r) {
-        double v_escape = std::sqrt(2.0 * G_CODE * M_total / std::sqrt(r*r + a*a));
+        double v_escape = std::sqrt(2.0 * g_units.G * M_total / std::sqrt(r*r + a*a));
         while (true) {
             double q = uni(rng);
             double g_q = q * q * std::pow(1.0 - q * q, 3.5);
@@ -598,13 +603,13 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
     std::vector<int> partner(N, -1);  // other member of a binary (primary <-> secondary), -1 for singles
     for (auto [i, j] : pairs) { partner[i] = j; partner[j] = i; }
     if (r_break_au > 0.0)
-        avoid_artificial_binaries(pairs, hx, hy, hz, hvx, hvy, hvz, hmass, r_break_au * AU_TO_PC,
+        avoid_artificial_binaries(pairs, hx, hy, hz, hvx, hvy, hvz, hmass, r_break_au * g_units.au_in_code,
                                   plummer_radius, set_direction, plummer_speed);
 
 #ifdef ENABLE_COLLISIONAL
     if (!pairs.empty()) {
-        double log_a_min = std::log(bin_a_min_au * AU_TO_PC);
-        double log_a_max = std::log(bin_a_max_au * AU_TO_PC);
+        double log_a_min = std::log(bin_a_min_au * g_units.au_in_code);
+        double log_a_max = std::log(bin_a_max_au * g_units.au_in_code);
 
         // ---- Orbits ---------------------------------------------------------------------------------
         // Contact distance below which the code merges the pair at once (collisional/mergers.cpp
@@ -618,9 +623,9 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
         // (2017, ApJS 230, 15) Eq. 3, p_e ~ e^eta on 0 < e < e_max(P) = 1 - (P / 2 d)^(-2/3) (Roche-lobe
         // fill factor <~ 70 % at periastron); we only exclude actual contact, as FROST-CLUSTERS II does.
         // Compact pairs additionally redraw e until t_GW (Peters 1964) > 0.01 Myr.
-        constexpr double R_sun_pc = 2.254e-8;      // as collisional/mergers.cpp
-        constexpr double c_kms = 299792.458;
-        const double t_gw_min = 1e4 / TIME_UNIT_YR;  // 0.01 Myr in code time units
+        const double R_sun_pc = g_units.rsun_in_code;      // as collisional/mergers.cpp
+        const double c_kms = g_units.c_code;
+        const double t_gw_min = g_units.dimensionless ? 0.0 : (1e4 / g_units.time_unit_yr);  // 0.01 Myr in code time units
         int n_e_redrawn = 0, n_a_redrawn = 0, n_unpaired = 0;
         std::vector<double> q_list, q_massive, a_list, e_list;
         q_list.reserve(pairs.size()); a_list.reserve(pairs.size()); e_list.reserve(pairs.size());
@@ -628,17 +633,17 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
         for (auto [i, j] : pairs) {
             double m_i = hmass[i], m_j = hmass[j];
             double M_bin = m_i + m_j;
-            double mu = G_CODE * M_bin;
+            double mu = g_units.G * M_bin;
 
             bool compact_i = (h_kw[i] >= 10), compact_j = (h_kw[j] >= 10);
             // Pairs with a BH from collision_distance (FC-I tidal radius); two non-BHs keep (R1 + R2) R_sun as before,
             // bit for bit (R1 R_sun + R2 R_sun rounds differently and changes the redrawn e, hence the ICs)
             MergerType contact_type;
             const double r_contact = (h_kw[i] == 14 || h_kw[j] == 14)
-                ? collision_distance(h_kw[i], m_i, h_srad[i] * R_sun_pc, h_kw[j], m_j, h_srad[j] * R_sun_pc, G_CODE,
+                ? collision_distance(h_kw[i], m_i, h_srad[i] * R_sun_pc, h_kw[j], m_j, h_srad[j] * R_sun_pc, g_units.G,
                                      c_kms, contact_type)
                 : (h_srad[i] + h_srad[j]) * R_sun_pc;
-            bool check_gw = binary_peri_check && compact_i && compact_j;
+            bool check_gw = binary_peri_check && compact_i && compact_j && c_kms > 0.0;
 
             // Log-uniform semi-major axis (Rantala et al. 2023, Table A1: f(a) flat in log a)
             double a_bin = std::exp(log_a_min + uni(rng) * (log_a_max - log_a_min));
@@ -658,11 +663,11 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
             }
             if (ok && check_gw) {
                 int tries = 0;
-                while (gw_coalescence_time(a_bin, e_bin, m_i, m_j, G_CODE, c_kms) < t_gw_min && tries < 1000) {
+                while (gw_coalescence_time(a_bin, e_bin, m_i, m_j, g_units.G, c_kms) < t_gw_min && tries < 1000) {
                     e_bin *= std::sqrt(uni(rng));  // thermal below the current e
                     tries++;
                 }
-                if (gw_coalescence_time(a_bin, e_bin, m_i, m_j, G_CODE, c_kms) < t_gw_min) ok = false;
+                if (gw_coalescence_time(a_bin, e_bin, m_i, m_j, g_units.G, c_kms) < t_gw_min) ok = false;
             }
             if (!ok) {  // both stay single at their own Plummer phase-space points
                 n_unpaired++;
@@ -727,7 +732,7 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
         };
         deciles(q_list, "q", 1.0, false);
         deciles(q_massive, "q (m1 > 5 M_sun)", 1.0, false);
-        deciles(a_list, "log10(a/AU)", 1.0 / AU_TO_PC, true);
+        deciles(a_list, "log10(a/AU)", 1.0 / g_units.au_in_code, true);
         deciles(e_list, "e", 1.0, false);
 
         // Re-center COM after binary placement
@@ -762,7 +767,7 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
         h_srad.resize(N); h_lum.resize(N); h_mcore.resize(N);
 
         double M_imbh = imbh_m1 + imbh_m2;
-        double mu = G_CODE * M_imbh;
+        double mu = g_units.G * M_imbh;
 
         // Place at apoapsis (same convention as init_binary_test)
         double r_apo = imbh_a_pc * (1.0 + imbh_e);
@@ -789,10 +794,10 @@ void init_plummer(Particles& p, int N, double M_total_msun, double r_half_pc, in
         M_total_msun = M_total;
 
         double period_code = 2.0 * M_PI * std::sqrt(imbh_a_pc * imbh_a_pc * imbh_a_pc / mu);
-        double period_yr = period_code * TIME_UNIT_YR;
+        double period_yr = period_code * g_units.time_unit_yr;
         std::printf("  ADD_IMBH: injected %.0f+%.0f M_sun BH binary at center\n", imbh_m1, imbh_m2);
         std::printf("    a=%.4e pc (%.2f AU), e=%.4f, P=%.4f yr, spin=%.2f\n",
-                    imbh_a_pc, imbh_a_pc / AU_TO_PC, imbh_e, period_yr, imbh_spin);
+                    imbh_a_pc, imbh_a_pc / g_units.au_in_code, imbh_e, period_yr, imbh_spin);
 
         // IMBH cusp (set_imbh_cusp): power-law density rho ~ r^-gamma inside r_pc around the binary, isotropic
         // velocities with f(E) ~ |E|^(gamma - 3/2) in the Kepler potential of M_imbh (Peebles 1972; gamma = 7/4
@@ -919,7 +924,7 @@ void init_binary_test(Particles& p, double a_pc, double e,
                       double m1_msun, double m2_msun, double rot_deg) {
     p.allocate(2, COLL_ENABLED);
 
-    double mu = G_CODE * (m1_msun + m2_msun);
+    double mu = g_units.G * (m1_msun + m2_msun);
     double M_total = m1_msun + m2_msun;
 
     // Start at apoapsis (mean anomaly = π): gentler w=v bootstrap for aux_vel.
@@ -976,20 +981,21 @@ void init_binary_test(Particles& p, double a_pc, double e,
     // in collisional mode; writing them otherwise overruns an empty View)
     if (p.collisional) {
         auto h_stype = Kokkos::create_mirror_view(p.stellar_type);
-        h_stype(0) = (m1_msun >= 5.0) ? 14 : 0;
-        h_stype(1) = (m2_msun >= 5.0) ? 14 : 0;
+        const double bh_thr = 5.0 * g_units.msun_in_code;
+        h_stype(0) = (!g_units.dimensionless && m1_msun >= bh_thr) ? 14 : 0;
+        h_stype(1) = (!g_units.dimensionless && m2_msun >= bh_thr) ? 14 : 0;
         Kokkos::deep_copy(p.stellar_type, h_stype);
     }
 
     // Informational output
     double period_code = 2.0 * M_PI * std::sqrt(a_pc * a_pc * a_pc / mu);
-    double period_yr = period_code * TIME_UNIT_YR;
+    double period_yr = period_code * g_units.time_unit_yr;
     double r_peri = a_pc * (1.0 - e);
 
     std::printf("Binary test: m1=%.1f m2=%.1f M_sun, a=%.4e pc (%.2f AU)\n",
-                m1_msun, m2_msun, a_pc, a_pc / AU_TO_PC);
+                m1_msun, m2_msun, a_pc, a_pc / g_units.au_in_code);
     std::printf("  e=%.4f, r_peri=%.4e pc (%.2f AU), r_apo=%.4e pc (%.2f AU)\n",
-                e, r_peri, r_peri / AU_TO_PC, r_apo_val, r_apo_val / AU_TO_PC);
+                e, r_peri, r_peri / g_units.au_in_code, r_apo_val, r_apo_val / g_units.au_in_code);
     std::printf("  Period = %.4f yr (%.4e Myr), starting at APOAPSIS\n", period_yr, period_yr / 1e6);
 }
 
@@ -997,7 +1003,7 @@ void init_binary_test_peri(Particles& p, double a_pc, double e,
                            double m1_msun, double m2_msun) {
     p.allocate(2, COLL_ENABLED);
 
-    double mu = G_CODE * (m1_msun + m2_msun);
+    double mu = g_units.G * (m1_msun + m2_msun);
     double M_total = m1_msun + m2_msun;
 
     // Start at periapsis (mean anomaly = 0):
@@ -1031,19 +1037,20 @@ void init_binary_test_peri(Particles& p, double a_pc, double e,
     // in collisional mode; writing them otherwise overruns an empty View)
     if (p.collisional) {
         auto h_stype = Kokkos::create_mirror_view(p.stellar_type);
-        h_stype(0) = (m1_msun >= 5.0) ? 14 : 0;
-        h_stype(1) = (m2_msun >= 5.0) ? 14 : 0;
+        const double bh_thr = 5.0 * g_units.msun_in_code;
+        h_stype(0) = (!g_units.dimensionless && m1_msun >= bh_thr) ? 14 : 0;
+        h_stype(1) = (!g_units.dimensionless && m2_msun >= bh_thr) ? 14 : 0;
         Kokkos::deep_copy(p.stellar_type, h_stype);
     }
 
     double period_code = 2.0 * M_PI * std::sqrt(a_pc * a_pc * a_pc / mu);
-    double period_yr = period_code * TIME_UNIT_YR;
+    double period_yr = period_code * g_units.time_unit_yr;
     double r_apo = a_pc * (1.0 + e);
 
     std::printf("Binary test: m1=%.1f m2=%.1f M_sun, a=%.4e pc (%.2f AU)\n",
-                m1_msun, m2_msun, a_pc, a_pc / AU_TO_PC);
+                m1_msun, m2_msun, a_pc, a_pc / g_units.au_in_code);
     std::printf("  e=%.4f, r_peri=%.4e pc (%.2f AU), r_apo=%.4e pc (%.2f AU)\n",
-                e, r_peri, r_peri / AU_TO_PC, r_apo, r_apo / AU_TO_PC);
+                e, r_peri, r_peri / g_units.au_in_code, r_apo, r_apo / g_units.au_in_code);
     std::printf("  Period = %.4f yr (%.4e Myr), starting at PERIAPSIS\n", period_yr, period_yr / 1e6);
 }
 
@@ -1060,8 +1067,8 @@ void init_triple_test(Particles& p,
 
     double M_in  = m1_msun + m2_msun;
     double M_tot = M_in + m3_msun;
-    double mu_in  = G_CODE * M_in;
-    double mu_out = G_CODE * M_tot;
+    double mu_in  = g_units.G * M_in;
+    double mu_out = g_units.G * M_tot;
     double i_rad  = i_deg * M_PI / 180.0;
 
     // --- Inner binary at apoapsis (in x-y plane) ---
@@ -1151,15 +1158,16 @@ void init_triple_test(Particles& p,
     // in collisional mode; writing them otherwise overruns an empty View)
     if (p.collisional) {
         auto h_stype = Kokkos::create_mirror_view(p.stellar_type);
-        for (int i = 0; i < 3; i++) h_stype(i) = (h_mass(i) >= 5.0) ? 14 : 0;
+        const double bh_thr = 5.0 * g_units.msun_in_code;
+        for (int i = 0; i < 3; i++) h_stype(i) = (!g_units.dimensionless && h_mass(i) >= bh_thr) ? 14 : 0;
         Kokkos::deep_copy(p.stellar_type, h_stype);
     }
 
     // Informational output
     double P_in_code = 2.0 * M_PI * std::sqrt(a_in_pc * a_in_pc * a_in_pc / mu_in);
     double P_out_code = 2.0 * M_PI * std::sqrt(a_out_pc * a_out_pc * a_out_pc / mu_out);
-    double P_in_yr = P_in_code * TIME_UNIT_YR;
-    double P_out_yr = P_out_code * TIME_UNIT_YR;
+    double P_in_yr = P_in_code * g_units.time_unit_yr;
+    double P_out_yr = P_out_code * g_units.time_unit_yr;
     double ratio = a_out_pc / a_in_pc;
 
     // Kozai-Lidov timescale estimate: T_KL ~ (M_tot/m3) * (a_out/a_in)^3 * P_in / (1-e_out^2)^{3/2}
@@ -1168,9 +1176,9 @@ void init_triple_test(Particles& p,
 
     std::printf("Triple test (hierarchical):\n");
     std::printf("  Inner: m1=%.1f m2=%.1f M_sun, a=%.4e pc (%.4f AU), e=%.4f\n",
-                m1_msun, m2_msun, a_in_pc, a_in_pc / AU_TO_PC, e_in);
+                m1_msun, m2_msun, a_in_pc, a_in_pc / g_units.au_in_code, e_in);
     std::printf("  Outer: m3=%.1f M_sun, a=%.4e pc (%.4f AU), e=%.4f\n",
-                m3_msun, a_out_pc, a_out_pc / AU_TO_PC, e_out);
+                m3_msun, a_out_pc, a_out_pc / g_units.au_in_code, e_out);
     std::printf("  Mutual inclination: %.1f deg\n", i_deg);
     std::printf("  a_out/a_in = %.1f\n", ratio);
     std::printf("  P_inner = %.6f yr, P_outer = %.6f yr\n", P_in_yr, P_out_yr);
@@ -1194,9 +1202,9 @@ void init_quad22_test(Particles& p, double m1, double m2, double a1, double e1, 
     const double inc = incl_deg * M_PI / 180.0;
     const double MA = m1 + m2, MB = m3 + m4, M = MA + MB;
     double rA[3], vA[3], rB[3], vB[3], rO[3], vO[3];
-    apo(G_CODE * MA, a1, e1, 0.0, rA, vA);
-    apo(G_CODE * MB, a2, e2, inc, rB, vB);
-    apo(G_CODE * M, a_out, e_out, 0.0, rO, vO);
+    apo(g_units.G * MA, a1, e1, 0.0, rA, vA);
+    apo(g_units.G * MB, a2, e2, inc, rB, vB);
+    apo(g_units.G * M, a_out, e_out, 0.0, rO, vO);
     const double m[4] = {m1, m2, m3, m4};
     double x[4][3], v[4][3];
     for (int k = 0; k < 3; k++) {
@@ -1220,17 +1228,271 @@ void init_quad22_test(Particles& p, double m1, double m2, double a1, double e1, 
     Kokkos::deep_copy(p.mass, h_m);
     if (p.collisional) {   // BH (type 14) at and above 5 Msun, as the other test generators
         auto h_st = Kokkos::create_mirror_view(p.stellar_type);
-        for (int i = 0; i < 4; i++) h_st(i) = m[i] >= 5.0 ? 14 : 0;
+        const double bh_thr = 5.0 * g_units.msun_in_code;
+        for (int i = 0; i < 4; i++) h_st(i) = (!g_units.dimensionless && m[i] >= bh_thr) ? 14 : 0;
         Kokkos::deep_copy(p.stellar_type, h_st);
     }
     std::printf("Quadruple 2+2 test: A %.3g+%.3g Msun a=%.3e pc e=%.3f | B %.3g+%.3g Msun a=%.3e pc e=%.3f | "
                 "outer a=%.3e pc e=%.3f incl=%.1f deg\n", m1, m2, a1, e1, m3, m4, a2, e2, a_out, e_out, incl_deg);
 }
 
-// TEST_CASE = particle_file: one particle per line, "m x y z vx vy vz [kw [radius]]" in Msun, pc, km/s (code units),
-// R_sun; '#' starts a comment. For isolated reruns of configurations taken from production runs (energy-jump cases)
-// and external cluster ICs. kw defaults to 1 (main sequence) at every mass, R to 0 (no collisions)
+#ifdef USE_HDF5
+namespace {
+
+void init_particle_file_hdf5(Particles& p, const std::string& path) {
+    try {
+        auto f = h5::open_file(path);
+        bool file_has_units = false;
+        bool file_dimless = false;
+        double L_file = 0.0, M_file = 0.0, V_file = 0.0;
+        auto try_read_units = [&](hid_t loc) {
+            if (h5::has_attr(loc, "Dimensionless") && h5::get_int(loc, "Dimensionless") != 0) file_dimless = true;
+            if (h5::has_attr(loc, "UnitLength_in_cm") && h5::has_attr(loc, "UnitMass_in_g") &&
+                h5::has_attr(loc, "UnitVelocity_in_cm_per_s")) {
+                const double L = h5::get_double(loc, "UnitLength_in_cm");
+                const double M = h5::get_double(loc, "UnitMass_in_g");
+                const double V = h5::get_double(loc, "UnitVelocity_in_cm_per_s");
+                if (L > 0.0 && M > 0.0 && V > 0.0) {
+                    L_file = L; M_file = M; V_file = V;
+                    file_has_units = true;
+                }
+            }
+        };
+        if (h5::exists(f, "Units")) {
+            auto U = h5::open_group(f, "Units");
+            try_read_units(U);
+        } else if (h5::exists(f, "units")) {
+            auto U = h5::open_group(f, "units");
+            try_read_units(U);
+        }
+        std::vector<double> mass_table(6, 0.0);
+        if (h5::exists(f, "Header")) {
+            auto H = h5::open_group(f, "Header");
+            if (!file_has_units && !file_dimless) try_read_units(H);
+            if (h5::has_attr(H, "Dimensionless") && h5::get_int(H, "Dimensionless") != 0) file_dimless = true;
+            if (h5::has_attr(H, "MassTable")) {
+                auto mt = h5::get_doubles(H, "MassTable");
+                for (size_t k = 0; k < std::min<size_t>(6, mt.size()); k++) mass_table[k] = mt[k];
+            }
+        }
+
+        bool do_scale = false;
+        double scale_L = 1.0, scale_M = 1.0, scale_V = 1.0;
+        if (file_has_units && !file_dimless && !g_units.dimensionless) {
+            if (L_file != g_units.UnitLength_in_cm || M_file != g_units.UnitMass_in_g ||
+                V_file != g_units.UnitVelocity_in_cm_per_s) {
+                do_scale = true;
+                scale_L = L_file / g_units.UnitLength_in_cm;
+                scale_M = M_file / g_units.UnitMass_in_g;
+                scale_V = V_file / g_units.UnitVelocity_in_cm_per_s;
+            }
+        }
+
+        struct H5Particle {
+            uint64_t id = 0;
+            size_t seq = 0;
+            double m = 0.0, x = 0.0, y = 0.0, z = 0.0, vx = 0.0, vy = 0.0, vz = 0.0;
+            int kw = 1;
+            double rad = 0.0, lum = 0.0, mcore = 0.0, mzams = 0.0, age = 0.0;
+            double spin[3] = {0.0, 0.0, 0.0};
+        };
+        std::vector<H5Particle> all;
+        bool any_ids = false;
+
+        for (int ptype = 0; ptype < 6; ptype++) {
+            const std::string gname = "PartType" + std::to_string(ptype);
+            if (!h5::exists(f, gname)) continue;
+            auto G = h5::open_group(f, gname);
+            if (!h5::exists(G, "Coordinates")) continue;
+            std::vector<double> coords, vels, masses;
+            const size_t n_rows = h5::read(G, "Coordinates", coords);
+            if (n_rows == 0) continue;
+            if (coords.size() != 3 * n_rows) h5::fail(gname + "/Coordinates is not [N,3]");
+            if (!h5::exists(G, "Velocities")) h5::fail(gname + "/Velocities is missing");
+            h5::read(G, "Velocities", vels);
+            if (vels.size() != 3 * n_rows) h5::fail(gname + "/Velocities is not [N,3]");
+            if (h5::exists(G, "Masses")) {
+                h5::read(G, "Masses", masses);
+                if (masses.size() != n_rows) h5::fail(gname + "/Masses length mismatch");
+            } else if (mass_table[ptype] > 0.0) {
+                masses.assign(n_rows, mass_table[ptype]);
+            } else {
+                h5::fail(gname + " has neither Masses dataset nor positive Header/MassTable entry");
+            }
+
+            std::vector<uint64_t> ids(n_rows);
+            if (h5::exists(G, "ParticleIDs")) {
+                h5::read(G, "ParticleIDs", ids);
+                if (ids.size() != n_rows) h5::fail(gname + "/ParticleIDs length mismatch");
+                any_ids = true;
+            } else {
+                for (size_t k = 0; k < n_rows; k++) ids[k] = all.size() + k;
+            }
+
+            std::vector<int> kw(n_rows, ptype == 5 ? 14 : 1);
+            if (h5::exists(G, "StellarType")) {
+                h5::read(G, "StellarType", kw);
+                if (kw.size() != n_rows) h5::fail(gname + "/StellarType length mismatch");
+            }
+            std::vector<double> rad(n_rows, 0.0), lum(n_rows, 0.0), mcore(n_rows, 0.0), mzams(n_rows, 0.0), age(n_rows, 0.0);
+            if (h5::exists(G, "StellarRadius")) {
+                h5::read(G, "StellarRadius", rad);
+                h5::Handle ds(H5Dopen2(G, "StellarRadius", H5P_DEFAULT), H5Dclose);
+                if (ds >= 0 && h5::has_attr(ds, "units")) {
+                    const std::string u = h5::get_string(ds, "units");
+                    if (u == "cm") {
+                        for (double& r : rad) r /= RSUN_IN_CM;
+                    } else if (u == "code" && file_has_units && !file_dimless) {
+                        for (double& r : rad) r *= L_file / RSUN_IN_CM;
+                    }
+                }
+            }
+            if (h5::exists(G, "Luminosity")) h5::read(G, "Luminosity", lum);
+            if (h5::exists(G, "CoreMass"))   h5::read(G, "CoreMass", mcore);
+            if (h5::exists(G, "ZAMSMass"))   h5::read(G, "ZAMSMass", mzams);
+            if (h5::exists(G, "StellarAge")) h5::read(G, "StellarAge", age);
+            std::vector<double> spin(3 * n_rows, 0.0);
+            if (h5::exists(G, "Spin")) {
+                h5::read(G, "Spin", spin);
+                if (spin.size() != 3 * n_rows) h5::fail(gname + "/Spin is not [N,3]");
+            }
+
+            for (size_t k = 0; k < n_rows; k++) {
+                H5Particle q;
+                q.id = ids[k];
+                q.seq = all.size();
+                q.m = do_scale ? masses[k] * scale_M : masses[k];
+                q.x = do_scale ? coords[3 * k] * scale_L : coords[3 * k];
+                q.y = do_scale ? coords[3 * k + 1] * scale_L : coords[3 * k + 1];
+                q.z = do_scale ? coords[3 * k + 2] * scale_L : coords[3 * k + 2];
+                q.vx = do_scale ? vels[3 * k] * scale_V : vels[3 * k];
+                q.vy = do_scale ? vels[3 * k + 1] * scale_V : vels[3 * k + 1];
+                q.vz = do_scale ? vels[3 * k + 2] * scale_V : vels[3 * k + 2];
+                q.kw = kw[k];
+                q.rad = k < rad.size() ? rad[k] : 0.0;
+                q.lum = k < lum.size() ? lum[k] : 0.0;
+                q.mcore = k < mcore.size() ? mcore[k] : 0.0;
+                q.mzams = k < mzams.size() ? mzams[k] : 0.0;
+                q.age = k < age.size() ? age[k] : 0.0;
+                q.spin[0] = spin[3 * k]; q.spin[1] = spin[3 * k + 1]; q.spin[2] = spin[3 * k + 2];
+                all.push_back(q);
+            }
+        }
+
+        const int n = (int)all.size();
+        if (n < 1) { std::fprintf(stderr, "IC_FILE: no particles in %s\n", path.c_str()); std::exit(1); }
+        if (any_ids) {
+            std::sort(all.begin(), all.end(), [](const H5Particle& a, const H5Particle& b) {
+                return a.id != b.id ? a.id < b.id : a.seq < b.seq;
+            });
+        }
+        bool keep_ids = any_ids;
+        const uint64_t max_allowed_id = std::max<uint64_t>(16ULL * (uint64_t)n, 1000000ULL);
+        for (int i = 0; i < n && keep_ids; i++) {
+            if (all[i].id > max_allowed_id) keep_ids = false;
+            if (i > 0 && all[i].id == all[i - 1].id) keep_ids = false;
+        }
+
+        p.allocate(n, COLL_ENABLED);
+        auto h_x = Kokkos::create_mirror_view(p.x), h_y = Kokkos::create_mirror_view(p.y), h_z = Kokkos::create_mirror_view(p.z);
+        auto h_vx = Kokkos::create_mirror_view(p.vx), h_vy = Kokkos::create_mirror_view(p.vy), h_vz = Kokkos::create_mirror_view(p.vz);
+        auto h_m = Kokkos::create_mirror_view(p.mass);
+        auto h_orig = Kokkos::create_mirror_view(p.orig_index);
+        for (int i = 0; i < n; i++) {
+            h_m(i) = all[i].m;
+            h_x(i) = all[i].x; h_y(i) = all[i].y; h_z(i) = all[i].z;
+            h_vx(i) = all[i].vx; h_vy(i) = all[i].vy; h_vz(i) = all[i].vz;
+            h_orig(i) = keep_ids ? (int)all[i].id : i;
+        }
+        Kokkos::deep_copy(p.x, h_x); Kokkos::deep_copy(p.y, h_y); Kokkos::deep_copy(p.z, h_z);
+        Kokkos::deep_copy(p.vx, h_vx); Kokkos::deep_copy(p.vy, h_vy); Kokkos::deep_copy(p.vz, h_vz);
+        Kokkos::deep_copy(p.mass, h_m);
+        Kokkos::deep_copy(p.orig_index, h_orig);
+
+        if (p.collisional) {
+            auto h_pid = Kokkos::create_mirror_view(p.particle_id);
+            auto h_st = Kokkos::create_mirror_view(p.stellar_type);
+            auto h_r = Kokkos::create_mirror_view(p.stellar_radius);
+            auto h_lum = Kokkos::create_mirror_view(p.luminosity);
+            auto h_mc = Kokkos::create_mirror_view(p.core_mass);
+            auto h_mz = Kokkos::create_mirror_view(p.m_zams);
+            auto h_age = Kokkos::create_mirror_view(p.stellar_age);
+            auto h_spin = Kokkos::create_mirror_view(p.spin_vec);
+            auto h_smag = Kokkos::create_mirror_view(p.spin_mag);
+            for (int i = 0; i < n; i++) {
+                h_pid(i) = keep_ids ? (int)all[i].id : i;
+                h_st(i) = all[i].kw;
+                h_r(i) = all[i].rad;
+                h_lum(i) = all[i].lum;
+                h_mc(i) = all[i].mcore;
+                h_mz(i) = all[i].mzams;
+                h_age(i) = all[i].age;
+                const double sx = all[i].spin[0], sy = all[i].spin[1], sz = all[i].spin[2];
+                h_spin(i, 0) = sx; h_spin(i, 1) = sy; h_spin(i, 2) = sz;
+                h_smag(i) = std::sqrt(sx * sx + sy * sy + sz * sz);
+            }
+            Kokkos::deep_copy(p.particle_id, h_pid);
+            Kokkos::deep_copy(p.stellar_type, h_st);
+            Kokkos::deep_copy(p.stellar_radius, h_r);
+            Kokkos::deep_copy(p.luminosity, h_lum);
+            Kokkos::deep_copy(p.core_mass, h_mc);
+            Kokkos::deep_copy(p.m_zams, h_mz);
+            Kokkos::deep_copy(p.stellar_age, h_age);
+            Kokkos::deep_copy(p.spin_vec, h_spin);
+            Kokkos::deep_copy(p.spin_mag, h_smag);
+        }
+
+        std::printf("HDF5 particle file %s: %d particles\n", path.c_str(), n);
+        if (do_scale) {
+            std::printf("  HDF5 unit conversion: L *= %.6g, M *= %.6g, V *= %.6g\n", scale_L, scale_M, scale_V);
+        }
+        if (any_ids && !keep_ids) {
+            std::printf("  HDF5 ParticleIDs non-compact or duplicate across PartTypes: reindexed 0..%d\n", n - 1);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "IC_FILE: %s (%s)\n", e.what(), path.c_str());
+        std::exit(1);
+    }
+}
+
+}  // namespace
+#endif
+
+// TEST_CASE = particle_file: auto-detects GADGET-4 / GIZMO / RUMI++ HDF5 snapshot/IC files (.h5/.hdf5 extension or
+// HDF5 magic signature) with automatic CGS unit conversion, or plain-text "m x y z vx vy vz [kw [radius]]" per line.
 void init_particle_file(Particles& p, const std::string& path) {
+    bool has_h5_ext = false;
+    if (path.size() >= 3 && path.compare(path.size() - 3, 3, ".h5") == 0) has_h5_ext = true;
+    if (path.size() >= 5 && path.compare(path.size() - 5, 5, ".hdf5") == 0) has_h5_ext = true;
+    bool has_h5_magic = false;
+    {
+        std::ifstream bin(path, std::ios::binary);
+        if (!bin) {
+#ifndef USE_HDF5
+            if (has_h5_ext) {
+                std::fprintf(stderr, "IC_FILE: HDF5 file requires -DUSE_HDF5=ON build\n");
+                std::exit(1);
+            }
+#endif
+            std::fprintf(stderr, "IC_FILE: cannot open %s\n", path.c_str());
+            std::exit(1);
+        }
+        unsigned char sig[8] = {0};
+        if (bin.read(reinterpret_cast<char*>(sig), 8)) {
+            const unsigned char ref[8] = {0x89, 'H', 'D', 'F', '\r', '\n', 0x1a, '\n'};
+            has_h5_magic = std::memcmp(sig, ref, 8) == 0;
+        }
+    }
+    if (has_h5_ext || has_h5_magic) {
+#ifndef USE_HDF5
+        std::fprintf(stderr, "IC_FILE: HDF5 file requires -DUSE_HDF5=ON build\n");
+        std::exit(1);
+#else
+        init_particle_file_hdf5(p, path);
+        return;
+#endif
+    }
+
     std::ifstream in(path);
     if (!in) { std::fprintf(stderr, "IC_FILE: cannot open %s\n", path.c_str()); std::exit(1); }
     std::vector<std::array<double, 7>> rows;

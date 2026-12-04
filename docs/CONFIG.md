@@ -1,10 +1,10 @@
 # Config reference
 
-All 172 keys of the config file (`config.txt`, or `--config <file>`), generated from the parameter table in `src/core/params.cpp` by `scripts/gen_config_md.py`. Every key has one default, in that table; an unknown key in a config file is an error. Each run writes the effective value of every key, and whether it came from the file or the default, to `run_params.txt`.
+All 181 keys of the config file (`config.txt`, or `--config <file>`), generated from the parameter table in `src/core/params.cpp` by `scripts/gen_config_md.py`. Every key has one default, in that table; an unknown key in a config file is an error. Each run writes the effective value of every key, and whether it came from the file or the default, to `run_params.txt`.
 
 Levels:
 
-- **user**: the choices of a run; these 56 keys are in `config.txt`.
+- **user**: the choices of a run; these 57 keys are in `config.txt`.
 - **expert**: accuracy and output knobs; the default is the production value.
 - **test**: parameters of the few-body test problems.
 - **internal**: performance tuning thresholds; results do not depend on them (or only through the reduction order).
@@ -18,7 +18,14 @@ Levels:
 | `TOTAL_TIME_MYR` | double | `0.23` | user |  | End time (Myr) |
 | `DT_MAX_MYR` | double | `1.6e-3` | user |  | Integration interval (Myr): the level-0 step; diagnostics, restarts and snapshots count these steps |
 | `PRESET` | string | `production` | user | production\|cluster | Accuracy defaults: production (the table defaults) or cluster (FLYBY_CM_EPS = 1e-7, ETA_RESTART = 0 where the file does not set them; N <~ 1e4 star clusters, docs/CONFIG.md notes) |
-| `G_OVERRIDE` | double | `0` | expert |  | Gravitational constant in pc^3 Msun^-1 (km/s)^2 (0: G_CODE); replays of runs coupled to a host code that sets G |
+| `UNIT_SYSTEM` | string | `astro` | user | astro\|nbody\|custom | Unit system: astro (pc, Msun, km/s; G = 4.300917e-3), nbody (Henon N-body units, G = 1; scale-free unless CGS scales given), or custom (UNIT_LENGTH_IN_CM, UNIT_MASS_IN_G, UNIT_VELOCITY_IN_CM_PER_S) |
+| `UNIT_LENGTH_IN_CM` | double | `0` | expert |  | Code length unit in cm for UNIT_SYSTEM = custom or scaled nbody (0: preset default) |
+| `UNIT_MASS_IN_G` | double | `0` | expert |  | Code mass unit in g for UNIT_SYSTEM = custom or scaled nbody (0: preset default) |
+| `UNIT_VELOCITY_IN_CM_PER_S` | double | `0` | expert |  | Code velocity unit in cm/s for UNIT_SYSTEM = custom or scaled nbody (0: preset default) |
+| `TOTAL_TIME` | double | `-1` | expert |  | End time in code time units when >= 0 (-1: TOTAL_TIME_MYR converted via active unit system) |
+| `DT_MAX` | double | `-1` | expert |  | Integration interval (level-0 step) in code time units when > 0 (-1: DT_MAX_CODE if > 0, else DT_MAX_MYR converted via active unit system) |
+| `DT_MIN` | double | `-1` | expert |  | Smallest time step (deepest HHS level) in code time units when > 0 (-1: DT_MIN_MYR converted via active unit system) |
+| `G_OVERRIDE` | double | `0` | expert |  | Gravitational constant in code units (0: unit-system G); replays of runs coupled to a host code that sets G |
 | `DT_MAX_CODE` | double | `0` | expert |  | Integration interval in code time units, overriding DT_MAX_MYR when > 0 (bit-exact replays of coupled runs) |
 | `DT_MIN_MYR` | double | `1.0e-14` | expert |  | Smallest time step (Myr): the deepest HHS level |
 | `INTEGRATOR` | string | `hhs` | internal | hhs\|fsi | hhs: adaptive HHS-FSI (FROST Algorithm 3); fsi: every particle on the fastest occupied level (tests) |
@@ -73,6 +80,7 @@ Levels:
 | `PN_FRAME` | string | `lab` | expert | lab\|com | Frame of the PN velocities in LogH: lab (the run's inertial frame, as MSTAR) or com (each call's c.o.m., Galilean invariant) |
 | `PN_BH_ONLY` | bool | `true` | expert |  | PN terms only for black holes (stellar type 14) of at least M_PN (false: every body of at least M_PN, 3-5x slower young clusters) |
 | `SOFTENING_PC` | double | `1e-3` | expert |  | Plummer or cubic-spline softening (pc); 0 with COLLISIONAL |
+| `SOFTENING` | double | `-1` | expert |  | Plummer or cubic-spline softening in code length units when >= 0 (-1: SOFTENING_PC converted via active unit system; 0 with COLLISIONAL) |
 | `SOFTENING_KERNEL` | string | `plummer` | expert | plummer\|spline | Softening kernel when SOFTENING_PC > 0: plummer (1/sqrt(r^2 + eps^2)) or spline (Monaghan-Lattanzio cubic spline, Newtonian for r >= 2.8 eps; required by USE_FMM with SOFTENING_PC > 0) |
 
 ## Stellar evolution
@@ -169,11 +177,12 @@ Levels:
 | `STALL_DE_FACTOR` | double | `10` | expert |  | A step whose energy change (ETA_RESTART check) exceeds this x the median of the previous steps prints STALL lines (0: off) |
 | `SUBSYS_ERR_TOL` | double | `1e-11` | expert |  | A subsystem advance (LogH, secular binary or triple) with unbooked \|dE\| above this x \|E0\| prints a SUBSYS_ERR line with its members' state (scripts/subsys_cases.py; 0: off) |
 | `STALL_RESTART` | bool | `false` | expert |  | Restart file before every step (RESTART_DIR/stall_roll), kept as RESTART_DIR/stall_<step>.h5 for a stalled step (scripts/cutout.py) |
-| `SNAPSHOT_INTERVAL` | int | `0` | user |  | LUNA-layout snapshot every this many steps, at step 0 and at the end (0: off) |
-| `SNAPSHOT_DIR` | string | `.` | user |  | Directory of snapdir_NNN/snapshot_NNN.0.hdf5 |
+| `SNAPSHOT_INTERVAL` | int | `0` | user |  | GADGET-4/GIZMO HDF5 snapshot every this many steps, at step 0 and at the end (0: off) |
+| `SNAPSHOT_DIR` | string | `.` | user |  | Directory of snapshot_NNN.hdf5 (or snapdir_NNN/ with SNAPSHOT_LUNA_CELLS) |
 | `SNAPSHOT_BASE` | string | `snapshot` | expert |  | Snapshot file base name |
 | `SNAPSHOT_POTENTIAL` | bool | `true` | expert |  | Write the potential of each particle into snapshots |
-| `SNAPSHOT_CLUSTER_DIAG` | bool | `true` | expert |  | Density centre, core, Lagrangian radii, binaries (and r_J) in each snapshot Header |
+| `SNAPSHOT_CLUSTER_DIAG` | bool | `true` | expert |  | Density centre, core, Lagrangian radii, binaries (and r_J) in each snapshot /Diagnostics/Cluster group |
+| `SNAPSHOT_LUNA_CELLS` | bool | `false` | expert |  | Write snapshots in legacy LUNA hydro layout (snapdir_NNN/<base>_NNN.0.hdf5 with /cells 1x1x1 grid placeholder and /units) |
 | `CLUSTER_DIAG_INTERVAL` | int | `0` | user |  | Cluster diagnostics (density centre, core, Lagrangian radii, binaries) every this many steps (0: off) |
 | `CLUSTER_DIAG_FILE` | string | `cluster_diag.dat` | expert |  | File of the cluster diagnostics (rank 0) |
 | `CLUSTER_DIAG_RPAIR_PC` | double | `0.02` | expert |  | Largest pair separation in the binary census (pc) |
@@ -237,7 +246,7 @@ Levels:
 | `QUAD_E2` | double | `0.62` | test |  | quad22_test: binary B eccentricity |
 | `QUAD_A_OUT_PC` | double | `2.7e-3` | test |  | quad22_test: outer orbit semi-major axis (pc) |
 | `QUAD_E_OUT` | double | `0.48` | test |  | quad22_test: outer orbit eccentricity |
-| `IC_FILE` | string | (empty) | test |  | particle_file: "m x y z vx vy vz [kw [R]]" per line (Msun, pc, km/s, R_sun); kw default 1 (main sequence), R 0 |
+| `IC_FILE` | string | (empty) | test |  | particle_file: GADGET-4/GIZMO/RUMI++ HDF5 snapshot/IC (auto-detected, automatic CGS unit conversion) or ASCII "m x y z vx vy vz [kw [R]]" per line |
 | `QUAD_INCL_DEG` | double | `30.0` | test |  | quad22_test: inclination of binary B's plane (deg) |
 | `TRIPLE_INCL_DEG` | double | `45.0` | test |  | triple_test: mutual inclination (deg) |
 | `TRIPLE_OUTER_FIRST` | bool | `false` | test |  | triple_test: outer body at the lowest particle id |
