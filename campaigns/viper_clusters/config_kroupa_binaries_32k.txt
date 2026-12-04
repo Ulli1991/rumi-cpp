@@ -40,6 +40,8 @@ COLLISIONAL = true
 PN_ORDER = 63
 MSTAR_THRESHOLD = 9
 MSTAR_TIDAL_JOIN = true
+FLYBY_CM_VELOCITY = true
+TIDAL_FLOOR_ADAPT = true
 
 # ---- Stellar evolution (live runtime SSE) ----
 SSE_ENABLED = true

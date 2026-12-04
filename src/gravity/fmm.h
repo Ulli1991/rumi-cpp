@@ -17,12 +17,17 @@ struct FmmParams {
     double G = 1.0;
     double min_far_sep = 0.0;   // far pairs need |z_A - z_B| - r_A - r_B > this: closer particle pairs (subsystem
                                 // partners, within r_ngb) always go through the near field, where exclusion applies
+    bool geometric_centers = true;   // true: fixed octree box centres (conservative curl = 0, F = -grad U_FMM);
+                                     // false: cell centres of mass (Dehnen 2002; curl = O(theta^{p+1}))
+    int pluralism = 0;               // Barnes (2026, arXiv:2602.06295) root-box pluralism: 0 = fixed lab octree;
+                                     // M >= 1 = average over M random Haar-SO(3) rotated, octave-scaled, shifted trees
+    uint64_t seed = 0x9e3779b97f4a7c15ULL;   // deterministic PRNG seed for pluralism >= 1
 };
 
 struct FmmStats {
     int n_cells = 0, n_leaves = 0;
     long long n_m2l = 0, n_p2p_pairs = 0;
-    double t_tree = 0, t_up = 0, t_lists = 0, t_m2l = 0, t_p2p = 0, t_down = 0;
+    double t_tree = 0, t_up = 0, t_lists = 0, t_m2l = 0, t_p2p = 0, t_down = 0, t_grad = 0;
 };
 
 // Accelerations of particles [i0, i0+n) from each other (overwrites ax, ay, az there). sid: subsystem ids
@@ -31,5 +36,19 @@ void fmm_accelerations(const Kokkos::View<double*>& x, const Kokkos::View<double
                        const Kokkos::View<double*>& m, const Kokkos::View<int*>& sid, int i0, int n,
                        const FmmParams& prm, Kokkos::View<double*> ax, Kokkos::View<double*> ay,
                        Kokkos::View<double*> az, FmmStats* stats = nullptr);
+
+// Conservative FMM accelerations + exact Rantala et al. (2021) analytical FSI gradient on the same frozen tree/MAC
+// lists (docs/FMM_FSI_MATH.md Theorem 5):
+//   ax, ay, az <- Pass-1 FMM accelerations on [i0, i0+n)
+//   gx, gy, gz <- coeff_dt2 * (1 / m_i) d/dx_i (1/2 sum_{j in S} m_j |a_j|^2)
+// where coeff_dt2 = dt^2 * GRAD_COEFF (pass 1.0 for unscaled g_i). When 0 <= slow_count < n, S = [i0, i0 + slow_count)
+// is the slow subset of Rantala+ (2021) Eq. 31-32 (HHS-FSI); slow_count < 0 includes all n particles (flat FSI).
+void fmm_accelerations_and_gradient(
+    const Kokkos::View<double*>& x, const Kokkos::View<double*>& y, const Kokkos::View<double*>& z,
+    const Kokkos::View<double*>& m, const Kokkos::View<int*>& sid, int i0, int n,
+    const FmmParams& prm, double coeff_dt2,
+    Kokkos::View<double*> ax, Kokkos::View<double*> ay, Kokkos::View<double*> az,
+    Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
+    int slow_count = -1, FmmStats* stats = nullptr);
 
 void fmm_release();   // before Kokkos::finalize

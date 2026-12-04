@@ -49,6 +49,7 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     fmm_order = cfg.get_int("FMM_ORDER");
     fmm_theta = cfg.get_double("FMM_THETA");
     fmm_n_leaf = cfg.get_int("FMM_N_LEAF");
+    fmm_pluralism = cfg.get_int("FMM_PLURALISM");
     if (use_fmm) {
         if (use_tree) {
             if (MPIComm::rank() == 0)

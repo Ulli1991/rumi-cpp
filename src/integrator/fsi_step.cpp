@@ -125,17 +125,38 @@ void drift_field_only(Particles& p, int start, int count, double dt) {
 }
 
 namespace {
-void fmm_self_acceleration(Particles& p, const Kokkos::View<double*>& x, const Kokkos::View<double*>& y,
-                           const Kokkos::View<double*>& z, int start, int count, double G, double soft2) {
+uint64_t g_fmm_plural_call = 0;
+
+FmmParams make_fmm_params(const Particles& p, double G, double soft2) {
+    (void)p;
     FmmParams prm;
     prm.p = fmm_order;
     prm.theta = fmm_theta;
     prm.n_leaf = fmm_n_leaf;
+    prm.pluralism = fmm_pluralism;
+    if (fmm_pluralism > 0) prm.seed = 0x9e3779b97f4a7c15ULL + 0xbf58476d1ce4e5b9ULL * (++g_fmm_plural_call);
     prm.kernel = (g_softening.spline && soft2 > 0.0) ? 2 : 0;
     prm.eps = prm.kernel == 2 ? std::sqrt(soft2) : 0.0;
     prm.G = G;
-    Kokkos::View<int*> empty_sid;
-    fmm_accelerations(x, y, z, p.mass, empty_sid, start, count, prm, p.ax, p.ay, p.az);
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) prm.min_far_sep = std::max(prm.min_far_sep, g_collisional.r_ngb_max);
+#endif
+    return prm;
+}
+
+Kokkos::View<int*> fmm_sid_view(Particles& p) {
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) return p.subsystem_id;
+#else
+    (void)p;
+#endif
+    return Kokkos::View<int*>();
+}
+
+void fmm_self_acceleration(Particles& p, const Kokkos::View<double*>& x, const Kokkos::View<double*>& y,
+                           const Kokkos::View<double*>& z, int start, int count, double G, double soft2) {
+    const FmmParams prm = make_fmm_params(p, G, soft2);
+    fmm_accelerations(x, y, z, p.mass, fmm_sid_view(p), start, count, prm, p.ax, p.ay, p.az);
 }
 }  // namespace
 
@@ -206,24 +227,30 @@ void fsi_step(Particles& p, int start, int count,
 
     // U-tilde kick (2dt/3)
     if (fmm_mode) {
-        // Chin & Chen (2005) / Rowlands (1991) 4th-order FSI modified force:
-        // a_tilde(x) = a(x + (dt^2 / 24) a(x)) = a(x) + (dt^2 / 24) (da/dx) a(x) + O(dt^4),
-        // preserving exact pairwise momentum conservation and both unsoftened & spline near fields.
+        // Conservative geometric-center FMM + Rantala et al. (2021) exact analytical FSI gradient on one frozen tree
+        // (docs/FMM_FSI_MATH.md Theorem 5): a_tilde_i = a_i + (dt^2 / 24) (1/m_i) d/dx_i (1/2 sum_j m_j |a_j|^2).
         g_profiler.start();
-        fmm_self_acceleration(p, p.x, p.y, p.z, start, count, G, soft2);
-        g_profiler.stop(StepProfiler::SELF_FORCE);
-        g_profiler.start();
-        const double tau = dt * dt * GRAD_COEFF;
-        RawView px{p.x.data()}, py{p.y.data()}, pz{p.z.data()};
+        const FmmParams prm = make_fmm_params(p, G, soft2);
+        fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), start, count, prm,
+                                       dt * dt * GRAD_COEFF, p.ax, p.ay, p.az,
+                                       p.scratch1, p.scratch2, p.scratch3);
         RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
-        RawView sx{p.scratch1.data()}, sy{p.scratch2.data()}, sz{p.scratch3.data()};
-        small_for("fmm_chin_shift", count, KOKKOS_LAMBDA(int ii) {
-            int i = start + ii;
-            sx(i) = px(i) + tau * pax(i);
-            sy(i) = py(i) + tau * pay(i);
-            sz(i) = pz(i) + tau * paz(i);
+        RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+#ifdef ENABLE_COLLISIONAL
+        RawView gm{p.collisional ? p.grad_mag.data() : nullptr};
+        const double inv_dt2 = 1.0 / (dt * dt);
+        small_for("fmm_grad_apply", count, KOKKOS_LAMBDA(int ii) {
+            const int i = start + ii;
+            const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+            pax(i) += dgx; pay(i) += dgy; paz(i) += dgz;
+            if (gm.ptr) gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz) * inv_dt2;
         });
-        fmm_self_acceleration(p, p.scratch1, p.scratch2, p.scratch3, start, count, G, soft2);
+#else
+        small_for("fmm_grad_apply", count, KOKKOS_LAMBDA(int ii) {
+            const int i = start + ii;
+            pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+        });
+#endif
         g_profiler.stop(StepProfiler::SELF_GRAD);
         g_profiler.start();
         force_err_inject(p, start, count, count);

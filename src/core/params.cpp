@@ -249,6 +249,8 @@ const std::vector<ParamSpec> kParams = {
     {"FMM_THETA", D, "0.5", "Performance and parallelism", INTERNAL, "",
      "FMM opening angle: r_A + r_B < theta |z_A - z_B|"},
     {"FMM_N_LEAF", I, "64", "Performance and parallelism", INTERNAL, "", "Particles per FMM leaf cell"},
+    {"FMM_PLURALISM", I, "0", "Performance and parallelism", INTERNAL, "",
+     "Barnes (2026) FMM root-box pluralism: 0 = fixed lab octree; M >= 1 = average M rotated/scaled/shifted trees"},
     {"TREE_DT_MIN_N", I, "-1", "Performance and parallelism", INTERNAL, "",
      "Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, "
      "300000 with FLYBY_CM_VELOCITY)"},

@@ -37,6 +37,7 @@ extern int fmm_threshold;               // Particle count above which FMM is use
 extern int fmm_order;                   // Solid-harmonic expansion order p (1..20)
 extern double fmm_theta;                // Opening angle
 extern int fmm_n_leaf;                  // Max particles per leaf
+extern int fmm_pluralism;               // Barnes (2026) root-box pluralism count M (0: off)
 // Forward declaration for distributed particles
 struct DistributedParticles;
 

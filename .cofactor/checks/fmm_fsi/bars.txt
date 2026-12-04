@@ -1,0 +1,10 @@
+# Pass thresholds fixed before running: double-precision round-off on exact discretisation identities.
+1e-14 0 finite primal FMM force and Rantala gradient
+1e-14 (a) solid-harmonic lowering: grad_conjY == d conj(Y_n^m)/dy (AD)
+1e-14 (b) Pass-1 L_c Hessian contraction: fmm_grad_diag == (da_L2P/dy)^T a and tr(H) == 0 (AD)
+1e-13 (c) near-field spline & Newtonian kernel: kernel_g == -dw/dr/r and kernel_gk == g'(r)/r (AD)
+1e-13 (d) conservative FMM force: F_i == -d U_FMM/dx_i and curl m_i da_i/dx_j - m_j da_j/dx_i == 0 (AD)
+1e-13 (e) Rantala (2021) FSI gradient (full S): g_i == (1/m_i) d/dx_i (1/2 sum m_j |a_j|^2) (AD)
+1e-13 (f) Rantala (2021) Slow-Fast HHS-FSI gradient (S subset): g_i == (1/m_i) d W_S/dx_i (AD)
+1e-14 (g) momentum & translation invariance: sum m_i a_i == 0 and sum m_i g_i == 0
+1e-13 (h) symplectic 6N x 6N FMM-FSI map: DPhi^T J_m DPhi == J_m (AD)

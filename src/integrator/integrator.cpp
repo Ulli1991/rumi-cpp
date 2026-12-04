@@ -64,6 +64,7 @@ int fmm_threshold = 10000;
 int fmm_order = 8;
 double fmm_theta = 0.5;
 int fmm_n_leaf = 64;
+int fmm_pluralism = 0;
 
 // Global tree instance (rebuilt each top-level step)
 Octree g_octree;

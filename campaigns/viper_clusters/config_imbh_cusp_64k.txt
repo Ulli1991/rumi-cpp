@@ -50,6 +50,8 @@ PN_ORDER = 63
 R_NGB = 2.0e-3
 MSTAR_THRESHOLD = 9
 MSTAR_TIDAL_JOIN = true
+FLYBY_CM_VELOCITY = true
+TIDAL_FLOOR_ADAPT = true
 
 # ---- Stellar evolution ----
 SSE_ENABLED = true
