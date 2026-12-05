@@ -1,6 +1,6 @@
 #pragma once
 
-// Fast multipole method for the far field (DEV_NOTES.md item 7; prototype and derivations in tools/fmm).
+// Fast multipole method for the far field (DEV_NOTES.md item 7; derivations & Lean 4 proofs in fmm-fsi-lean).
 // Solid-harmonic expansions to order p about cell centres of mass, mutual-orientation M2L by rotation to the
 // z axis (O(p^3), real form), exact Newtonian far field. Near field: direct sums with the selected softening
 // kernel, which must be exactly Newtonian beyond its support (none or spline), and subsystem exclusion.
@@ -47,7 +47,7 @@ void fmm_accelerations(const Kokkos::View<double*>& x, const Kokkos::View<double
                        int sink_i0 = -1, int sink_n = -1);
 
 // Conservative FMM accelerations + exact Rantala et al. (2021) analytical FSI gradient on the same frozen tree/MAC
-// lists (docs/FMM_FSI_MATH.md Theorem 5):
+// lists (fmm-fsi-lean Theorem 5):
 //   ax, ay, az <- Pass-1 FMM accelerations on [sink_i0, sink_i0+sink_n) (or [i0, i0+n) when sink_i0 < 0)
 //   gx, gy, gz <- coeff_dt2 * (1 / m_i) d/dx_i (1/2 sum_{j in S} m_j |a_j|^2) on [sink_i0, sink_i0+sink_n)
 //   slow_count < 0 includes all n particles (flat FSI or symmetric cross). Optional pre_ax..az: external accelerations

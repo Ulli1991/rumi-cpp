@@ -608,7 +608,7 @@ void fsi_step(Particles& p, int start, int count,
     // U-tilde kick (2dt/3)
     if (fmm_mode) {
         // Conservative geometric-center FMM + Rantala et al. (2021) exact analytical FSI gradient on one frozen tree
-        // (docs/FMM_FSI_MATH.md Theorem 5): a_tilde_i = a_i + (dt^2 / 24) (1/m_i) d/dx_i (1/2 sum_j m_j |a_j|^2).
+        // (fmm-fsi-lean Theorem 5): a_tilde_i = a_i + (dt^2 / 24) (1/m_i) d/dx_i (1/2 sum_j m_j |a_j|^2).
         g_profiler.start();
         const FmmParams prm = make_fmm_params(p, G, soft2);
         fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), start, count, prm,

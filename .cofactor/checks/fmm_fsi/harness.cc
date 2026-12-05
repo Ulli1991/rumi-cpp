@@ -1160,7 +1160,7 @@ int main(int argc, char** argv) {
         rec("(g) momentum & translation invariance: sum m_i a_i == 0 and sum m_i g_i == 0",
             std::fmax(dP, std::fmax(dG1, dG2)), wtag);
 
-        // (h) Full 6N x 6N phase-space symplecticity DPhi^T J_m DPhi == J_m (Theorem 4.1 + 4.2 of docs/FMM_FSI_MATH.md)
+        // (h) Full 6N x 6N phase-space symplecticity DPhi^T J_m DPhi == J_m (Theorem 4.1 + 4.2 of fmm-fsi-lean)
         {
             const int D = 6 * N;
             const double dt = 0.02;  // physical step (< t_dyn of r~0.08 pairs): exposes Chin (2005) O(dt^5) defect ~1e-5 vs ~1e-15!

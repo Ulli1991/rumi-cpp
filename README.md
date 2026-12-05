@@ -49,7 +49,7 @@ Following LUNA's convention, **validated** means asserted by an automated CTest 
 | **Single-star evolution, natal kicks, TDEs & 7-channel energy ledger** (`sse.cpp`, `runtime_sse.cpp`, `mergers.cpp`) | Hurley+2000 + VMS winds (`sse_vms_unit`), Fryer 2012 rapid/delayed remnants & ECSN/PPISN (`natal_kicks_*`, `fryer_rapid_gap`), TDEs (`coll_tde_*`), multi-level mergers (`mergers_gpu_path`), ledger conservation (`sse_books`, `tidal_energy_books`) | **validated** (unit & ledger identities) / **regression pin** (ensembles) |
 | **HDF5 restarts & LUNA-compatible snapshots** (`src/io/restart.cpp`, `snapshot.cpp`) | Bit-identical continuation across all collisional/PN/SDAR/MPI modes (`restart_*`); Gadget/LUNA HDF5 snapshot round-trip (`snapshot_roundtrip`, `luna_reader`) | **validated** (bitwise) |
 | **Adversarial & cluster stall case register** (`docs/CASES.md` C1–C31) | 30+ real 20k–200k cluster cut-outs and adversarial 3/4-body corners replayed in CTest (`c19_*`, `c21_*`, `c24_*`, `adv_kozai_triple`, `cmtide_*`) | **regression pin** |
-| **Spherical-harmonics Fast Multipole Method (`USE_FMM`, `src/gravity/fmm.cpp`)** | Spectral $p$- & $\theta$-convergence, round-off momentum conservation, and $\mathcal{O}(\Delta t^4)$ Chin (2005) FSI scaling down to the $\epsilon_{\mathrm{FMM}}(\theta, p)$ multipole/MAC floor (`fmm_unit`, `fmm_fsi`; non-symplectic across CoM curl & tree switches — see [docs/FMM_FSI_MATH.md](docs/FMM_FSI_MATH.md)) | **experimental** |
+| **Spherical-harmonics Fast Multipole Method (`USE_FMM`, `src/gravity/fmm.cpp`)** | Spectral $p$- & $\theta$-convergence, round-off momentum conservation, and $\mathcal{O}(\Delta t^4)$ FSI / `HHS-FSI` scaling down to the $\epsilon_{\mathrm{FMM}}(\theta, p)$ multipole/MAC floor (`fmm_unit`, `fmm_fsi`, `fmm_hhs_collisional`; formal proofs & mathematical analysis in companion repo `fmm-fsi-lean`) | **experimental** |
 | **External MSTAR continuous tide (`NBODY_MSTAR_TIDE`)** | Embedded-group tide (`mstar_imbh_cusp_tide`); off by default in collisional cluster runs (see [docs/LIT_AUDIT_LARGE_N.md](docs/LIT_AUDIT_LARGE_N.md)) | **experimental** |
 
 ---
@@ -145,7 +145,7 @@ Key properties of the coupled interface (full details in [docs/LIBRARY.md](docs/
 - [docs/ENZYME.md](docs/ENZYME.md) — Enzyme LLVM-18 automatic-differentiation tests for symplecticity ($M^T J M = J$) and force/energy consistency.
 - [docs/CASES.md](docs/CASES.md) — Register of 31 cluster stall/conservation cases, root causes, fixes and ledger replay workflow (`scripts/replay_ledger.py`).
 - [docs/ADVERSARY.md](docs/ADVERSARY.md) — Automated adversarial few-body search for conservation and runtime corners.
-- [docs/PAIRWISE_SPLITTING.md](docs/PAIRWISE_SPLITTING.md), [docs/FMM_FSI_MATH.md](docs/FMM_FSI_MATH.md) & [docs/LIT_AUDIT_LARGE_N.md](docs/LIT_AUDIT_LARGE_N.md) — Architecture, 4th-order FMM/FSI mathematical analysis, and literature audit for scaling collisional $N$-body to $N = 10^6\text{–}10^7$.
+- [docs/PAIRWISE_SPLITTING.md](docs/PAIRWISE_SPLITTING.md), [docs/LIT_AUDIT_LARGE_N.md](docs/LIT_AUDIT_LARGE_N.md) & [docs/VIPER_1E8_ARCHITECTURE.md](docs/VIPER_1E8_ARCHITECTURE.md) — Architecture and literature audit for scaling collisional $N$-body to $N = 10^6\text{–}10^8$ (formal 4th-order FMM/FSI derivations & Lean 4 proofs live in companion repo `fmm-fsi-lean`).
 
 ### Method references
 

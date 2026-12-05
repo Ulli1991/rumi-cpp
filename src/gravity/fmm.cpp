@@ -1,5 +1,5 @@
-// GPU fast multipole method (Kokkos). See fmm.h; derivations, identity checks and the CPU reference in tools/fmm
-// (harmonics.h, harm_test.cpp, fmm_sph.cpp). Formulas, with Phi = sum q / |x - x_i|, phi = -G Phi:
+// GPU fast multipole method (Kokkos). See fmm.h; derivations, identity checks and Lean 4 proofs in fmm-fsi-lean.
+// Formulas, with Phi = sum q / |x - x_i|, phi = -G Phi:
 //   regular   Y_n^m(x) = r^n / (n+m)! P_n^m(cos t) e^{i m phi}   (no Condon-Shortley phase)
 //   P2M  M_n^m = sum q conj(Y_n^m(x_i - z))
 //   M2M  M_n^m(parent) += sum_{k,l} conj(Y_k^l(d)) M_{n-k}^{m-l}(child),  d = z_child - z_parent
@@ -29,7 +29,7 @@ constexpr int MORTON_BITS = 21;
 
 KOKKOS_INLINE_FUNCTION int tri(int n, int m) { return n * (n + 1) / 2 + m; }
 
-// Regular solid harmonics, m >= 0 only (recurrences of tools/fmm/harmonics.h)
+// Regular solid harmonics, m >= 0 only (Cartesian recurrences, fmm-fsi-lean/tools/fmm/harmonics.h)
 KOKKOS_INLINE_FUNCTION void reg_pos(double x, double y, double z, int p, kc* Y) {
     const double r2 = x * x + y * y + z * z;
     const kc w(x, y);
@@ -98,7 +98,7 @@ KOKKOS_INLINE_FUNCTION uint64_t spread3(uint64_t v) {   // 21 bits -> every thir
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Host: rotation matrices of the +-90 degree x rotations, in real form, sparse (tools/fmm/harmonics.h)
+// Host: rotation matrices of the +-90 degree x rotations, in real form, sparse (fmm-fsi-lean/tools/fmm/harmonics.h)
 using sc = std::complex<double>;
 inline int hidx(int n, int m) { return n * n + n + m; }
 void regular_host(const double x[3], int p, std::vector<sc>& Y) {
@@ -305,7 +305,7 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     double size = raw_span * (1.0 + 1e-9) + 1e-300;
     if (prm.geometric_centers && raw_span > 0.0) {
         // Snap root box to a coarse power-of-2 grid (~span/32) with interior padding so d(lo, size)/dx_i == 0
-        // identically for all particles, including the 6 bounding-box extrema (docs/FMM_FSI_MATH.md Theorem 3-4).
+        // identically for all particles, including the 6 bounding-box extrema (fmm-fsi-lean Theorem 3-4).
         int exp_q = 0;
         std::frexp(raw_span, &exp_q);
         const double q_box = std::ldexp(1.0, exp_q - 5);
