@@ -38,8 +38,17 @@ extern int fmm_order;                   // Solid-harmonic expansion order p (1..
 extern double fmm_theta;                // Opening angle
 extern int fmm_n_leaf;                  // Max particles per leaf
 extern int fmm_grid_rotations;          // FMM_GRID_ROTATIONS: randomized domain rotations/shifts per evaluation (0: off)
-extern int fmm_hhs_mode;                // FMM_HHS_MODE: 0 = off, 1 = depth0_slow, 2 = depth0_all
+extern int fmm_hhs_mode;                // FMM_HHS_MODE: 0 = off, 1 = depth0_slow, 2 = depth0_all, 3 = all_depths
 extern double fmm_min_far_sep;          // FMM_MIN_FAR_SEP_PC in code units (>= 0)
+extern int fmm_potential_mode;          // FMM_POTENTIAL: 0 = off, 1 = auto (N >= 100000), 2 = on (N >= FMM_THRESHOLD)
+
+// True when O(N) conservative FMM potential is active for a set of size n
+bool use_fmm_potential_for(int n);
+
+// Evaluate gravitational potential phi(i) via conservative solid-harmonic FMM for i in [sink_i0, sink_i0 + sink_n)
+// (defaults to full [start, start + count) when sink_i0 < 0). Includes all j != i (intra-subsystem pairs in exact P2P).
+void fmm_potential_range(const Particles& p, int start, int count, double G, double soft2,
+                         Kokkos::View<double*> phi, int sink_i0 = -1, int sink_n = -1);
 // Forward declaration for distributed particles
 struct DistributedParticles;
 

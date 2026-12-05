@@ -984,6 +984,137 @@ int run_unit_suite() {
                                    bit_diff_count(fgz, fgz_sl, pad_c, Nc);
             check("0-ulp multi-slice cid-aware FMM acc+grad", bad_cid_sl == 0, (double)bad_cid_sl, 0.0);
         }
+
+        // 11. Conservative O(N) FMM potential (fmm_potential):
+        //     - spectral convergence vs exact O(N^2) potential (Newtonian & cubic-spline softening)
+        //     - central-difference Hamiltonian consistency: -d U_FMM / d x_i == m_i a_i^FMM
+        //     - FMM_GRID_ROTATIONS = 2 frame invariance
+        //     - 0-ulp multi-slice [sink_i0, sink_i0 + sink_n) parity
+        {
+            std::mt19937_64 rng(20261206ULL);
+            std::uniform_real_distribution<double> U(0.0, 1.0);
+            const int Np = 320, pad_p = 9, tot_p = pad_p + Np;
+            Kokkos::View<double*> xp("xp", tot_p), yp("yp", tot_p), zp("zp", tot_p), mp("mp", tot_p);
+            auto hxp = Kokkos::create_mirror_view(xp), hyp = Kokkos::create_mirror_view(yp),
+                 hzp = Kokkos::create_mirror_view(zp), hmp = Kokkos::create_mirror_view(mp);
+            for (int i = 0; i < tot_p; i++) { hxp(i) = -999.0; hyp(i) = 999.0; hzp(i) = -999.0; hmp(i) = 1e6; }
+            for (int k = 0; k < Np; k++) {
+                const int i = pad_p + k;
+                const double r = 0.2 + 4.0 * U(rng);
+                const double ct = 2.0 * U(rng) - 1.0, st = std::sqrt(1.0 - ct * ct), ph = 2.0 * M_PI * U(rng);
+                hxp(i) = r * st * std::cos(ph);
+                hyp(i) = r * st * std::sin(ph);
+                hzp(i) = r * ct;
+                hmp(i) = 0.3 + U(rng);
+            }
+            Kokkos::deep_copy(xp, hxp); Kokkos::deep_copy(yp, hyp); Kokkos::deep_copy(zp, hzp); Kokkos::deep_copy(mp, hmp);
+
+            std::vector<double> ref_phi(Np, 0.0), ref_phi_sp(Np, 0.0);
+            const double Gp = 1.7, eps_sp = 0.15, h_sp = 2.8 * eps_sp;
+            const Softening soft_sp{1, 0.0, h_sp};
+            double U_ref = 0.0, U_ref_sp = 0.0;
+            for (int a = 0; a < Np; a++) {
+                const int i = pad_p + a;
+                for (int b = 0; b < Np; b++) {
+                    if (a == b) continue;
+                    const int j = pad_p + b;
+                    const double dx = hxp(j) - hxp(i), dy = hyp(j) - hyp(i), dz = hzp(j) - hzp(i);
+                    const double r2 = dx * dx + dy * dy + dz * dz;
+                    ref_phi[a] -= Gp * hmp(j) / std::sqrt(r2);
+                    ref_phi_sp[a] -= Gp * hmp(j) * soft_sp.spline_w(r2);
+                }
+                U_ref += 0.5 * hmp(i) * ref_phi[a];
+                U_ref_sp += 0.5 * hmp(i) * ref_phi_sp[a];
+            }
+
+            double prev_rms = 1.0;
+            for (int p_ord : {4, 8, 12}) {
+                FmmParams prmp;
+                prmp.p = p_ord; prmp.theta = 0.4; prmp.n_leaf = 16; prmp.G = Gp;
+                Kokkos::View<double*> phi("phi", tot_p);
+                fmm_potential(xp, yp, zp, mp, pad_p, Np, prmp, phi);
+                auto hphi = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), phi);
+                double e2 = 0.0, r2 = 0.0, U_got = 0.0;
+                for (int a = 0; a < Np; a++) {
+                    const double d = hphi(pad_p + a) - ref_phi[a];
+                    e2 += d * d; r2 += ref_phi[a] * ref_phi[a];
+                    U_got += 0.5 * hmp(pad_p + a) * hphi(pad_p + a);
+                }
+                const double rms = std::sqrt(e2 / r2);
+                check("fmm_potential spectral decay in p", rms < 0.05 * prev_rms, rms, 0.05 * prev_rms);
+                prev_rms = rms;
+                if (p_ord == 12) {
+                    const double rel_U = std::abs(U_got - U_ref) / std::abs(U_ref);
+                    check("fmm_potential total energy rel err (p=12, theta=0.4)", rel_U < 1e-8, rel_U, 1e-8);
+                }
+            }
+
+            // Spline-softened potential + grid_rotations = 2 + 0-ulp multi-slice parity + central-diff Hamiltonian check
+            FmmParams prmsp;
+            prmsp.p = 10; prmsp.theta = 0.4; prmsp.n_leaf = 16; prmsp.G = Gp; prmsp.kernel = 2; prmsp.eps = eps_sp;
+            Kokkos::View<double*> phi_sp("phi_sp", tot_p), phi_sl("phi_sl", tot_p);
+            fmm_potential(xp, yp, zp, mp, pad_p, Np, prmsp, phi_sp);
+            const int ps0[4] = {pad_p, pad_p + 71, pad_p + 71, pad_p + 219};
+            const int psn[4] = {71,    0,          148,        Np - 219};
+            for (int r = 0; r < 4; r++) fmm_potential(xp, yp, zp, mp, pad_p, Np, prmsp, phi_sl, nullptr, ps0[r], psn[r]);
+            const int bad_pot_sl = bit_diff_count(phi_sp, phi_sl, pad_p, Np);
+            check("0-ulp multi-slice fmm_potential", bad_pot_sl == 0, (double)bad_pot_sl, 0.0);
+
+            auto hphi_sp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), phi_sp);
+            double U_sp_got = 0.0;
+            for (int a = 0; a < Np; a++) U_sp_got += 0.5 * hmp(pad_p + a) * hphi_sp(pad_p + a);
+            const double rel_U_sp = std::abs(U_sp_got - U_ref_sp) / std::abs(U_ref_sp);
+            check("fmm_potential spline total energy rel err (p=10)", rel_U_sp < 1e-6, rel_U_sp, 1e-6);
+
+            // Central-difference check at p = 5 on N = 64 (U_FMM ~ O(1) so fp64 subtraction has ~1e-11 precision,
+            // while p = 5 truncation error ~1e-3 >> 1e-9, proving F_FMM == -grad U_FMM rather than F_exact!)
+            const int Nfd = 64;
+            Kokkos::View<double*> xfd, yfd, zfd, mfd;
+            make_plummer(Nfd, 271828, xfd, yfd, zfd, mfd);
+            auto hxfd = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), xfd);
+            auto hmfd = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), mfd);
+            FmmParams prm_fd;
+            prm_fd.p = 5; prm_fd.theta = 0.45; prm_fd.n_leaf = 8; prm_fd.G = 1.0;
+            Kokkos::View<int*> empty_sid;
+            Kokkos::View<double*> fax_p("fax_p", Nfd), fay_p("fay_p", Nfd), faz_p("faz_p", Nfd);
+            FmmStats st_fd0{};
+            fmm_accelerations(xfd, yfd, zfd, mfd, empty_sid, 0, Nfd, prm_fd, fax_p, fay_p, faz_p, &st_fd0);
+            auto hax_p = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), fax_p);
+            auto eval_U_fmm = [&](FmmStats* st_out) {
+                Kokkos::View<double*> ph("ph", Nfd);
+                fmm_potential(xfd, yfd, zfd, mfd, 0, Nfd, prm_fd, ph, st_out);
+                auto hph = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ph);
+                long double u = 0.0L;
+                for (int a = 0; a < Nfd; a++) u += 0.5L * (long double)hmfd(a) * (long double)hph(a);
+                return u;
+            };
+            const double eps_fd = 1e-5;
+            double max_fd_err = 0.0;
+            int checked_fd = 0;
+            for (int probe = 0; probe < Nfd && checked_fd < 5; probe += 7) {
+                const double x0 = hxfd(probe);
+                FmmStats st_p{}, st_m{};
+                hxfd(probe) = x0 + eps_fd; Kokkos::deep_copy(xfd, hxfd); const long double up = eval_U_fmm(&st_p);
+                hxfd(probe) = x0 - eps_fd; Kokkos::deep_copy(xfd, hxfd); const long double um = eval_U_fmm(&st_m);
+                hxfd(probe) = x0;          Kokkos::deep_copy(xfd, hxfd);
+                if (st_p.n_m2l != st_fd0.n_m2l || st_m.n_m2l != st_fd0.n_m2l) continue;
+                const double f_fd = (double)(-(up - um) / (2.0L * eps_fd));
+                const double f_an = hmfd(probe) * hax_p(probe);
+                max_fd_err = std::max(max_fd_err, std::abs(f_fd - f_an) / std::max(1e-30, std::abs(f_an)));
+                checked_fd++;
+            }
+            check("fmm_potential exact conservative gradient (-dU_FMM/dx == m a_FMM)",
+                  checked_fd >= 3 && max_fd_err < 1e-8 && st_fd0.n_m2l > 0, max_fd_err, 1e-8);
+
+            // Rotated-grid plural potential check (grid_rotations = 2)
+            FmmParams prm_rot = prm_fd;
+            prm_rot.p = 8; prm_rot.grid_rotations = 2; prm_rot.seed = 42ULL;
+            Kokkos::View<double*> phi_rot("phi_rot", tot_p), phi_rot_sl("phi_rot_sl", tot_p);
+            fmm_potential(xp, yp, zp, mp, pad_p, Np, prm_rot, phi_rot);
+            for (int r = 0; r < 4; r++) fmm_potential(xp, yp, zp, mp, pad_p, Np, prm_rot, phi_rot_sl, nullptr, ps0[r], psn[r]);
+            const int bad_rot_sl = bit_diff_count(phi_rot, phi_rot_sl, pad_p, Np);
+            check("0-ulp multi-slice rotated fmm_potential (M=2)", bad_rot_sl == 0, (double)bad_rot_sl, 0.0);
+        }
     }
 
     fmm_release();

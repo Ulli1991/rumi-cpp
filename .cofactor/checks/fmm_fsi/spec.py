@@ -13,14 +13,14 @@ def spec(X, B):
     )
     X.block(
         "ext_harmonics.h",
-        "src/gravity/fmm.cpp",
+        "src/gravity/fmm_harmonics.h",
         "constexpr int PMAX = 20;",
         "KOKKOS_INLINE_FUNCTION uint64_t spread3",
         include_stop=False,
     )
     X.block(
         "ext_rot_host.h",
-        "src/gravity/fmm.cpp",
+        "src/gravity/fmm_harmonics.h",
         "using sc = std::complex<double>;",
         "struct DevCSR {",
         include_stop=False,
@@ -52,10 +52,17 @@ def spec(X, B):
         suffix="}\n",
     )
     X.block(
+        "ext_l2p_pot.inc",
+        "src/gravity/fmm.cpp",
+        "// Pass-1 L2P solid-harmonic potential contraction",
+        "// end_ext_l2p_pot",
+        include_stop=False,
+    )
+    X.block(
         "ext_l2p_body.inc",
         "src/gravity/fmm.cpp",
         "// Pass-1 L2P solid-harmonic gradient contraction",
-        "const int i = i0 + perm(k);",
+        "// end_ext_l2p_body",
         include_stop=False,
     )
     X.block(
@@ -68,11 +75,11 @@ def spec(X, B):
     )
     X.block(
         "ext_grad_p2p.inc",
-        "src/gravity/fmm.cpp",
+        "src/gravity/fmm_p2p.h",
         "const bool w = (j != i)",
         "bz += mj * (g * daz + kv * rda * dz);",
         include_stop=True,
-        start_after='Kokkos::parallel_for("fmm_grad_p2p"',
+        start_after="// fmm_grad_p2p_pair_body",
     )
     X.block(
         "ext_dip_p2m.inc",

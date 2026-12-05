@@ -80,6 +80,9 @@ void cross_acceleration_and_gradient_global_tree(Particles& p,
 // FMM self & bipartite cross wrappers (src/integrator/fsi_step.cpp)
 void fmm_self_acceleration_range(Particles& p, int start, int count, double G, double soft2);
 void fmm_self_acceleration_distributed(DistributedParticles& dp, int start, int count, double G, double soft2);
+void fmm_self_acceleration_and_grad_mag(Particles& p, int start, int count, double G, double soft2);
+void fmm_self_acceleration_and_grad_mag_distributed(DistributedParticles& dp, int start, int count,
+                                                    double G, double soft2);
 void fmm_self_acceleration_and_gradient_distributed(DistributedParticles& dp, int start, int count,
                                                     double G, double soft2, double dt);
 void fmm_cross_acceleration(Particles& p, int slow_start, int slow_count, int fast_count, double G, double soft2);

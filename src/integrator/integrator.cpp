@@ -67,6 +67,13 @@ int fmm_n_leaf = 64;
 int fmm_grid_rotations = 0;
 int fmm_hhs_mode = 0;
 double fmm_min_far_sep = 0.0;
+int fmm_potential_mode = 1;   // 0 = off, 1 = auto (N >= 100000), 2 = on (N >= FMM_THRESHOLD)
+
+bool use_fmm_potential_for(int n) {
+    if (!use_fmm || fmm_potential_mode <= 0) return false;
+    const int min_n = (fmm_potential_mode >= 2) ? std::max(1, fmm_threshold) : std::max(100000, fmm_threshold);
+    return n >= min_n;
+}
 
 // Global tree instance (rebuilt each top-level step)
 Octree g_octree;
@@ -718,6 +725,7 @@ int hhs_fsi_recursive_impl(
 #endif
         // Step 2: Timestep computation (with subsystem exclusion active)
         g_profiler.start();
+        bool fmm_fresh_done = false;
         if (global_tree_available && tree_eligible) {
             g_octree.update_subsets(p, start, count);
             tree_global_self_acceleration_and_timestep(p, g_octree, 0, G, soft2, eta);
@@ -739,9 +747,18 @@ int hhs_fsi_recursive_impl(
             forces_valid = true;
             tree_built_for_subset = true;
         } else if (fmm_depth_ok && count >= fmm_threshold) {
+            bool want_fmm_fresh = false;
+#ifdef ENABLE_COLLISIONAL
+            want_fmm_fresh = (depth == 0 && p.collisional && g_collisional.grad_fresh && g_collisional.eta_grad > 0.0);
+#endif
             if (use_mpi) {
                 if (compute_timestep_min_only_distributed(*dp, start, count, G, soft2, eta)) {
-                    fmm_self_acceleration_distributed(*dp, start, count, G, soft2);
+                    if (want_fmm_fresh) {
+                        fmm_self_acceleration_and_grad_mag_distributed(*dp, start, count, G, soft2);
+                        fmm_fresh_done = true;
+                    } else {
+                        fmm_self_acceleration_distributed(*dp, start, count, G, soft2);
+                    }
                     forces_valid = can_reuse_slow_forces(p);
                 } else {
                     p.pack_pos_range(start, count);
@@ -749,7 +766,12 @@ int hhs_fsi_recursive_impl(
                     compute_timestep_distributed(*dp, start, count, G, soft2, eta);
                 }
             } else if (compute_timestep_min_only(p, start, count, G, soft2, eta)) {
-                fmm_self_acceleration_range(p, start, count, G, soft2);
+                if (want_fmm_fresh) {
+                    fmm_self_acceleration_and_grad_mag(p, start, count, G, soft2);
+                    fmm_fresh_done = true;
+                } else {
+                    fmm_self_acceleration_range(p, start, count, G, soft2);
+                }
                 forces_valid = can_reuse_slow_forces(p);
             } else {
                 compute_timestep_subset(p, start, count, G, soft2, eta);
@@ -769,8 +791,12 @@ int hhs_fsi_recursive_impl(
             // every particle, the sum over all j != i of Rantala et al. 2023); deeper levels inherit the step through the level-0
             // clamp (sec. 3.4.1). Off: grad_mag as the last gradient kick left it (partial: self or slow-fast)
             const bool fresh = g_collisional.grad_fresh && g_collisional.eta_grad > 0.0;
-            if (fresh && depth == 0) {
-                if (use_mpi) {
+            if (fresh && depth == 0 && !fmm_fresh_done) {
+                if (fmm_depth_ok && count >= fmm_threshold) {
+                    if (use_mpi) fmm_self_acceleration_and_grad_mag_distributed(*dp, start, count, G, soft2);
+                    else         fmm_self_acceleration_and_grad_mag(p, start, count, G, soft2);
+                    forces_valid = can_reuse_slow_forces(p);
+                } else if (use_mpi) {
                     int s0 = start, sc = count;
                     dp->get_force_slice(start, count, s0, sc);
                     n2_detail::SinkSetScope n2_set_gm(count);

@@ -85,6 +85,15 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     }
     const double fmm_sep_pc = cfg.get_double("FMM_MIN_FAR_SEP_PC");
     fmm_min_far_sep = fmm_sep_pc >= 0.0 ? (fmm_sep_pc * g_units.pc_in_code) : 0.0;
+    const std::string fmm_pot_str = cfg.get_str("FMM_POTENTIAL");
+    if (fmm_pot_str == "off") fmm_potential_mode = 0;
+    else if (fmm_pot_str == "auto") fmm_potential_mode = 1;
+    else if (fmm_pot_str == "on") fmm_potential_mode = 2;
+    else {
+        if (MPIComm::rank() == 0)
+            std::fprintf(stderr, "ERROR: unknown FMM_POTENTIAL '%s' (expected off|auto|on)\n", fmm_pot_str.c_str());
+        return 1;
+    }
     if (use_fmm) {
         if (use_tree) {
             if (MPIComm::rank() == 0)

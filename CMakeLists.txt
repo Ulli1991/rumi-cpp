@@ -30,6 +30,7 @@ add_executable(rumi_exe
     ${SRC_DIR}/core/params.cpp
     ${SRC_DIR}/core/run_setup.cpp
     ${SRC_DIR}/core/mpi_comm.cpp
+    ${SRC_DIR}/core/domain_particles.cpp
     ${SRC_DIR}/gravity/forces.cpp
     ${SRC_DIR}/gravity/tidal_field.cpp
     ${SRC_DIR}/gravity/tree.cpp
@@ -227,6 +228,29 @@ add_executable(tree-forces-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/tree_forces_te
 target_include_directories(tree-forces-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity ${SRC_DIR}/integrator)
 target_link_libraries(tree-forces-test Kokkos::kokkos)
 target_compile_features(tree-forces-test PRIVATE cxx_std_20)
+
+# Phase 2 spatial DomainParticles + striped HDF5 hyperslab I/O test (tests/domain_particles_test.cpp)
+set(_dom_test_src ${CMAKE_CURRENT_SOURCE_DIR}/tests/domain_particles_test.cpp
+                  ${SRC_DIR}/core/domain_particles.cpp ${SRC_DIR}/core/particles.cpp ${SRC_DIR}/core/mpi_comm.cpp)
+if(USE_HDF5 AND HDF5_FOUND)
+    list(APPEND _dom_test_src ${SRC_DIR}/io/h5_util.cpp)
+endif()
+add_executable(domain-particles-test ${_dom_test_src})
+target_include_directories(domain-particles-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/io)
+target_link_libraries(domain-particles-test Kokkos::kokkos)
+target_compile_features(domain-particles-test PRIVATE cxx_std_20)
+if(ENABLE_COLLISIONAL)
+    target_compile_definitions(domain-particles-test PRIVATE ENABLE_COLLISIONAL)
+endif()
+if(USE_MPI AND MPI_FOUND)
+    target_compile_definitions(domain-particles-test PRIVATE USE_MPI)
+    target_link_libraries(domain-particles-test MPI::MPI_CXX)
+endif()
+if(USE_HDF5 AND HDF5_FOUND)
+    target_include_directories(domain-particles-test PRIVATE ${HDF5_INCLUDE_DIRS})
+    target_link_libraries(domain-particles-test ${HDF5_C_LIBRARIES})
+    target_compile_definitions(domain-particles-test PRIVATE USE_HDF5 ${HDF5_DEFINITIONS})
+endif()
 target_compile_features(rumi_exe PRIVATE cxx_std_20)
 
 # Build type: Release (default), RelWithDebInfo, Debug
@@ -382,6 +406,12 @@ add_test(NAME fmm_unit COMMAND fmm-test)
 set_tests_properties(fmm_unit PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
 add_test(NAME barnes_hut_tree_unit COMMAND tree-forces-test)
 set_tests_properties(barnes_hut_tree_unit PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+add_test(NAME domain_particles_unit COMMAND domain-particles-test)
+set_tests_properties(domain_particles_unit PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+if(USE_MPI AND MPI_FOUND)
+    add_test(NAME domain_particles_mpi COMMAND ${MPIEXEC_EXECUTABLE} -n 4 --oversubscribe $<TARGET_FILE:domain-particles-test>)
+    set_tests_properties(domain_particles_mpi PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+endif()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 # Parameter table (src/core/params.cpp) against docs/CONFIG.md, config.txt, the cfg.get_* reads and the NBODY_* getenvs
 add_test(NAME config_table COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/scripts/gen_config_md.py --check)
@@ -404,7 +434,7 @@ set(_COLLISIONAL_CASES
     triple_stability ic_mass_size_rh ic_binary_com_virial ic_r_break
     secular_drift_e0 secular_drift_e1e-8
     kepler2_norb05 kepler2_norb2 kepler2_hyperbolic kepler2_contact
-    fmm_hhs_collisional profile_accounting)
+    fmm_hhs_collisional fmm_potential_and_preset profile_accounting)
 set(_ACTIVE_CASES ${_COLLISIONLESS_CASES})
 if(ENABLE_COLLISIONAL)
     list(APPEND _ACTIVE_CASES ${_COLLISIONAL_CASES})
@@ -453,7 +483,7 @@ if(ENABLE_MSTAR)
     endforeach()
 endif()
 if(USE_MPI)
-    foreach(case spin_mpi2 mergers_mpi2 mpi_1v2 rankcount_binaries rankcount_mergers rankcount_triples rankcount_natal_kicks rankcount_fmm_hhs rankcount_fmm_hhs_all rankcount_fmm_hhs_all_depths rankcount_hhs_cc)
+    foreach(case spin_mpi2 mergers_mpi2 mpi_1v2 rankcount_binaries rankcount_mergers rankcount_triples rankcount_natal_kicks rankcount_fmm_hhs rankcount_fmm_hhs_all rankcount_fmm_hhs_all_depths rankcount_fmm_potential rankcount_hhs_cc)
         add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
                  $<TARGET_FILE:rumi_exe> ${case})
         set_tests_properties(${case} PROPERTIES

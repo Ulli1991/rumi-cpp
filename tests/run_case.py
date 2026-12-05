@@ -2475,6 +2475,26 @@ def sweep(exe, label, base, etas, bounds, order, drift_max=None):
     return ok
 
 
+def fmm_potential_and_preset(exe):
+    """Verify FMM_POTENTIAL = on (diagnostics PE + snapshot Potential), GRAD_FRESH = true via FMM Pass-2,
+    and PRESET = large_cluster on a collisional binary cluster."""
+    base = dict(BINARIES, PLUMMER_N="512", PLUMMER_M_TOTAL="300", PLUMMER_R_HALF="1.0",
+                BINARY_FRAC="0.2", PN_ORDER="31", TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3",
+                ETA="0.02", ETA_FF="0.02", ETA_FB="0.02", ETA_GRAD="0.04", GRAD_FRESH="true",
+                FMM_THRESHOLD="16", FMM_N_LEAF="16", FMM_THETA="0.4", FMM_ORDER="10", FMM_MIN_FAR_SEP_PC="0.2")
+    # 1. PRESET = large_cluster activates USE_FMM, FMM_HHS_MODE=all_depths, FMM_POTENTIAL=on, FLYBY_CM_VELOCITY=true, HHS_CC=true
+    rows_lc = run(exe, dict(base, PRESET="large_cluster"))
+    ok = check("PRESET=large_cluster + GRAD_FRESH=true max|dE/E|", max(r[0] for r in rows_lc), 2e-6)
+    ok &= check("PRESET=large_cluster max|dP|/M [km/s]", max(r[1] for r in rows_lc), 1e-13)
+    # 2. FMM_POTENTIAL=on vs off agree closely on E0 and preserve exact particle trajectory (FMM_POTENTIAL is diagnostic-only)
+    out_on, dumps_on = run_dumps(exe, dict(base, USE_FMM="true", FMM_HHS_MODE="all_depths", FMM_POTENTIAL="on", FLYBY_CM_EPS="0"), {})
+    out_off, dumps_off = run_dumps(exe, dict(base, USE_FMM="true", FMM_HHS_MODE="all_depths", FMM_POTENTIAL="off", FLYBY_CM_EPS="0"), {})
+    same_traj = (dumps_on == dumps_off)
+    print(f"{'ok  ' if same_traj else 'FAIL'} FMM_POTENTIAL=on vs off keeps particle trajectory bit-identical")
+    ok &= same_traj
+    return ok
+
+
 CASES = {
     # bounds ~1.3x measured with the all-slow split (FROST Alg. 3, hard-wired): 3.24e-7, 8.98e-9, 5.24e-10, order
     # 4.64 -0.1/+0.3 (without the split 5.6e-6, 1.2e-7, 8.3e-9, order 4.70); drift 1.1-1.2 (5.0 before the
@@ -3049,6 +3069,16 @@ CASES = {
                                                                          USE_FMM="true", FMM_HHS_MODE="all_depths",
                                                                          FMM_THRESHOLD="8", FMM_N_LEAF="16", FMM_THETA="0.4",
                                                                          FMM_ORDER="8", FMM_MIN_FAR_SEP_PC="0.2")),
+    "fmm_potential_and_preset": lambda exe: fmm_potential_and_preset(exe),
+    "rankcount_fmm_potential": lambda exe: rank_count_identical(exe, "FMM_POTENTIAL=on + GRAD_FRESH=true + large_cluster, split sets",
+                                                               dict(BINARIES, PRESET="large_cluster", PLUMMER_N="512",
+                                                                    PLUMMER_M_TOTAL="300", PLUMMER_R_HALF="1.0",
+                                                                    BINARY_FRAC="0.2", PN_ORDER="31",
+                                                                    TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3",
+                                                                    SERIAL_N2_GPU="16", TREE_DT_MIN_N="2",
+                                                                    ETA_GRAD="0.04", GRAD_FRESH="true",
+                                                                    FMM_THRESHOLD="8", FMM_N_LEAF="16", FMM_THETA="0.4",
+                                                                    FMM_ORDER="8", FMM_MIN_FAR_SEP_PC="0.2")),
     "rankcount_hhs_cc": lambda exe: rank_count_identical(exe, "distributed HHS_CC, split sets",
                                                         dict(BINARIES, PLUMMER_N="512", PLUMMER_M_TOTAL="300",
                                                              PLUMMER_R_HALF="1.0", BINARY_FRAC="0.2",

@@ -99,9 +99,96 @@ size_t read(hid_t loc, const std::string& name, std::vector<T>& v) {
     return rank > 0 ? (size_t)dims[0] : 1;
 }
 
+size_t dataset_rows(hid_t loc, const std::string& name, size_t* ncol_out) {
+    Handle ds(H5Dopen2(loc, name.c_str(), H5P_DEFAULT), H5Dclose);
+    if (ds < 0) fail("missing dataset " + name);
+    Handle space(H5Dget_space(ds), H5Sclose);
+    int rank = H5Sget_simple_extent_ndims(space);
+    hsize_t dims[8] = {0};
+    if (rank < 0 || rank > 8) fail("bad rank of " + name);
+    H5Sget_simple_extent_dims(space, dims, nullptr);
+    if (ncol_out) {
+        size_t nc = 1;
+        for (int k = 1; k < rank; k++) nc *= (size_t)dims[k];
+        *ncol_out = (rank > 1) ? nc : 0;
+    }
+    return rank > 0 ? (size_t)dims[0] : 1;
+}
+
+template <class T>
+size_t read_hyperslab(hid_t loc, const std::string& name, size_t row_offset, size_t row_count,
+                      std::vector<T>& v, hid_t dxpl) {
+    Handle ds(H5Dopen2(loc, name.c_str(), H5P_DEFAULT), H5Dclose);
+    if (ds < 0) fail("missing dataset " + name);
+    Handle fspace(H5Dget_space(ds), H5Sclose);
+    int rank = H5Sget_simple_extent_ndims(fspace);
+    hsize_t dims[8] = {0};
+    if (rank < 1 || rank > 8) fail("bad rank of " + name);
+    H5Sget_simple_extent_dims(fspace, dims, nullptr);
+    if (row_offset + row_count > (size_t)dims[0]) fail("hyperslab out of bounds for " + name);
+    size_t row_elems = 1;
+    hsize_t start[8] = {0}, count[8] = {0};
+    start[0] = (hsize_t)row_offset;
+    count[0] = (hsize_t)row_count;
+    for (int k = 1; k < rank; k++) {
+        start[k] = 0;
+        count[k] = dims[k];
+        row_elems *= (size_t)dims[k];
+    }
+    v.resize(row_count * row_elems);
+    if (row_count == 0) {
+        H5Sselect_none(fspace);
+        Handle mspace(H5Screate(H5S_NULL), H5Sclose);
+        if (dxpl != H5P_DEFAULT && H5Dread(ds, mem_type<T>(), mspace, fspace, dxpl, nullptr) < 0)
+            fail("cannot collective-read empty hyperslab of " + name);
+        return (size_t)dims[0];
+    }
+    if (H5Sselect_hyperslab(fspace, H5S_SELECT_SET, start, nullptr, count, nullptr) < 0)
+        fail("cannot select hyperslab of " + name);
+    Handle mspace(H5Screate_simple(rank, count, nullptr), H5Sclose);
+    if (H5Dread(ds, mem_type<T>(), mspace, fspace, dxpl, v.data()) < 0)
+        fail("cannot read hyperslab of " + name);
+    return (size_t)dims[0];
+}
+
+template <class T>
+void create_dataset(hid_t loc, const std::string& name, size_t total_rows, size_t ncol) {
+    hsize_t dims[2] = {(hsize_t)total_rows, (hsize_t)ncol};
+    Handle space(H5Screate_simple(ncol ? 2 : 1, dims, nullptr), H5Sclose);
+    if (space < 0) fail("dataspace of " + name);
+    Handle ds(H5Dcreate2(loc, name.c_str(), file_type<T>(), space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), H5Dclose);
+    if (ds < 0) fail("cannot create dataset " + name);
+}
+
+template <class T>
+void write_hyperslab(hid_t loc, const std::string& name, size_t row_offset, size_t row_count,
+                     const T* data, size_t ncol, hid_t dxpl) {
+    Handle ds(H5Dopen2(loc, name.c_str(), H5P_DEFAULT), H5Dclose);
+    if (ds < 0) fail("missing dataset " + name);
+    Handle fspace(H5Dget_space(ds), H5Sclose);
+    const int rank = ncol ? 2 : 1;
+    hsize_t start[2] = {(hsize_t)row_offset, 0};
+    hsize_t count[2] = {(hsize_t)row_count, (hsize_t)(ncol ? ncol : 1)};
+    if (row_count == 0) {
+        H5Sselect_none(fspace);
+        Handle mspace(H5Screate(H5S_NULL), H5Sclose);
+        if (dxpl != H5P_DEFAULT && H5Dwrite(ds, mem_type<T>(), mspace, fspace, dxpl, nullptr) < 0)
+            fail("cannot collective-write empty hyperslab of " + name);
+        return;
+    }
+    if (H5Sselect_hyperslab(fspace, H5S_SELECT_SET, start, nullptr, count, nullptr) < 0)
+        fail("cannot select write hyperslab of " + name);
+    Handle mspace(H5Screate_simple(rank, count, nullptr), H5Sclose);
+    if (H5Dwrite(ds, mem_type<T>(), mspace, fspace, dxpl, data) < 0)
+        fail("cannot write hyperslab of " + name);
+}
+
 #define H5_INSTANTIATE(T) \
     template void write<T>(hid_t, const std::string&, const T*, size_t, size_t); \
-    template size_t read<T>(hid_t, const std::string&, std::vector<T>&);
+    template size_t read<T>(hid_t, const std::string&, std::vector<T>&); \
+    template size_t read_hyperslab<T>(hid_t, const std::string&, size_t, size_t, std::vector<T>&, hid_t); \
+    template void create_dataset<T>(hid_t, const std::string&, size_t, size_t); \
+    template void write_hyperslab<T>(hid_t, const std::string&, size_t, size_t, const T*, size_t, hid_t);
 H5_INSTANTIATE(double)
 H5_INSTANTIATE(int)
 H5_INSTANTIATE(int64_t)

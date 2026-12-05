@@ -378,11 +378,8 @@ static void eval_pass1_and_pot(const double* x, const TreeFixture& F, double* ou
         out_a[3 * k + 0] += G * fx.real();
         out_a[3 * k + 1] += G * fy.real();
         out_a[3 * k + 2] += G * fz.real();
-        double phi_far = 0.0;
-        for (int kk = 0; kk <= p; kk++)
-            for (int l = -kk; l <= kk; l++)
-                phi_far += (getR(Lc, kk, l) * Kokkos::conj(getY(Y, kk, l))).real();
-        U_tot += -0.5 * G * sm(k) * phi_far;
+#include "ext_l2p_pot.inc"
+        U_tot += -0.5 * G * sm(k) * pot;
     }
     if (out_U) *out_U = U_tot;
     if (saved_cz) *saved_cz = cz_buf;
@@ -428,9 +425,10 @@ static void eval_pass2_grad(const double* x, const TreeFixture& F, int slow_coun
         for (int i = F.cbeg[c]; i < F.cend[c]; i++) {
             const double xi = sx(i), yi = sy(i), zi = sz(i);
             const double wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
-            const int si = ssid(i), gi = 0;
-            const bool cross_mode = false;
-            IntVec1D sgrp{F.sid.data()};   // unused when cross_mode == false
+            const int si = ssid(i), ci = -1, gi = 0;
+            const bool cross_mode = false, is_spline = (ktype == 2 && h > 0.0);
+            const double h2 = h * h;
+            IntVec1D sgrp{F.sid.data()}, scid{F.sid.data()};   // unused when cross_mode == false && ci < 0
             double bx = 0.0, by = 0.0, bz = 0.0;
             for (int j = F.cbeg[sc]; j < F.cend[sc]; j++) {
 #include "ext_grad_p2p.inc"
@@ -740,15 +738,12 @@ static void eval_pass1_and_pot(const Dual* x, const TreeFixture& F, Dual* out_a,
         const Dual* Lc = &L(c, 0);
 #define double Dual
 #include "ext_l2p_body.inc"
+#include "ext_l2p_pot.inc"
 #undef double
         out_a[3 * k + 0] += G * fx.real();
         out_a[3 * k + 1] += G * fy.real();
         out_a[3 * k + 2] += G * fz.real();
-        Dual phi_far = 0.0;
-        for (int kk = 0; kk <= p; kk++)
-            for (int l = -kk; l <= kk; l++)
-                phi_far += (getR(Lc, kk, l) * Kokkos::conj(getY(Y, kk, l))).real();
-        U_tot += Dual(-0.5) * G * sm(k) * phi_far;
+        U_tot += Dual(-0.5) * G * sm(k) * pot;
     }
     if (out_U) *out_U = U_tot;
 }
@@ -831,9 +826,10 @@ static void eval_pass2_grad_ad(const Dual* x, const TreeFixture& F, int slow_cou
     for (auto [c, sc] : F.near_pairs)
         for (int i = F.cbeg[c]; i < F.cend[c]; i++) {
             const Dual xi = sx(i), yi = sy(i), zi = sz(i), wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
-            const int si = ssid(i), gi = 0;
-            const bool cross_mode = false;
-            IntVec1D sgrp{F.sid.data()};   // unused when cross_mode == false
+            const int si = ssid(i), ci = -1, gi = 0;
+            const bool cross_mode = false, is_spline = (ktype == 2 && h > Dual(0.0));
+            const Dual h2 = h * h;
+            IntVec1D sgrp{F.sid.data()}, scid{F.sid.data()};   // unused when cross_mode == false && ci < 0
             Dual bx = 0.0, by = 0.0, bz = 0.0;
             for (int j = F.cbeg[sc]; j < F.cend[sc]; j++) {
 #define double Dual

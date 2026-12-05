@@ -51,6 +51,19 @@ void write(hid_t loc, const std::string& name, const std::vector<T>& v, size_t n
 template <class T>
 size_t read(hid_t loc, const std::string& name, std::vector<T>& v);
 
+// Query dataset row count (dim 0) and optional column count (dim 1, or 0 if 1-D) without reading data
+size_t dataset_rows(hid_t loc, const std::string& name, size_t* ncol_out = nullptr);
+
+// Striped hyperslab I/O on [row_offset, row_offset + row_count) (1-D or 2-D row-major datasets; O(row_count) RAM)
+template <class T>
+size_t read_hyperslab(hid_t loc, const std::string& name, size_t row_offset, size_t row_count,
+                      std::vector<T>& v, hid_t dxpl = H5P_DEFAULT);
+template <class T>
+void create_dataset(hid_t loc, const std::string& name, size_t total_rows, size_t ncol = 0);
+template <class T>
+void write_hyperslab(hid_t loc, const std::string& name, size_t row_offset, size_t row_count,
+                     const T* data, size_t ncol = 0, hid_t dxpl = H5P_DEFAULT);
+
 void attr(hid_t loc, const std::string& name, double v);
 void attr(hid_t loc, const std::string& name, int v);
 void attr(hid_t loc, const std::string& name, long long v);

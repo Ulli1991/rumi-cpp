@@ -66,4 +66,13 @@ void fmm_accelerations_and_gradient(
     int sink_i0 = -1, int sink_n = -1,
     const std::function<void()>& sync_pass1_acc = {});
 
+// Conservative FMM gravitational potential phi(i) = -G sum_{j != i} m_j w(|x_i - x_j|) on [sink_i0, sink_i0+sink_n)
+// (or [i0, i0+n) when sink_i0 < 0). Near-field pairs (including all pairs within min_far_sep and all binaries/subsystems)
+// use exact fp64 (-G m_j / r_ij or -G m_j spline_w(r_ij^2)); far-field cells use the degree-p solid-harmonic local
+// expansion L_k^l conj(Y_k^l(y_i)), which is the exact scalar potential of fmm_accelerations when geometric_centers=true.
+void fmm_potential(const Kokkos::View<double*>& x, const Kokkos::View<double*>& y, const Kokkos::View<double*>& z,
+                   const Kokkos::View<double*>& m, int i0, int n, const FmmParams& prm,
+                   Kokkos::View<double*> phi, FmmStats* stats = nullptr,
+                   int sink_i0 = -1, int sink_n = -1);
+
 void fmm_release();   // before Kokkos::finalize

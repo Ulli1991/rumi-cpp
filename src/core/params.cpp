@@ -24,8 +24,8 @@ const std::vector<ParamSpec> kParams = {
     {"TOTAL_TIME_MYR", D, "0.23", "Run", USER, "", "End time (Myr)"},
     {"DT_MAX_MYR", D, "1.6e-3", "Run", USER, "",
      "Integration interval (Myr): the level-0 step; diagnostics, restarts and snapshots count these steps"},
-    {"PRESET", S, "production", "Run", USER, "production|cluster",
-     "Accuracy defaults: production (the table defaults) or cluster (FLYBY_CM_EPS = 1e-7, ETA_RESTART = 0 where the file does not set them; N <~ 1e4 star clusters, docs/CONFIG.md notes)"},
+    {"PRESET", S, "production", "Run", USER, "production|cluster|large_cluster",
+     "Accuracy defaults: production (the table defaults), cluster (FLYBY_CM_EPS = 1e-7, ETA_RESTART = 0; N <~ 1e4 star clusters), or large_cluster (FLYBY_CM_VELOCITY = true, TIDAL_FLOOR_ADAPT = true, USE_FMM = true, FMM_HHS_MODE = all_depths, FMM_POTENTIAL = on, HHS_CC = true, HHS_CC_MIN = 32, ETA_RESTART = 0; N >= 1e4 clusters)"},
     {"UNIT_SYSTEM", S, "astro", "Run", USER, "astro|nbody|custom",
      "Unit system: astro (pc, Msun, km/s; G = 4.300917e-3), nbody (Henon N-body units, G = 1; scale-free unless CGS scales given), or custom (UNIT_LENGTH_IN_CM, UNIT_MASS_IN_G, UNIT_VELOCITY_IN_CM_PER_S)"},
     {"UNIT_LENGTH_IN_CM", D, "0", "Run", EXPERT, "",
@@ -273,6 +273,8 @@ const std::vector<ParamSpec> kParams = {
      "Hybrid FMM + N^2 in HHS-FSI: depth0_slow = FMM on depth-0 slow bulk & dt_sums only (S<->F and depth >= 1 stay exact N^2; single-rank & MPI); depth0_all = also FMM on depth-0 S<->F cross kicks (single-rank & MPI); all_depths = FMM on slow bulk, S<->F cross, and HHS_CC inter-component kicks at any depth >= 0 whenever set size >= FMM_THRESHOLD (near-field < FMM_MIN_FAR_SEP_PC, subsystems, and intra-component pairs stay exact fp64 N^2; single-rank & MPI)"},
     {"FMM_MIN_FAR_SEP_PC", D, "-1.0", "Performance and parallelism", EXPERIMENT, "",
      "Hard near-field P2P radius (pc) for FMM: any cell pair closer than this uses exact fp64 P2P (-1: max(2 * R_NGB_MAX, 0.2) when COLLISIONAL, 0 otherwise)"},
+    {"FMM_POTENTIAL", S, "auto", "Performance and parallelism", EXPERIMENT, "off|auto|on",
+     "Potential energy & snapshot potential via O(N) conservative FMM when USE_FMM is enabled: off = always exact O(N^2); auto = FMM for N >= 100000, exact O(N^2) below; on = FMM whenever N >= FMM_THRESHOLD"},
     {"TREE_DT_MIN_N", I, "-1", "Performance and parallelism", INTERNAL, "",
      "Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, "
      "300000 with FLYBY_CM_VELOCITY)"},
@@ -402,8 +404,12 @@ const std::vector<DebugEnvSpec> kDebugEnv = {
     {"NBODY_MPI_SHM_MIN_SUB", "=n: minimum batch size for cross-rank MPI-3 shared-memory subsystem work-stealing (default 2)"},
 };
 
-// PRESET = cluster: these keys take the preset value where the config file does not set them
+// PRESET = cluster / large_cluster: these keys take the preset value where the config file does not set them
 const std::map<std::string, std::string> kClusterPreset = {{"FLYBY_CM_EPS", "1e-7"}, {"ETA_RESTART", "0"}};
+const std::map<std::string, std::string> kLargeClusterPreset = {
+    {"FLYBY_CM_VELOCITY", "true"}, {"TIDAL_FLOOR_ADAPT", "true"}, {"USE_FMM", "true"},
+    {"FMM_HHS_MODE", "all_depths"}, {"FMM_POTENTIAL", "on"}, {"HHS_CC", "true"},
+    {"HHS_CC_MIN", "32"}, {"ETA_RESTART", "0"}};
 
 const char* type_name(ParamType t) {
     switch (t) {
@@ -600,9 +606,15 @@ const char* Config::preset_value(const std::string& key) const {
     auto o = overrides.find("PRESET");
     auto f = params.find("PRESET");
     const std::string preset = o != overrides.end() ? o->second : f != params.end() ? f->second : find_param("PRESET")->def;
-    if (preset != "cluster") return nullptr;
-    auto c = kClusterPreset.find(key);
-    return c == kClusterPreset.end() ? nullptr : c->second.c_str();
+    if (preset == "cluster") {
+        auto c = kClusterPreset.find(key);
+        return c == kClusterPreset.end() ? nullptr : c->second.c_str();
+    }
+    if (preset == "large_cluster") {
+        auto c = kLargeClusterPreset.find(key);
+        return c == kLargeClusterPreset.end() ? nullptr : c->second.c_str();
+    }
+    return nullptr;
 }
 
 std::string Config::get_str(const std::string& key) const { return raw(key, ParamType::String); }

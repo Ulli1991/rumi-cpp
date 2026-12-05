@@ -5,6 +5,7 @@
 #include "constants.h"
 #include "units.h"
 #include "forces.h"
+#include "integrator.h"
 #include "mpi_comm.h"
 #ifdef ENABLE_COLLISIONAL
 #include "collisional_config.h"
@@ -226,14 +227,54 @@ int pe_block_bound(int N, int k) {
     const int b = N - (int)std::lround(N * std::sqrt(1.0 - (double)k / PE_BLOCKS));
     return std::min(std::max(b, 0), N);
 }
+Kokkos::View<double*>& pe_fmm_phi_buf(int n) {
+    static Kokkos::View<double*> v;
+    if ((int)v.extent(0) < n) {
+        v = Kokkos::View<double*>("pe_fmm_phi", n);
+        static bool registered = false;
+        if (!registered) {
+            Kokkos::push_finalize_hook([] { v = Kokkos::View<double*>(); });
+            registered = true;
+        }
+    }
+    return v;
+}
 double pe_fixed_blocks(const Particles& p, double G, double soft2) {
     const int N = p.N;
+    if (N <= 1) return 0.0;
     int k0 = 0, k1 = PE_BLOCKS;
 #ifdef USE_MPI
     const int n_ranks = MPIComm::size(), r = MPIComm::rank();
     if (n_ranks > 1) { k0 = (int)((long long)r * PE_BLOCKS / n_ranks); k1 = (int)((long long)(r + 1) * PE_BLOCKS / n_ranks); }
 #endif
     std::vector<double> blk(PE_BLOCKS, 0.0);
+    if (use_fmm_potential_for(N)) {
+        const int s_lo = pe_block_bound(N, k0), s_hi = pe_block_bound(N, k1);
+        auto& phi = pe_fmm_phi_buf(N);
+        fmm_potential_range(p, 0, N, G, soft2, phi, s_lo, s_hi - s_lo);
+        if (s_hi > s_lo) {
+            auto h_phi = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), Kokkos::subview(phi, Kokkos::make_pair(s_lo, s_hi)));
+            auto h_m = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), Kokkos::subview(p.mass, Kokkos::make_pair(s_lo, s_hi)));
+            for (int k = k0; k < k1; k++) {
+                const int b0 = pe_block_bound(N, k), b1 = pe_block_bound(N, k + 1);
+                double s = 0.0;
+                for (int i = b0; i < b1; i++) s += 0.5 * h_m(i - s_lo) * h_phi(i - s_lo);
+                blk[k] = s;
+            }
+        }
+#ifdef USE_MPI
+        if (n_ranks > 1) {
+            std::vector<double> all(PE_BLOCKS, 0.0);
+            MPI_Allreduce(blk.data(), all.data(), PE_BLOCKS, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+            blk.swap(all);
+        }
+#endif
+        double PE = 0.0;
+        for (double v : blk) PE += v;
+        return PE;
+    }
     if (pe_streams_enabled()) {
         // Device: the blocks' launches run concurrently, one stream each (a block alone fills ~7 of the 108 A100
         // SMs: 64 launches one after the other took 0.4 s per evaluation at 50k). Each launch is the one above,

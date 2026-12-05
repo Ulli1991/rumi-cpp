@@ -4,6 +4,7 @@
 #include "constants.h"
 #include "units.h"
 #include "diagnostics.h"
+#include "integrator.h"
 #include "tidal_field.h"
 #ifdef ENABLE_COLLISIONAL
 #include "subsystem.h"
@@ -19,10 +20,14 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Direct-sum potential of every particle (own View: the particle state is not touched)
+// Potential of every particle (own View: the particle state is not touched; O(N) conservative FMM when enabled)
 Kokkos::View<double*> potential(const Particles& p, double G, double soft2) {
     const int N = p.N;
     Kokkos::View<double*> phi("snap_phi", N);
+    if (use_fmm_potential_for(N)) {
+        fmm_potential_range(p, 0, N, G, soft2, phi);
+        return phi;
+    }
     auto x = p.x, y = p.y, z = p.z, m = p.mass;
     Kokkos::parallel_for("snapshot_potential", N, KOKKOS_LAMBDA(int i) {
         double s = 0.0;

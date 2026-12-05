@@ -209,8 +209,83 @@ void fmm_self_acceleration(Particles& p, const Kokkos::View<double*>& x, const K
 }
 }  // namespace
 
+void fmm_potential_range(const Particles& p, int start, int count, double G, double soft2,
+                         Kokkos::View<double*> phi, int sink_i0, int sink_n) {
+    if (count <= 0) return;
+    FmmParams prm;
+    prm.p = fmm_order;
+    prm.theta = fmm_theta;
+    prm.n_leaf = fmm_n_leaf;
+    prm.grid_rotations = fmm_grid_rotations;
+    prm.seed = 0x9e3779b97f4a7c15ULL;   // fixed seed: potential U(x) is a pure state function & 0-ulp rank-invariant
+    prm.kernel = (g_softening.spline && soft2 > 0.0) ? 2 : 0;
+    prm.eps = prm.kernel == 2 ? std::sqrt(soft2) : 0.0;
+    prm.G = G;
+    prm.min_far_sep = std::max(prm.min_far_sep, fmm_min_far_sep);
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) prm.min_far_sep = std::max(prm.min_far_sep, g_collisional.r_ngb_max);
+#endif
+    fmm_potential(p.x, p.y, p.z, p.mass, start, count, prm, phi, nullptr, sink_i0, sink_n);
+}
+
 void fmm_self_acceleration_range(Particles& p, int start, int count, double G, double soft2) {
     fmm_self_acceleration(p, p.x, p.y, p.z, start, count, G, soft2);
+}
+
+void fmm_self_acceleration_and_grad_mag(Particles& p, int start, int count, double G, double soft2) {
+    if (count <= 0) return;
+    const FmmParams prm = make_fmm_params(p, G, soft2);
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), start, count, prm,
+                                   GRAD_COEFF, p.ax, p.ay, p.az,
+                                   p.scratch1, p.scratch2, p.scratch3, -1);
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+        RawView gm{p.grad_mag.data()};
+        small_for("fmm_grad_mag_only", count, KOKKOS_LAMBDA(int ii) {
+            const int i = start + ii;
+            const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+            gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz);
+        });
+    }
+#endif
+}
+
+void fmm_self_acceleration_and_grad_mag_distributed(DistributedParticles& dp, int start, int count,
+                                                    double G, double soft2) {
+    if (count <= 0) return;
+    Particles& p = dp.local;
+    const FmmParams prm = make_fmm_params(p, G, soft2);
+    int slice_start = start, slice_count = count;
+    dp.get_force_slice(start, count, slice_start, slice_count);
+    auto sync_pass1 = [&]() {
+        if (use_nonblocking_mpi) {
+            dp.iallgather_accelerations_subset(start, count, 0);
+            dp.wait_and_unpack_accelerations(start, count, 0);
+        } else {
+            dp.allgather_accelerations_subset(start, count);
+        }
+    };
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), start, count, prm,
+                                   GRAD_COEFF, p.ax, p.ay, p.az,
+                                   p.scratch1, p.scratch2, p.scratch3, -1, nullptr,
+                                   {}, {}, {}, slice_start, slice_count, sync_pass1);
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        if (slice_count > 0) {
+            RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+            RawView gm{p.grad_mag.data()};
+            small_for("fmm_grad_mag_only_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+                const int i = slice_start + ii;
+                const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+                gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz);
+            });
+            Kokkos::fence();
+        }
+        const int f[1] = {4};
+        dp.allgather_fields(&start, &count, 1, f, 1);
+    }
+#endif
 }
 
 void fmm_self_acceleration_distributed(DistributedParticles& dp, int start, int count, double G, double soft2) {
