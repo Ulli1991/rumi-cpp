@@ -461,10 +461,21 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
         g_profiler.stop(with_grad ? StepProfiler::CROSS_GRAD : StepProfiler::CROSS_FORCE);
     };
     auto kick = [&](double f) {
+        const int nf = fast_count();
         g_profiler.start();
-        force_err_inject(p, slow_start, slow_count + fast_count(), slow_count + fast_count());
-        kick_velocities(p, slow_start, slow_count, pivot_dt * f);
-        kick_velocities(p, fast_start, fast_count(), pivot_dt * f);
+        force_err_inject(p, slow_start, slow_count + nf, slow_count + nf);
+        {
+#ifdef ENABLE_COLLISIONAL
+            cm_tide::KickSrcScope cmt_src(fast_start, nf, pivot_dt, G);   // cross kicks: sources = the other set
+#endif
+            kick_velocities(p, slow_start, slow_count, pivot_dt * f);
+        }
+        {
+#ifdef ENABLE_COLLISIONAL
+            cm_tide::KickSrcScope cmt_src(slow_start, slow_count, pivot_dt, G);
+#endif
+            kick_velocities(p, fast_start, nf, pivot_dt * f);
+        }
         g_profiler.stop(StepProfiler::DRIFT_KICK);
     };
     auto recurse_all = [&]() {

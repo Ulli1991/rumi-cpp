@@ -872,7 +872,7 @@ int main(int argc, char** argv) {
                  hz = Kokkos::create_mirror_view(z), hm = Kokkos::create_mirror_view(m);
             for (int i = 0; i < N; i++) {
                 double r;
-                do { r = 1.0 / std::sqrt(std::pow(U(rng), -2.0 / 3.0) - 1.0); } while (r > 50.0);
+                do { r = 1.0 / std::sqrt(std::pow(std::max(U(rng), 1e-12), -2.0 / 3.0) - 1.0); } while (!(r <= 50.0));
                 double ct = 2 * U(rng) - 1, ph = 2 * M_PI * U(rng), st = std::sqrt(1 - ct * ct);
                 hx(i) = r * st * std::cos(ph); hy(i) = r * st * std::sin(ph); hz(i) = r * ct; hm(i) = 1.0 / N;
             }
