@@ -957,20 +957,20 @@ def ranks_agree(exe, label, cfg, bound):
 
 
 def rank_count_identical(exe, label, cfg):
-    """SCALING_DESIGN.md sec. 6.1: the same run on 1 and 2 ranks must be bitwise identical (every particle dump and
+    """SCALING_DESIGN.md sec. 6.1: the same run on 1 and N ranks must be bitwise identical (every particle dump and
     every printed L0 row), so results do not depend on the GPU count."""
     launcher = os.environ.get("NBODY_TEST_LAUNCHER", "")
     res = []
-    for lch in (launcher.replace("-n 2", "-n 1"), launcher):
+    for lch in (re.sub(r"(-n|-np)\s+\d+", r"\1 1", launcher), launcher):
         os.environ["NBODY_TEST_LAUNCHER"] = lch
         with tempfile.TemporaryDirectory() as d:
             out = run_in(exe, cfg, d, env={"NBODY_DUMP": "1"})
             res.append((l0_by_step(out), {f.name: f.read_bytes() for f in sorted(Path(d).glob("dump_*.bin"))}))
     os.environ["NBODY_TEST_LAUNCHER"] = launcher
     (l1, d1), (l2, d2) = res
-    ok = check(f"{label} L0 rows differing (1 vs 2 ranks)", sum(l1[s] != l2.get(s) for s in l1), 0)
+    ok = check(f"{label} L0 rows differing (1 vs N ranks)", sum(l1[s] != l2.get(s) for s in l1), 0)
     ok &= check(f"{label} dumps", len(d1), 2, lower=True)
-    return ok & check(f"{label} particle dumps differing (1 vs 2 ranks)", sum(d1[k] != d2.get(k) for k in d1), 0)
+    return ok & check(f"{label} particle dumps differing (1 vs N ranks)", sum(d1[k] != d2.get(k) for k in d1), 0)
 
 
 def triples(exe, label, cfg, bound):
@@ -2990,6 +2990,14 @@ CASES = {
     # Natal kicks: hashed from (pid, PLUMMER_SEED, kw), the same on every rank count
     "rankcount_natal_kicks": lambda exe: rank_count_identical(exe, "natal kicks, split sets",
                                                              dict(NATAL_MIX, SERIAL_N2_GPU="256")),
+    "rankcount_fmm_hhs": lambda exe: rank_count_identical(exe, "hybrid FMM Mode A, split sets",
+                                                         dict(BINARIES, PLUMMER_N="512", PLUMMER_M_TOTAL="300",
+                                                              PLUMMER_R_HALF="1.0", BINARY_FRAC="0.2", PN_ORDER="31",
+                                                              TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3",
+                                                              SERIAL_N2_GPU="64", TREE_DT_MIN_N="2",
+                                                              USE_FMM="true", FMM_HHS_MODE="depth0_slow",
+                                                              FMM_THRESHOLD="16", FMM_N_LEAF="16", FMM_THETA="0.4",
+                                                              FMM_ORDER="8", FMM_MIN_FAR_SEP_PC="0.2")),
     "mpi_1v2": lambda exe: ranks_agree(exe, "1 vs 2 ranks", dict(BINARIES, TOTAL_TIME_MYR="5e-3", REPLICA_CHECK_INTERVAL="1"),
                                        1e-13),
     "mergers_cpu_path": lambda exe: mergers(exe, "mergers cpu path", dict(MERGERS, HOST_SUBTREE_MAX="64", ETA_RESTART="0"),

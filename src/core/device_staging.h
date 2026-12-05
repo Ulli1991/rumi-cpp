@@ -7,6 +7,7 @@
 
 #include <Kokkos_Core.hpp>
 #include "lean_sync.h"
+#include "small_for.h"
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -14,8 +15,12 @@
 struct DeviceStaging {
     Kokkos::View<int*> d_idx;
     Kokkos::View<double*> d_buf;
-    Kokkos::View<int*>::host_mirror_type h_idx;
-    Kokkos::View<double*>::host_mirror_type h_buf;
+    using HostIdx = Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
+    using HostBuf = Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
+    Kokkos::View<int*>::host_mirror_type h_idx_mirror;
+    Kokkos::View<double*>::host_mirror_type h_buf_mirror;
+    HostIdx h_idx;
+    HostBuf h_buf;
 
     bool host = false;   // host twin (host subtrees, host_exec.h): d_* and h_* share host memory
     std::shared_ptr<std::vector<int>> host_idx;
@@ -26,36 +31,59 @@ struct DeviceStaging {
             if ((int)d_idx.extent(0) < n) {
                 host_idx = std::make_shared<std::vector<int>>(n);
                 d_idx = Kokkos::View<int*>(host_idx->data(), n);
-                h_idx = decltype(h_idx)(host_idx->data(), n);
+                h_idx = HostIdx(host_idx->data(), n);
             }
             if (d_buf.extent(0) < (size_t)n * stride) {
                 host_buf = std::make_shared<std::vector<double>>((size_t)n * stride);
                 d_buf = Kokkos::View<double*>(host_buf->data(), (size_t)n * stride);
-                h_buf = decltype(h_buf)(host_buf->data(), (size_t)n * stride);
+                h_buf = HostBuf(host_buf->data(), (size_t)n * stride);
             }
             return;
         }
         if ((int)d_idx.extent(0) < n) {
             d_idx = Kokkos::View<int*>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "stage_idx"), n);
-            h_idx = Kokkos::create_mirror_view(d_idx);
+            if constexpr (kHostAccessibleDevice) {
+                h_idx = HostIdx(d_idx.data(), n);
+            } else {
+                h_idx_mirror = Kokkos::create_mirror_view(d_idx);
+                h_idx = HostIdx(h_idx_mirror.data(), n);
+            }
         }
         if (d_buf.extent(0) < (size_t)n * stride) {
             d_buf = Kokkos::View<double*>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "stage_buf"),
                                           (size_t)n * stride);
-            h_buf = Kokkos::create_mirror_view(d_buf);
+            if constexpr (kHostAccessibleDevice) {
+                h_buf = HostBuf(d_buf.data(), (size_t)n * stride);
+            } else {
+                h_buf_mirror = Kokkos::create_mirror_view(d_buf);
+                h_buf = HostBuf(h_buf_mirror.data(), (size_t)n * stride);
+            }
         }
     }
     void upload_idx(int n) {
+        if constexpr (kHostAccessibleDevice) {
+            (void)n;
+            return;
+        }
         dcopy(Kokkos::subview(d_idx, Kokkos::make_pair(0, n)),
-                          Kokkos::subview(h_idx, Kokkos::make_pair(0, n)));
+              Kokkos::subview(h_idx_mirror, Kokkos::make_pair(0, n)));
     }
     void upload_buf(size_t n) {
+        if constexpr (kHostAccessibleDevice) {
+            (void)n;
+            return;
+        }
         dcopy(Kokkos::subview(d_buf, Kokkos::make_pair((size_t)0, n)),
-                          Kokkos::subview(h_buf, Kokkos::make_pair((size_t)0, n)));
+              Kokkos::subview(h_buf_mirror, Kokkos::make_pair((size_t)0, n)));
     }
     void download_buf(size_t n) {
-        dcopy(Kokkos::subview(h_buf, Kokkos::make_pair((size_t)0, n)),
-                          Kokkos::subview(d_buf, Kokkos::make_pair((size_t)0, n)));
+        if constexpr (kHostAccessibleDevice) {
+            (void)n;
+            if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("DeviceStaging::download_buf");
+            return;
+        }
+        dcopy(Kokkos::subview(h_buf_mirror, Kokkos::make_pair((size_t)0, n)),
+              Kokkos::subview(d_buf, Kokkos::make_pair((size_t)0, n)));
     }
 
     // One instance per call site (tag), released at Kokkos::finalize

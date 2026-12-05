@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(nbody-kokkos LANGUAGES CXX)
+project(rumi LANGUAGES CXX)
 
 # Auto-detect optional dependencies (all enabled automatically when found; COLLISIONAL on by default)
 option(USE_MPI "Enable MPI for multi-node support (auto-detected when ON)" ON)
@@ -24,7 +24,7 @@ endif()
 set(SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src)
 enable_testing()
 
-add_executable(nbody-kokkos
+add_executable(rumi_exe
     ${SRC_DIR}/main.cpp
     ${SRC_DIR}/core/particles.cpp
     ${SRC_DIR}/core/params.cpp
@@ -49,9 +49,10 @@ add_executable(nbody-kokkos
     ${SRC_DIR}/io/cluster_diag.cpp
 )
 
+set_target_properties(rumi_exe PROPERTIES OUTPUT_NAME rumi)
 # Collisional source files (only compiled when ENABLE_COLLISIONAL=ON)
 if(ENABLE_COLLISIONAL)
-    target_sources(nbody-kokkos PRIVATE
+    target_sources(rumi_exe PRIVATE
         ${SRC_DIR}/collisional/kepler.cpp
         ${SRC_DIR}/collisional/subsystem.cpp
         ${SRC_DIR}/collisional/cm_tide.cpp
@@ -76,10 +77,10 @@ endif()
 if(USE_HDF5)
     find_package(HDF5 COMPONENTS C)
     if(HDF5_FOUND)
-        target_sources(nbody-kokkos PRIVATE ${SRC_DIR}/io/h5_util.cpp ${SRC_DIR}/io/restart.cpp ${SRC_DIR}/io/snapshot.cpp)
-        target_include_directories(nbody-kokkos PRIVATE ${HDF5_INCLUDE_DIRS})
-        target_link_libraries(nbody-kokkos ${HDF5_C_LIBRARIES})
-        target_compile_definitions(nbody-kokkos PRIVATE USE_HDF5 ${HDF5_DEFINITIONS})
+        target_sources(rumi_exe PRIVATE ${SRC_DIR}/io/h5_util.cpp ${SRC_DIR}/io/restart.cpp ${SRC_DIR}/io/snapshot.cpp)
+        target_include_directories(rumi_exe PRIVATE ${HDF5_INCLUDE_DIRS})
+        target_link_libraries(rumi_exe ${HDF5_C_LIBRARIES})
+        target_compile_definitions(rumi_exe PRIVATE USE_HDF5 ${HDF5_DEFINITIONS})
         message(STATUS "HDF5 ${HDF5_VERSION}: restart files and snapshots enabled")
     else()
         message(WARNING "HDF5 not found: no restart files or snapshots (set HDF5_ROOT, or USE_HDF5=OFF)")
@@ -90,9 +91,9 @@ add_custom_target(nbody_git_version
     COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/generated/git_version.h
             -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_version.cmake
     BYPRODUCTS ${CMAKE_BINARY_DIR}/generated/git_version.h)
-add_dependencies(nbody-kokkos nbody_git_version)
+add_dependencies(rumi_exe nbody_git_version)
 
-target_include_directories(nbody-kokkos PRIVATE
+target_include_directories(rumi_exe PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${SRC_DIR}/core
     ${SRC_DIR}/gravity
@@ -101,11 +102,11 @@ target_include_directories(nbody-kokkos PRIVATE
     ${SRC_DIR}/io
 )
 if(ENABLE_COLLISIONAL)
-    target_include_directories(nbody-kokkos PRIVATE ${SRC_DIR}/collisional)
-    target_compile_definitions(nbody-kokkos PRIVATE ENABLE_COLLISIONAL)
+    target_include_directories(rumi_exe PRIVATE ${SRC_DIR}/collisional)
+    target_compile_definitions(rumi_exe PRIVATE ENABLE_COLLISIONAL)
     message(STATUS "Collisional (unsoftened direct N-body) support enabled")
 endif()
-target_link_libraries(nbody-kokkos Kokkos::kokkos)
+target_link_libraries(rumi_exe Kokkos::kokkos)
 # MSTAR: the core calls src/collisional/mstar_dispatch.h (BSD); the GPLv3 module implements it, else the BSD stub
 if(ENABLE_MSTAR)
     if(NOT ENABLE_COLLISIONAL)
@@ -115,117 +116,118 @@ if(ENABLE_MSTAR)
         message(FATAL_ERROR "ENABLE_MSTAR needs the submodule: run  submodule update --init extern/mstar")
     endif()
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/extern/mstar extern/mstar)
-    target_sources(nbody-kokkos PRIVATE ${SRC_DIR}/collisional/mstar_glue.cpp)
-    target_link_libraries(nbody-kokkos mstar::mstar)
-    target_compile_definitions(nbody-kokkos PRIVATE ENABLE_MSTAR)
+    target_sources(rumi_exe PRIVATE ${SRC_DIR}/collisional/mstar_glue.cpp)
+    target_link_libraries(rumi_exe mstar::mstar)
+    target_compile_definitions(rumi_exe PRIVATE ENABLE_MSTAR)
     message(STATUS "MSTAR library enabled (extern/mstar, GPLv3): this build is distributed under the GPLv3")
 elseif(ENABLE_COLLISIONAL)
-    target_sources(nbody-kokkos PRIVATE ${SRC_DIR}/collisional/mstar_dispatch_stub.cpp)
+    target_sources(rumi_exe PRIVATE ${SRC_DIR}/collisional/mstar_dispatch_stub.cpp)
 endif()
 
 # Kokkos force kernel benchmark, counterpart of tools/hip_bench (tests/n2_bench.cpp)
 add_executable(n2-bench ${CMAKE_CURRENT_SOURCE_DIR}/tests/n2_bench.cpp)
 target_include_directories(n2-bench PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity)
 target_link_libraries(n2-bench Kokkos::kokkos)
-target_compile_features(n2-bench PRIVATE cxx_std_17)
+target_compile_features(n2-bench PRIVATE cxx_std_20)
 
 # Exact tree time-step / neighbour search against the O(N^2) kernels: bitwise check and timings (tests/dt_tree_bench.cpp)
 add_executable(dt-tree-bench ${CMAKE_CURRENT_SOURCE_DIR}/tests/dt_tree_bench.cpp)
 target_include_directories(dt-tree-bench PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity)
 target_link_libraries(dt-tree-bench Kokkos::kokkos)
-target_compile_features(dt-tree-bench PRIVATE cxx_std_17)
+target_compile_features(dt-tree-bench PRIVATE cxx_std_20)
 target_compile_options(dt-tree-bench PRIVATE $<$<CONFIG:Release>:-O3 -march=native>)
 
 # UnitSystem presets, CGS conversions, and bitwise astro compatibility (tests/units_test.cpp; ctest case units_unit)
 add_executable(units-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/units_test.cpp)
 target_include_directories(units-test PRIVATE ${SRC_DIR}/core)
 target_link_libraries(units-test Kokkos::kokkos)
-target_compile_features(units-test PRIVATE cxx_std_17)
+target_compile_features(units-test PRIVATE cxx_std_20)
 # GW recoil formula with spins (tests/recoil_test.cpp; ctest case gw_recoil_unit)
 add_executable(recoil-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/recoil_test.cpp)
 target_include_directories(recoil-test PRIVATE ${SRC_DIR}/collisional)
-target_compile_features(recoil-test PRIVATE cxx_std_17)
+target_compile_features(recoil-test PRIVATE cxx_std_20)
 # Very massive stars in the IC stellar evolution (tests/sse_test.cpp; ctest case sse_vms_unit)
 add_executable(sse-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/sse_test.cpp ${SRC_DIR}/ic_gen/sse.cpp)
 target_include_directories(sse-test PRIVATE ${SRC_DIR}/ic_gen ${SRC_DIR})
-target_compile_features(sse-test PRIVATE cxx_std_17)
+target_compile_features(sse-test PRIVATE cxx_std_20)
 # Two-body drift check (tests/kepler_test.cpp; ctest case kepler_drift_unit)
 if(ENABLE_COLLISIONAL)
     add_executable(kepler-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/kepler_test.cpp ${SRC_DIR}/collisional/kepler.cpp)
     # PN1 energy against the PN1 equations of motion (tests/pn_energy_test.cpp; ctest case pn1_energy_consistency)
     add_executable(pn-energy-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/pn_energy_test.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(pn-energy-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(pn-energy-test PRIVATE cxx_std_17)
+    target_compile_features(pn-energy-test PRIVATE cxx_std_20)
     # PN2-3.5 against Blanchet's review: flux balance, Kepler's law, A_2PN/B_2PN (tests/pn_highorder_test.cpp; ctest pn_highorder)
     add_executable(pn-highorder-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/pn_highorder_test.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(pn-highorder-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(pn-highorder-test PRIVATE cxx_std_17)
+    target_compile_features(pn-highorder-test PRIVATE cxx_std_20)
     # The cached-geometry PN evaluation of LogH against the direct functions, bitwise (tests/pn_geom_test.cpp; ctest
     # pn_geom_bitwise). Compiled with the flags of the main code (-O3 -march=native): FMA contraction included
     add_executable(pn-geom-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/pn_geom_test.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(pn-geom-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(pn-geom-test PRIVATE cxx_std_17)
+    target_compile_features(pn-geom-test PRIVATE cxx_std_20)
     target_compile_options(pn-geom-test PRIVATE $<$<CONFIG:Release>:-O3 -march=native> $<$<CONFIG:RelWithDebInfo>:-O2 -g -march=native>)
     # Spin-orbit / spin-spin / Kerr-quadrupole accelerations and spin precession against Kidder 1995's E and J and the
     # Poisson bracket of the canonical spin Hamiltonian (tests/spin_pn_test.cpp; ctest spin_pn_consistency)
     add_executable(spin-pn-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/spin_pn_test.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(spin-pn-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(spin-pn-test PRIVATE cxx_std_17)
+    target_compile_features(spin-pn-test PRIVATE cxx_std_20)
     # Orbit-averaged PN two-body evolution against the equations of motion (tests/secular_pn_test.cpp; ctest secular_pn)
     add_executable(secular-pn-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/secular_pn_test.cpp ${SRC_DIR}/collisional/secular.cpp
                    ${SRC_DIR}/collisional/kepler.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(secular-pn-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(secular-pn-test PRIVATE cxx_std_17)
+    target_compile_features(secular-pn-test PRIVATE cxx_std_20)
     # Secular triple against Hamilton's equations of the averaged Hamiltonian, frame independence, PN terms, direct
     # 3-body (tests/secular_triple_test.cpp; ctest secular_triple)
     add_executable(secular-triple-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/secular_triple_test.cpp
                    ${SRC_DIR}/collisional/secular.cpp ${SRC_DIR}/collisional/secular_triple_step.cpp
                    ${SRC_DIR}/collisional/kepler.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(secular-triple-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(secular-triple-test PRIVATE cxx_std_17)
+    target_compile_features(secular-triple-test PRIVATE cxx_std_20)
     # LogH leapfrog: symplectic defect of the 1/Omega kick as a regression guard (CASES R2), reversibility, P/L;
     # kepler_drift symplectic (tests/symplectic_test.cpp; ctest logh_symplectic; tests/enzyme/symplectic/)
     add_executable(symplectic-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/symplectic_test.cpp ${SRC_DIR}/collisional/logh.cpp
                    ${SRC_DIR}/collisional/kepler.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(symplectic-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(symplectic-test PRIVATE cxx_std_17)
+    target_compile_features(symplectic-test PRIVATE cxx_std_20)
     # Gauss-IRK subsystem integrator: e = 0.9 binary, 2+2 quadruple, simplified Newton, hard-pericentre failure
     # (tests/gauss_irk_test.cpp; ctest gauss_irk; CASES.md C22)
     add_executable(gauss-irk-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/gauss_irk_test.cpp ${SRC_DIR}/collisional/gauss_irk.cpp
                    ${SRC_DIR}/collisional/logh.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(gauss-irk-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(gauss-irk-test PRIVATE cxx_std_17)
+    target_compile_features(gauss-irk-test PRIVATE cxx_std_20)
     target_include_directories(kepler-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(kepler-test PRIVATE cxx_std_17)
+    target_compile_features(kepler-test PRIVATE cxx_std_20)
     # GBS error estimate against its round-off floor: an unreachable ETA_GBS must not collapse the step size
     # (tests/gbs_eta_floor_test.cpp; ctest gbs_eta_floor; digits measured with tests/vfc)
     add_executable(gbs-eta-floor-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/gbs_eta_floor_test.cpp ${SRC_DIR}/collisional/logh.cpp
                    ${SRC_DIR}/collisional/logh_step.cpp ${SRC_DIR}/collisional/post_newtonian_core.cpp)
     target_include_directories(gbs-eta-floor-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(gbs-eta-floor-test PRIVATE cxx_std_17)
+    target_compile_features(gbs-eta-floor-test PRIVATE cxx_std_20)
     # kepler_drift near the parabola ending at the pericentre (tests/kepler_near_parabolic_test.cpp; ctest kepler_near_parabolic)
     add_executable(kepler-near-parabolic-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/kepler_near_parabolic_test.cpp
                    ${SRC_DIR}/collisional/kepler.cpp)
     target_include_directories(kepler-near-parabolic-test PRIVATE ${SRC_DIR}/collisional)
-    target_compile_features(kepler-near-parabolic-test PRIVATE cxx_std_17)
+    target_compile_features(kepler-near-parabolic-test PRIVATE cxx_std_20)
 endif()
 
 # FSI gradient force against grad(1/2 sum m |a|^2) (tests/grad_force_test.cpp; ctest case grad_force_consistency)
 add_executable(grad-force-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/grad_force_test.cpp)
 target_include_directories(grad-force-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity)
 target_link_libraries(grad-force-test PRIVATE Kokkos::kokkos)
+target_compile_features(grad-force-test PRIVATE cxx_std_20)
 # FMM check against direct summation (tests/fmm_test.cpp; ctest case fmm_unit)
 add_executable(fmm-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/fmm_test.cpp ${SRC_DIR}/gravity/fmm.cpp)
 target_include_directories(fmm-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity)
 target_link_libraries(fmm-test Kokkos::kokkos)
-target_compile_features(fmm-test PRIVATE cxx_std_17)
+target_compile_features(fmm-test PRIVATE cxx_std_20)
 # Barnes-Hut octree force, gradient & dual-monopole check (tests/tree_forces_test.cpp; ctest case barnes_hut_tree_unit)
 add_executable(tree-forces-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/tree_forces_test.cpp
                ${SRC_DIR}/core/particles.cpp ${SRC_DIR}/gravity/tree.cpp ${SRC_DIR}/gravity/tree_forces.cpp)
 target_include_directories(tree-forces-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity ${SRC_DIR}/integrator)
 target_link_libraries(tree-forces-test Kokkos::kokkos)
-target_compile_features(tree-forces-test PRIVATE cxx_std_17)
-target_compile_features(nbody-kokkos PRIVATE cxx_std_17)
+target_compile_features(tree-forces-test PRIVATE cxx_std_20)
+target_compile_features(rumi_exe PRIVATE cxx_std_20)
 
 # Build type: Release (default), RelWithDebInfo, Debug
 if(NOT CMAKE_BUILD_TYPE)
@@ -234,7 +236,7 @@ endif()
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 
 # Per-build-type optimization flags
-target_compile_options(nbody-kokkos PRIVATE
+target_compile_options(rumi_exe PRIVATE
     -Wall -Wextra -Wno-unknown-pragmas
     $<$<CONFIG:Release>:-O3 -march=native>
     $<$<CONFIG:RelWithDebInfo>:-O2 -g -march=native>
@@ -243,22 +245,35 @@ target_compile_options(nbody-kokkos PRIVATE
 
 # Add MPI + auto-detected NCCL (CUDA builds) when MPI is available
 if(USE_MPI AND MPI_FOUND)
-    target_compile_definitions(nbody-kokkos PRIVATE USE_MPI)
-    target_link_libraries(nbody-kokkos MPI::MPI_CXX)
+    target_compile_definitions(rumi_exe PRIVATE USE_MPI)
+    target_link_libraries(rumi_exe MPI::MPI_CXX)
     message(STATUS "MPI enabled (GPU-aware MPI probed automatically at runtime)")
 
-    option(USE_NCCL "Per-particle allgathers through NCCL (auto-detected on CUDA builds)" ON)
-    if(USE_NCCL AND Kokkos_ENABLE_CUDA)
-        find_path(NCCL_INCLUDE_DIR nccl.h HINTS ${NCCL_ROOT} $ENV{NCCL_HOME} PATH_SUFFIXES include QUIET)
-        find_library(NCCL_LIBRARY nccl HINTS ${NCCL_ROOT} $ENV{NCCL_HOME} PATH_SUFFIXES lib lib64 QUIET)
+    option(USE_NCCL "Per-particle allgathers through NCCL/RCCL (auto-detected on CUDA/HIP builds)" ON)
+    if(USE_NCCL AND (Kokkos_ENABLE_CUDA OR Kokkos_ENABLE_HIP))
+        if(Kokkos_ENABLE_HIP)
+            find_path(NCCL_INCLUDE_DIR NAMES rccl/rccl.h nccl.h
+                      HINTS ${RCCL_ROOT} $ENV{RCCL_HOME} $ENV{ROCM_PATH} ${NCCL_ROOT} $ENV{NCCL_HOME}
+                      PATH_SUFFIXES include QUIET)
+            find_library(NCCL_LIBRARY NAMES rccl nccl
+                         HINTS ${RCCL_ROOT} $ENV{RCCL_HOME} $ENV{ROCM_PATH} ${NCCL_ROOT} $ENV{NCCL_HOME}
+                         PATH_SUFFIXES lib lib64 QUIET)
+        else()
+            find_path(NCCL_INCLUDE_DIR nccl.h HINTS ${NCCL_ROOT} $ENV{NCCL_HOME} PATH_SUFFIXES include QUIET)
+            find_library(NCCL_LIBRARY nccl HINTS ${NCCL_ROOT} $ENV{NCCL_HOME} PATH_SUFFIXES lib lib64 QUIET)
+        endif()
         if(NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
-            target_include_directories(nbody-kokkos PRIVATE ${NCCL_INCLUDE_DIR})
-            target_link_libraries(nbody-kokkos ${NCCL_LIBRARY})
-            target_compile_definitions(nbody-kokkos PRIVATE USE_NCCL)
-            message(STATUS "NCCL allgathers auto-enabled: ${NCCL_LIBRARY}")
+            target_include_directories(rumi_exe PRIVATE ${NCCL_INCLUDE_DIR})
+            target_link_libraries(rumi_exe ${NCCL_LIBRARY})
+            target_compile_definitions(rumi_exe PRIVATE USE_NCCL)
+            message(STATUS "NCCL/RCCL allgathers auto-enabled: ${NCCL_LIBRARY}")
         endif()
     endif()
 endif()
+# Compatibility symlink nbody-kokkos -> rumi in the build directory
+add_custom_command(TARGET rumi_exe POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:rumi_exe> $<TARGET_FILE_DIR:rumi_exe>/nbody-kokkos)
+add_custom_target(nbody-kokkos DEPENDS rumi_exe)
 
 
 # Static library for host codes (src/lib/rumi_lib.h): librumi.a, include/rumi_lib.h and rumi-lib.mk (the include and
@@ -269,7 +284,7 @@ if(BUILD_RUMI_LIBRARY)
     if(NOT ENABLE_COLLISIONAL)
         message(FATAL_ERROR "BUILD_RUMI_LIBRARY needs ENABLE_COLLISIONAL=ON")
     endif()
-    get_target_property(_rumi_exe_src nbody-kokkos SOURCES)
+    get_target_property(_rumi_exe_src rumi_exe SOURCES)
     set(_rumi_lib_src)
     foreach(f ${_rumi_exe_src})
         if(NOT f MATCHES "main\\.cpp$")
@@ -292,6 +307,11 @@ if(BUILD_RUMI_LIBRARY)
     if(USE_MPI)
         target_compile_definitions(rumi PRIVATE USE_MPI)
         target_link_libraries(rumi PUBLIC MPI::MPI_CXX)
+        if(USE_NCCL AND NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
+            target_include_directories(rumi PRIVATE ${NCCL_INCLUDE_DIR})
+            target_link_libraries(rumi PUBLIC ${NCCL_LIBRARY})
+            target_compile_definitions(rumi PRIVATE USE_NCCL)
+        endif()
     endif()
     if(USE_HDF5 AND HDF5_FOUND)
         target_include_directories(rumi PRIVATE ${HDF5_INCLUDE_DIRS})
@@ -299,6 +319,7 @@ if(BUILD_RUMI_LIBRARY)
     endif()
     target_compile_options(rumi PRIVATE -Wall -Wextra -Wno-unknown-pragmas
         $<$<CONFIG:Release>:-O3 -march=native> $<$<CONFIG:RelWithDebInfo>:-O2 -g -march=native> $<$<CONFIG:Debug>:-g -O0>)
+    target_compile_features(rumi PRIVATE cxx_std_20)
     target_link_libraries(rumi PUBLIC Kokkos::kokkos)
     install(TARGETS rumi ARCHIVE DESTINATION lib)
     install(FILES ${SRC_DIR}/lib/rumi_lib.h DESTINATION include)
@@ -390,7 +411,7 @@ if(ENABLE_COLLISIONAL)
 endif()
 foreach(case ${_ACTIVE_CASES})
     add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
-             $<TARGET_FILE:nbody-kokkos> ${case})
+             $<TARGET_FILE:rumi_exe> ${case})
     # Few-body cases: host threads only add overhead (and timeouts); every incremental pid-map update is
     # checked against a full rebuild, every subsystem must be advanced exactly once per subsystem call, the PN
     # evaluations of LogH (cached geometry) must equal the direct EIH functions bit for bit, and every cached stellar
@@ -420,20 +441,21 @@ if(ENABLE_MSTAR)
                    ${SRC_DIR}/collisional/post_newtonian_core.cpp ${SRC_DIR}/collisional/kepler.cpp)
     target_include_directories(mstar-vs-logh PRIVATE ${SRC_DIR}/collisional ${SRC_DIR}/core)
     target_link_libraries(mstar-vs-logh mstar::mstar)
+    target_compile_features(mstar-vs-logh PRIVATE cxx_std_20)
     add_test(NAME mstar_vs_logh COMMAND mstar-vs-logh)
     set_tests_properties(mstar_vs_logh PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
     foreach(case mstar_big_group mstar_coll_group mstar_imbh_cusp mstar_imbh_cusp_tide mstar_dense_core
                  mstar_imbh_cusp300)
         add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
-                 $<TARGET_FILE:nbody-kokkos> ${case})
+                 $<TARGET_FILE:rumi_exe> ${case})
         set_tests_properties(${case} PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT
             "OMP_NUM_THREADS=1;OMP_PROC_BIND=false;NBODY_CHECK_PIDMAP=1;NBODY_CHECK_SUBSYS=1;NBODY_CHECK_STELLAR_CACHE=1")
     endforeach()
 endif()
 if(USE_MPI)
-    foreach(case spin_mpi2 mergers_mpi2 mpi_1v2 rankcount_binaries rankcount_mergers rankcount_triples rankcount_natal_kicks)
+    foreach(case spin_mpi2 mergers_mpi2 mpi_1v2 rankcount_binaries rankcount_mergers rankcount_triples rankcount_natal_kicks rankcount_fmm_hhs)
         add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
-                 $<TARGET_FILE:nbody-kokkos> ${case})
+                 $<TARGET_FILE:rumi_exe> ${case})
         set_tests_properties(${case} PROPERTIES
                              ENVIRONMENT "NBODY_TEST_LAUNCHER=${MPIEXEC_EXECUTABLE} -n 2 --oversubscribe;OMP_NUM_THREADS=1;NBODY_CHECK_PIDMAP=1;NBODY_CHECK_SUBSYS=1;NBODY_CHECK_STELLAR_CACHE=1")
     endforeach()
@@ -444,22 +466,22 @@ if(USE_HDF5 AND HDF5_FOUND)
     add_executable(h5-roundtrip ${CMAKE_CURRENT_SOURCE_DIR}/tests/h5_roundtrip.cpp ${SRC_DIR}/io/h5_util.cpp)
     target_include_directories(h5-roundtrip PRIVATE ${SRC_DIR}/io ${HDF5_INCLUDE_DIRS})
     target_link_libraries(h5-roundtrip ${HDF5_C_LIBRARIES})
-    target_compile_features(h5-roundtrip PRIVATE cxx_std_17)
-    add_dependencies(nbody-kokkos h5-roundtrip)
+    target_compile_features(h5-roundtrip PRIVATE cxx_std_20)
+    add_dependencies(rumi_exe h5-roundtrip)
     # LUNA_PYTHON: a Python in which LUNA imports, for the luna_reader case (skipped if empty)
     set(LUNA_PYTHON "" CACHE FILEPATH "Python with LUNA importable (luna_reader test)")
     foreach(case restart_binaries restart_walltime restart_triples stall_capture restart_mergers restart_ngb_mergers restart_tidal restart_mergers_sse restart_natal_kicks restart_pn_logh
                  restart_spin restart_secular restart_secular_triple restart_sdar restart_tidal_sampling restart_cm_velocity restart_spin_imbh
                  restart_fsi snapshot_roundtrip snapshot_cluster_header hdf5_ic_roundtrip luna_reader gw_restart gw_off_identical)
         add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
-                 $<TARGET_FILE:nbody-kokkos> ${case})
+                 $<TARGET_FILE:rumi_exe> ${case})
         set_tests_properties(${case} PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT
             "OMP_NUM_THREADS=1;NBODY_CHECK_PIDMAP=1;NBODY_CHECK_SUBSYS=1;NBODY_CHECK_EIH=1;LUNA_PYTHON=${LUNA_PYTHON}")
     endforeach()
     if(USE_MPI)
         foreach(case restart_mpi2 restart_mpi2_mergers)
             add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
-                     $<TARGET_FILE:nbody-kokkos> ${case})
+                     $<TARGET_FILE:rumi_exe> ${case})
             set_tests_properties(${case} PROPERTIES ENVIRONMENT
                 "NBODY_TEST_LAUNCHER=${MPIEXEC_EXECUTABLE} -n 2 --oversubscribe;OMP_NUM_THREADS=1;NBODY_CHECK_PIDMAP=1;NBODY_CHECK_SUBSYS=1")
         endforeach()
@@ -521,7 +543,7 @@ if(ENABLE_COLLISIONAL)
     if(TARGET rumi)
         set(_rumi_test_lib rumi)
     else()
-        get_target_property(_ref_exe_src nbody-kokkos SOURCES)
+        get_target_property(_ref_exe_src rumi_exe SOURCES)
         list(FILTER _ref_exe_src EXCLUDE REGEX "main\\.cpp$")
         add_library(rumi-ketju-ref STATIC ${_ref_exe_src} ${SRC_DIR}/lib/rumi_lib.cpp)
         target_include_directories(rumi-ketju-ref PRIVATE ${CMAKE_BINARY_DIR}/generated ${SRC_DIR}/core ${SRC_DIR}/gravity
@@ -530,6 +552,11 @@ if(ENABLE_COLLISIONAL)
         if(USE_MPI)
             target_compile_definitions(rumi-ketju-ref PRIVATE USE_MPI)
             target_link_libraries(rumi-ketju-ref PUBLIC MPI::MPI_CXX)
+            if(USE_NCCL AND NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
+                target_include_directories(rumi-ketju-ref PRIVATE ${NCCL_INCLUDE_DIR})
+                target_link_libraries(rumi-ketju-ref PUBLIC ${NCCL_LIBRARY})
+                target_compile_definitions(rumi-ketju-ref PRIVATE USE_NCCL)
+            endif()
         endif()
         if(USE_HDF5 AND HDF5_FOUND)
             target_include_directories(rumi-ketju-ref PRIVATE ${HDF5_INCLUDE_DIRS})
@@ -537,6 +564,7 @@ if(ENABLE_COLLISIONAL)
             target_link_libraries(rumi-ketju-ref PUBLIC ${HDF5_C_LIBRARIES})
         endif()
         target_compile_options(rumi-ketju-ref PRIVATE -Wno-unknown-pragmas $<$<CONFIG:Release>:-O3 -march=native>)
+        target_compile_features(rumi-ketju-ref PRIVATE cxx_std_20)
         target_link_libraries(rumi-ketju-ref PUBLIC Kokkos::kokkos)
         if(ENABLE_MSTAR)
             target_link_libraries(rumi-ketju-ref PUBLIC mstar::mstar)
@@ -550,7 +578,13 @@ if(ENABLE_COLLISIONAL)
     add_executable(rumi-lib-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/rumi_lib_test.cpp)
     target_include_directories(rumi-lib-test PRIVATE ${SRC_DIR}/lib ${SRC_DIR}/core)
     target_compile_definitions(rumi-lib-test PRIVATE ENABLE_COLLISIONAL)
-    target_compile_features(rumi-lib-test PRIVATE cxx_std_17)
+    if(ENABLE_MSTAR)
+        target_compile_definitions(rumi-lib-test PRIVATE ENABLE_MSTAR)
+    endif()
+    if(USE_MPI)
+        target_compile_definitions(rumi-lib-test PRIVATE USE_MPI)
+    endif()
+    target_compile_features(rumi-lib-test PRIVATE cxx_std_20)
     target_link_libraries(rumi-lib-test ${_rumi_test_lib})
     if(USE_HDF5 AND HDF5_FOUND)
         target_compile_definitions(rumi-lib-test PRIVATE USE_HDF5)
@@ -566,7 +600,7 @@ if(ENABLE_COLLISIONAL)
     target_include_directories(fewbody-literature-test PRIVATE
         ${SRC_DIR}/lib ${SRC_DIR}/core ${SRC_DIR}/collisional ${SRC_DIR}/gravity ${SRC_DIR}/integrator)
     target_compile_definitions(fewbody-literature-test PRIVATE ENABLE_COLLISIONAL)
-    target_compile_features(fewbody-literature-test PRIVATE cxx_std_17)
+    target_compile_features(fewbody-literature-test PRIVATE cxx_std_20)
     target_link_libraries(fewbody-literature-test ${_rumi_test_lib})
     if(ENABLE_MSTAR)
         target_compile_definitions(fewbody-literature-test PRIVATE ENABLE_MSTAR)
@@ -589,7 +623,7 @@ if(RUMI_KETJU_REFERENCE_TESTS AND ENABLE_COLLISIONAL)
     target_include_directories(mstar-reference-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/mstar_reference
                                ${SRC_DIR}/core ${SRC_DIR}/gravity ${SRC_DIR}/collisional ${SRC_DIR}/lib)
     target_compile_definitions(mstar-reference-test PRIVATE ENABLE_COLLISIONAL)
-    target_compile_features(mstar-reference-test PRIVATE cxx_std_17)
+    target_compile_features(mstar-reference-test PRIVATE cxx_std_20)
     target_link_libraries(mstar-reference-test ${_ketju_ref_lib})
     if(TARGET rumi AND USE_HDF5 AND HDF5_FOUND)   # librumi.a leaves HDF5 to the host (rumi-lib.mk)
         target_link_libraries(mstar-reference-test ${HDF5_C_LIBRARIES})
@@ -615,6 +649,6 @@ endif()
 # External SHA-256-locked N-body reference trajectories ($NUMERICAL_REFERENCE_SOLUTIONS / $LUNA_REFERENCE_SOLUTIONS;
 # skips with code 77 when the external repository is absent)
 add_test(NAME nbody_reference_solutions COMMAND Python3::Interpreter
-         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reference_solutions.py $<TARGET_FILE:nbody-kokkos>)
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reference_solutions.py $<TARGET_FILE:rumi_exe>)
 set_tests_properties(nbody_reference_solutions PROPERTIES SKIP_RETURN_CODE 77
                      ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")

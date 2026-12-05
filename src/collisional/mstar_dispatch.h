@@ -86,6 +86,12 @@ struct MstarGroup {
     // at the start, moving on x + v t + a t^2 / 2; the mean over the members is left out (the host moves the c.o.m.)
     int n_pert = 0;
     const double* pert = nullptr;      // [10 n_pert]: m, x[3], v[3], a[3]
+    // Adaptive multi-binary SDAR inside MSTAR (Wang, Nitadori & Makino 2020)
+    bool sdar = false;
+    double sdar_kref = 1e-6;
+    double sdar_c = 0.1;
+    double sdar_ext_tidal = 0;         // outside tidal strength sum m_k / d_k^3 (normalised units) when tide = false
+    double sdar_ext_share = 0;         // outside tidal energy-swing budget per orbit (normalised units; 0: off)
     // out
     bool ok = false;                   // integrated to dt
     int status = 0;                    // 0 reached dt, 1 collision (coll_*), 2 step limit
@@ -96,7 +102,9 @@ struct MstarGroup {
     double pn_dE = 0;                  // change of the Newtonian T + U by the PN forces (extrapolated PN work, PN
                                        // groups)
     double ext_dE = 0;                 // change of the Newtonian T + U by the tide (tide = true); the rest of the
-                                       // T + U change (minus pn_dE and collisions) is integration error
+                                       // T + U change (minus pn_dE, sd_dE and collisions) is integration error
+    double sd_dE = 0;                  // accumulated SDAR delta H_sd jumps across the call
+    double max_slowdown = 1;           // peak slow-down factor kappa across the call
     long steps = 0, failed_steps = 0;
     double rel_energy_error = 0;       // (B_end - B_start) / B_start, B = U - T (Newtonian; meaningful without PN)
     double wall = 0;                   // seconds

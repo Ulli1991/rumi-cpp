@@ -4,11 +4,13 @@
 // ENABLE_MSTAR the BSD stub mstar_dispatch_stub.cpp is compiled instead.
 
 #include "mstar_dispatch.h"
+#include "collisional_config.h"
 
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <type_traits>
+#include <vector>
 
 #include <Kokkos_Core.hpp>
 #include <mstar/mstar.hpp>
@@ -17,17 +19,37 @@ namespace {
 double wall_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 bool port_path(MstarGroup& g, bool on_host) {
+    static std::mutex reg_mtx;
+    static std::vector<mstar::System**> host_slots;
+    static mstar::System* dev_M = nullptr;
+    static bool cleanup_hook = (Kokkos::push_finalize_hook([] {
+        std::lock_guard<std::mutex> lk(reg_mtx);
+        for (mstar::System** slot : host_slots) {
+            delete *slot;
+            *slot = nullptr;
+        }
+        host_slots.clear();
+        delete dev_M;
+        dev_M = nullptr;
+    }), true);
+    (void)cleanup_hook;
+
     static std::mutex dev_mtx;
     std::unique_lock<std::mutex> dev_lock(dev_mtx, std::defer_lock);
     mstar::System* M = nullptr;
     if (on_host) {
         thread_local mstar::System* tl_M = nullptr;
+        thread_local bool tl_reg = [&] {
+            std::lock_guard<std::mutex> lk(reg_mtx);
+            host_slots.push_back(&tl_M);
+            return true;
+        }();
+        (void)tl_reg;
         if (!tl_M) tl_M = new mstar::System(g.n_pn, g.n - g.n_pn);
         else tl_M->reset(g.n_pn, g.n - g.n_pn);
         M = tl_M;
     } else {
         dev_lock.lock();
-        static mstar::System* dev_M = nullptr;
         if (!dev_M) dev_M = new mstar::System(g.n_pn, g.n - g.n_pn);
         else dev_M->reset(g.n_pn, g.n - g.n_pn);
         M = dev_M;
@@ -45,7 +67,13 @@ bool port_path(MstarGroup& g, bool on_host) {
     opt.bh_merger_distance_in_Rs = g.bh_merge_rs;
     opt.enable_bh_merger_kicks = g.bh_kicks;
     opt.max_step_count = g.max_steps;
-    if (const char* e = std::getenv("NBODY_MSTAR_TEAM_N")) opt.team_rows_max_n = opt.team_rows_max_n_device = std::atoi(e);
+    opt.enable_sdar = g.sdar && g_collisional.sdar;
+    opt.sdar_kref = g.sdar_kref;
+    opt.sdar_c = g.sdar_c;
+    opt.sdar_ext_tidal = g.sdar_ext_tidal;
+    opt.sdar_ext_share = g.sdar_ext_share;
+    if (const char* e = std::getenv("NBODY_MSTAR_TEAM_N")) opt.team_rows_max_n = std::atoi(e);
+    if (const char* e = std::getenv("NBODY_MSTAR_TEAM_N_DEV")) opt.team_rows_max_n_device = std::atoi(e);
     for (int i = 0; i < g.n; i++) {
         M->mass[i] = g.mass[i];
         for (int k = 0; k < 3; k++) { M->pos[3 * i + k] = g.pos[3 * i + k]; M->vel[3 * i + k] = g.vel[3 * i + k]; }
@@ -80,6 +108,8 @@ bool port_path(MstarGroup& g, bool on_host) {
     g.status = !ok ? 2 : (sc.i >= 0 ? 1 : 0);
     g.pn_dE = -M->pn_dB - M->ext_work;   // B also carries the tide's work
     g.ext_dE = M->ext_work;
+    g.sd_dE = M->sd_dE;
+    g.max_slowdown = M->perf.max_slowdown_factor;
     for (const auto& mi : M->mergers)
         g.mergers.push_back({mi.t_merger, mi.m1, mi.m2, mi.m_remnant, mi.chi1, mi.chi2, mi.chi_remnant, mi.v_kick,
                              mi.extra_index1, mi.extra_index2});
@@ -121,6 +151,8 @@ bool mstar_integrate(MstarGroup& g) {
     g.coll_i = g.coll_j = -1;
     g.pn_dE = 0;
     g.ext_dE = 0;
+    g.sd_dE = 0;
+    g.max_slowdown = 1;
     g.ok = port_path(g, !dev);
     g.wall = wall_s() - t0;
     return g.ok;

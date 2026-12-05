@@ -1,6 +1,6 @@
 # Viper MI300A Collisional Star-Cluster Campaign
 
-End-to-end build, Slurm execution, clean HDF5 checkpoint/restart, and post-processing workflow for **RUMI++** (`nbody-kokkos` + optional Kokkos GPU `MSTAR`) on **MPCDF Viper-GPU** (AMD Instinct MI300A APUs, `gfx942:xnack+`, 2 APUs and 48 Zen4 cores per node).
+End-to-end build, Slurm execution, clean HDF5 checkpoint/restart, and post-processing workflow for **RUMI++** (`rumi` + optional Kokkos GPU `MSTAR`) on **MPCDF Viper-GPU** (AMD Instinct MI300A APUs, `gfx942:xnack+`, 2 APUs and 48 Zen4 cores per node).
 
 > **Viper login-node rule:** Login nodes are strictly for editing, `git` staging, and `sbatch` submission. **Never** compile Kokkos/RUMI++, launch `mpirun`/`srun`, or run tests on login nodes—every build, test, and simulation runs inside a Slurm batch allocation.
 
@@ -29,7 +29,7 @@ sbatch -p apu1 -t 00:45:00 build_viper_mi300a.slurm
 What `build_viper_mi300a.slurm` configures and verifies inside the APU allocation:
 - Modules: `gcc/14 rocm/7.1 openmpi_gpu/5.0 hdf5-serial/1.14.1 cmake/4.0` (`OMPI_CC=amdclang`, `OMPI_CXX=amdclang++` so host OpenMP and `hipcc` link a single `libomp` runtime).
 - **Kokkos 5.0.0** (`$WORK_ROOT/kokkos-5.0.0-hip-gfx942apu`): `-DKokkos_ENABLE_HIP=ON -DKokkos_ENABLE_OPENMP=ON -DKokkos_ARCH_AMD_GFX942_APU=ON -DKokkos_ARCH_ZEN4=ON -DKokkos_ENABLE_IMPL_HIP_MALLOC_ASYNC=OFF` (required for host-accessible `HIPSpace` headers on MI300A unified HBM) with `HSA_XNACK=1`.
-- **RUMI++** (`$WORK_ROOT/build-viper-mi300a/nbody-kokkos`): `-DENABLE_COLLISIONAL=ON -DENABLE_MSTAR=ON -DUSE_MPI=ON -DUSE_GPU_AWARE_MPI=ON -DUSE_HDF5=ON`, followed by `ctest --output-on-failure`.
+- **RUMI++** (`$WORK_ROOT/build-viper-mi300a/rumi`): `-DENABLE_COLLISIONAL=ON -DENABLE_MSTAR=ON -DUSE_MPI=ON -DUSE_GPU_AWARE_MPI=ON -DUSE_HDF5=ON`, followed by `ctest --output-on-failure`.
 
 ---
 
@@ -56,8 +56,8 @@ sbatch submit_strong_scale_100k.slurm
 ## 3. Clean HDF5 Checkpoint & Auto-Restart
 
 Every campaign config and Slurm script pairs two complementary clean-stop mechanisms:
-1. **Internal wall-clock guard (`WALLTIME_LIMIT`):** Before starting a new top-level step whose estimated duration would cross `WALLTIME_LIMIT`, `nbody-kokkos` flushes `gw_events.dat`, verifies MPI replica parity, atomically writes `restarts/restart_<step>.h5`, and exits `0`.
-2. **Slurm pre-expiry signal (`#SBATCH --signal=USR1@600`):** Sends `SIGUSR1` 10 minutes before the Slurm limit; `nbody-kokkos` catches `SIGUSR1`, completes the active step, writes `restarts/restart_<step>.h5`, and exits cleanly.
+1. **Internal wall-clock guard (`WALLTIME_LIMIT`):** Before starting a new top-level step whose estimated duration would cross `WALLTIME_LIMIT`, `rumi` flushes `gw_events.dat`, verifies MPI replica parity, atomically writes `restarts/restart_<step>.h5`, and exits `0`.
+2. **Slurm pre-expiry signal (`#SBATCH --signal=USR1@600`):** Sends `SIGUSR1` 10 minutes before the Slurm limit; `rumi` catches `SIGUSR1`, completes the active step, writes `restarts/restart_<step>.h5`, and exits cleanly.
 
 Because `RESTART_FILE = auto` is set in all three configs:
 - The first submission starts fresh from initial conditions.

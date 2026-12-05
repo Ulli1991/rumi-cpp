@@ -13,6 +13,7 @@
 #include "kepler.h"
 #include "profiling.h"
 #include "stall.h"
+#include "mpi_comm.h"
 #include "mstar_dispatch.h"
 #include <Kokkos_Core.hpp>
 #include <algorithm>
@@ -298,27 +299,44 @@ void SubsystemBatch::pack(const SubsystemManager& mgr, const Particles& p,
     if (gather) {
         double t_x0 = wall_now();
         st.reserve(n_mem, PACK_STRIDE);
-        for (int i = 0; i < n_mem; i++) st.h_idx(i) = member_indices[i];
-        dcopy(Kokkos::subview(st.d_idx, Kokkos::make_pair(0, n_mem)),
-                          Kokkos::subview(st.h_idx, Kokkos::make_pair(0, n_mem)));
-        auto d_idx = raw(st.d_idx);
-        auto d_buf = raw(st.d_buf);
-        auto px = raw(p.x); auto py = raw(p.y); auto pz = raw(p.z);
-        auto pvx = raw(p.vx); auto pvy = raw(p.vy); auto pvz = raw(p.vz);
-        auto pm = raw(p.mass); auto pspin = raw(p.spin_vec); auto pstype = raw(p.stellar_type);
-        auto prad = raw(p.stellar_radius);
-        small_for("pack_gather", n_mem, KOKKOS_LAMBDA(int i) {
-            int k = d_idx(i);
-            int base = i * PACK_STRIDE;
-            d_buf(base + 0) = px(k);  d_buf(base + 1) = py(k);  d_buf(base + 2) = pz(k);
-            d_buf(base + 3) = pvx(k); d_buf(base + 4) = pvy(k); d_buf(base + 5) = pvz(k);
-            d_buf(base + 6) = pm(k);
-            d_buf(base + 7) = pspin(k, 0); d_buf(base + 8) = pspin(k, 1); d_buf(base + 9) = pspin(k, 2);
-            d_buf(base + 10) = static_cast<double>(pstype(k));
-            d_buf(base + 11) = prad(k);
-        });
-        auto rng = Kokkos::make_pair((size_t)0, (size_t)n_mem * PACK_STRIDE);
-        dcopy(Kokkos::subview(st.h_buf, rng), Kokkos::subview(st.d_buf, rng));
+        if constexpr (kHostAccessibleDevice) {
+            if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("pack_gather_apu");
+            auto px = raw(p.x); auto py = raw(p.y); auto pz = raw(p.z);
+            auto pvx = raw(p.vx); auto pvy = raw(p.vy); auto pvz = raw(p.vz);
+            auto pm = raw(p.mass); auto pspin = raw(p.spin_vec); auto pstype = raw(p.stellar_type);
+            auto prad = raw(p.stellar_radius);
+            double* hb = st.h_buf.data();
+            for (int i = 0; i < n_mem; i++) {
+                const int k = member_indices[i];
+                const int base = i * PACK_STRIDE;
+                hb[base + 0] = px(k);  hb[base + 1] = py(k);  hb[base + 2] = pz(k);
+                hb[base + 3] = pvx(k); hb[base + 4] = pvy(k); hb[base + 5] = pvz(k);
+                hb[base + 6] = pm(k);
+                hb[base + 7] = pspin(k, 0); hb[base + 8] = pspin(k, 1); hb[base + 9] = pspin(k, 2);
+                hb[base + 10] = static_cast<double>(pstype(k));
+                hb[base + 11] = prad(k);
+            }
+        } else {
+            for (int i = 0; i < n_mem; i++) st.h_idx(i) = member_indices[i];
+            st.upload_idx(n_mem);
+            auto d_idx = raw(st.d_idx);
+            auto d_buf = raw(st.d_buf);
+            auto px = raw(p.x); auto py = raw(p.y); auto pz = raw(p.z);
+            auto pvx = raw(p.vx); auto pvy = raw(p.vy); auto pvz = raw(p.vz);
+            auto pm = raw(p.mass); auto pspin = raw(p.spin_vec); auto pstype = raw(p.stellar_type);
+            auto prad = raw(p.stellar_radius);
+            small_for("pack_gather", n_mem, KOKKOS_LAMBDA(int i) {
+                int k = d_idx(i);
+                int base = i * PACK_STRIDE;
+                d_buf(base + 0) = px(k);  d_buf(base + 1) = py(k);  d_buf(base + 2) = pz(k);
+                d_buf(base + 3) = pvx(k); d_buf(base + 4) = pvy(k); d_buf(base + 5) = pvz(k);
+                d_buf(base + 6) = pm(k);
+                d_buf(base + 7) = pspin(k, 0); d_buf(base + 8) = pspin(k, 1); d_buf(base + 9) = pspin(k, 2);
+                d_buf(base + 10) = static_cast<double>(pstype(k));
+                d_buf(base + 11) = prad(k);
+            });
+            st.download_buf((size_t)n_mem * PACK_STRIDE);
+        }
         g_logh_prof.pack_xfer += wall_now() - t_x0;
     }
     auto h_buf = st.h_buf;
@@ -449,6 +467,16 @@ void SubsystemBatch::pack(const SubsystemManager& mgr, const Particles& p,
     tide_A.assign((size_t)n_sub * 9, 0.0);
     pert.clear();
     pert_off.assign(n_sub + 1, 0);
+    auto batch_multi_pn_spin = [&](int s) -> bool {
+        if (n_bodies[s] < 3 || g_collisional.c_code <= 0.0 || (g_collisional.pn_order & PN_SPIN) == 0) return false;
+        int n_pn = 0;
+        for (int b = 0; b < n_bodies[s]; b++) {
+            const int k = offset[s] + b;
+            if (flat_mass[k] > 0.0 && g_collisional.pn_body(flat_mass[k], flat_stype[k]))
+                if (++n_pn >= 2) return true;
+        }
+        return false;
+    };
     if (g_collisional.mstar && g_collisional.mstar_tide) {
         static const double pert_fac = std::getenv("NBODY_MSTAR_PERT_R") ? std::atof(std::getenv("NBODY_MSTAR_PERT_R")) : 3.0;
         static Kokkos::View<char*> mask;
@@ -458,7 +486,7 @@ void SubsystemBatch::pack(const SubsystemManager& mgr, const Particles& p,
         auto px = p.x, py = p.y, pz = p.z, pm = p.mass;
         for (int s = 0; s < n_sub; s++) {
             pert_off[s + 1] = pert_off[s];
-            if (!g_collisional.mstar_group(n_bodies[s], LOGH_MAX_BODIES)) continue;
+            if (!g_collisional.mstar_group(n_bodies[s], LOGH_MAX_BODIES, batch_multi_pn_spin(s))) continue;
             double M = 0, X[3] = {0, 0, 0};
             std::vector<int> idx(n_bodies[s]);
             for (int b = 0; b < n_bodies[s]; b++) {
@@ -552,54 +580,90 @@ void SubsystemBatch::unpack(SubsystemManager& mgr, Particles& p, const HostSourc
     constexpr int UNPACK_STRIDE = 7;
     const auto& member_indices = cached_member_indices;
     int n_mem = (int)member_indices.size();
-    double t_x0 = wall_now();
     Staging& st = staging();
-    st.reserve(n_mem, UNPACK_STRIDE);
-    g_logh_prof.unpack_xfer += wall_now() - t_x0;
-    for (int i = 0; i < n_mem; i++) st.h_idx(i) = member_indices[i];
-    for (int s = 0; s < n_sub; s++) {
-        const auto& sub = mgr.active[s];
-        int off = offset[s];
-        for (int b = 0; b < sub.n_bodies; b++) {
-            const int k = off + b;
-            int base = body_member[k] * UNPACK_STRIDE;
-            for (int c = 0; c < 3; c++) {
-                st.h_buf(base + c) = flat_pos_out[k * 3 + c];
-                st.h_buf(base + 3 + c) = flat_vel_out[k * 3 + c];
-            }
-            st.h_buf(base + 6) = flat_mass[k];
-            if (dst) {   // the caller's host copy (positions and velocities)
-                const int i = member_indices[body_member[k]] - dst->start;
-                dst->x[i] = flat_pos_out[k * 3 + 0];
-                dst->y[i] = flat_pos_out[k * 3 + 1];
-                dst->z[i] = flat_pos_out[k * 3 + 2];
-                dst->vx[i] = flat_vel_out[k * 3 + 0];
-                dst->vy[i] = flat_vel_out[k * 3 + 1];
-                dst->vz[i] = flat_vel_out[k * 3 + 2];
-                if (dst->m) dst->m[i] = flat_mass[k];
+    if constexpr (kHostAccessibleDevice) {
+        double t_x0 = wall_now();
+        if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("unpack_scatter_apu");
+        auto px = raw(p.x); auto py = raw(p.y); auto pz = raw(p.z);
+        auto pvx = raw(p.vx); auto pvy = raw(p.vy); auto pvz = raw(p.vz);
+        auto pcx = raw(p.cvx); auto pcy = raw(p.cvy); auto pcz = raw(p.cvz);
+        auto pm = raw(p.mass);
+        for (int s = 0; s < n_sub; s++) {
+            const auto& sub = mgr.active[s];
+            int off = offset[s];
+            for (int b = 0; b < sub.n_bodies; b++) {
+                const int k = off + b;
+                const int idx_p = member_indices[body_member[k]];
+                px(idx_p) = flat_pos_out[k * 3 + 0];
+                py(idx_p) = flat_pos_out[k * 3 + 1];
+                pz(idx_p) = flat_pos_out[k * 3 + 2];
+                pvx(idx_p) = flat_vel_out[k * 3 + 0];
+                pvy(idx_p) = flat_vel_out[k * 3 + 1];
+                pvz(idx_p) = flat_vel_out[k * 3 + 2];
+                pcx(idx_p) = 0.0; pcy(idx_p) = 0.0; pcz(idx_p) = 0.0;
+                pm(idx_p) = flat_mass[k];
+                if (dst) {
+                    const int i = idx_p - dst->start;
+                    dst->x[i] = flat_pos_out[k * 3 + 0];
+                    dst->y[i] = flat_pos_out[k * 3 + 1];
+                    dst->z[i] = flat_pos_out[k * 3 + 2];
+                    dst->vx[i] = flat_vel_out[k * 3 + 0];
+                    dst->vy[i] = flat_vel_out[k * 3 + 1];
+                    dst->vz[i] = flat_vel_out[k * 3 + 2];
+                    if (dst->m) dst->m[i] = flat_mass[k];
+                }
             }
         }
-    }
+        g_logh_prof.unpack_xfer += wall_now() - t_x0;
+    } else {
+        double t_x0 = wall_now();
+        st.reserve(n_mem, UNPACK_STRIDE);
+        g_logh_prof.unpack_xfer += wall_now() - t_x0;
+        for (int i = 0; i < n_mem; i++) st.h_idx(i) = member_indices[i];
+        for (int s = 0; s < n_sub; s++) {
+            const auto& sub = mgr.active[s];
+            int off = offset[s];
+            for (int b = 0; b < sub.n_bodies; b++) {
+                const int k = off + b;
+                int base = body_member[k] * UNPACK_STRIDE;
+                for (int c = 0; c < 3; c++) {
+                    st.h_buf(base + c) = flat_pos_out[k * 3 + c];
+                    st.h_buf(base + 3 + c) = flat_vel_out[k * 3 + c];
+                }
+                st.h_buf(base + 6) = flat_mass[k];
+                if (dst) {   // the caller's host copy (positions and velocities)
+                    const int i = member_indices[body_member[k]] - dst->start;
+                    dst->x[i] = flat_pos_out[k * 3 + 0];
+                    dst->y[i] = flat_pos_out[k * 3 + 1];
+                    dst->z[i] = flat_pos_out[k * 3 + 2];
+                    dst->vx[i] = flat_vel_out[k * 3 + 0];
+                    dst->vy[i] = flat_vel_out[k * 3 + 1];
+                    dst->vz[i] = flat_vel_out[k * 3 + 2];
+                    if (dst->m) dst->m[i] = flat_mass[k];
+                }
+            }
+        }
 
-    // Upload and scatter: write only modified particles back to device arrays
-    t_x0 = wall_now();
-    st.upload_idx(n_mem);
-    st.upload_buf((size_t)n_mem * UNPACK_STRIDE);
-    auto d_idx = raw(st.d_idx);
-    auto d_buf = raw(st.d_buf);
-    auto px = raw(p.x); auto py = raw(p.y); auto pz = raw(p.z);
-    auto pvx = raw(p.vx); auto pvy = raw(p.vy); auto pvz = raw(p.vz);
-    auto pcx = raw(p.cvx); auto pcy = raw(p.cvy); auto pcz = raw(p.cvz);
-    auto pm = raw(p.mass);
-    small_for("unpack_scatter", n_mem, KOKKOS_LAMBDA(int i) {
-        int k = d_idx(i);
-        int base = i * UNPACK_STRIDE;
-        px(k) = d_buf(base + 0); py(k) = d_buf(base + 1); pz(k) = d_buf(base + 2);
-        pvx(k) = d_buf(base + 3); pvy(k) = d_buf(base + 4); pvz(k) = d_buf(base + 5);
-        pcx(k) = 0.0; pcy(k) = 0.0; pcz(k) = 0.0;  // velocity replaced by the subsystem integrator
-        pm(k) = d_buf(base + 6);
-    });
-    g_logh_prof.unpack_xfer += wall_now() - t_x0;
+        // Upload and scatter: write only modified particles back to device arrays
+        t_x0 = wall_now();
+        st.upload_idx(n_mem);
+        st.upload_buf((size_t)n_mem * UNPACK_STRIDE);
+        auto d_idx = raw(st.d_idx);
+        auto d_buf = raw(st.d_buf);
+        auto px = raw(p.x); auto py = raw(p.y); auto pz = raw(p.z);
+        auto pvx = raw(p.vx); auto pvy = raw(p.vy); auto pvz = raw(p.vz);
+        auto pcx = raw(p.cvx); auto pcy = raw(p.cvy); auto pcz = raw(p.cvz);
+        auto pm = raw(p.mass);
+        small_for("unpack_scatter", n_mem, KOKKOS_LAMBDA(int i) {
+            int k = d_idx(i);
+            int base = i * UNPACK_STRIDE;
+            px(k) = d_buf(base + 0); py(k) = d_buf(base + 1); pz(k) = d_buf(base + 2);
+            pvx(k) = d_buf(base + 3); pvy(k) = d_buf(base + 4); pvz(k) = d_buf(base + 5);
+            pcx(k) = 0.0; pcy(k) = 0.0; pcz(k) = 0.0;  // velocity replaced by the subsystem integrator
+            pm(k) = d_buf(base + 6);
+        });
+        g_logh_prof.unpack_xfer += wall_now() - t_x0;
+    }
 
     // Write persistent auxiliary velocities and scales back to subsystems
     for (int s = 0; s < n_sub; s++) {
@@ -640,22 +704,33 @@ void SubsystemBatch::unpack(SubsystemManager& mgr, Particles& p, const HostSourc
         }
     }
     if (!spin_indices.empty()) {
-        t_x0 = wall_now();
+        double t_x0 = wall_now();
         int n_spin = (int)spin_indices.size();
-        st.reserve(n_spin, 3);
-        for (int i = 0; i < n_spin; i++) st.h_idx(i) = spin_indices[i];
-        std::memcpy(st.h_buf.data(), spin_values.data(), n_spin * 3 * sizeof(double));
-        st.upload_idx(n_spin);
-        st.upload_buf((size_t)n_spin * 3);
-        auto d_si = raw(st.d_idx);
-        auto d_sv = raw(st.d_buf);
-        auto pspin = raw(p.spin_vec);
-        small_for("spin_scatter", n_spin, KOKKOS_LAMBDA(int i) {
-            int k = d_si(i);
-            pspin(k, 0) = d_sv(i * 3 + 0);
-            pspin(k, 1) = d_sv(i * 3 + 1);
-            pspin(k, 2) = d_sv(i * 3 + 2);
-        });
+        if constexpr (kHostAccessibleDevice) {
+            if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("spin_scatter_apu");
+            auto pspin = raw(p.spin_vec);
+            for (int i = 0; i < n_spin; i++) {
+                int k = spin_indices[i];
+                pspin(k, 0) = spin_values[i * 3 + 0];
+                pspin(k, 1) = spin_values[i * 3 + 1];
+                pspin(k, 2) = spin_values[i * 3 + 2];
+            }
+        } else {
+            st.reserve(n_spin, 3);
+            for (int i = 0; i < n_spin; i++) st.h_idx(i) = spin_indices[i];
+            std::memcpy(st.h_buf.data(), spin_values.data(), n_spin * 3 * sizeof(double));
+            st.upload_idx(n_spin);
+            st.upload_buf((size_t)n_spin * 3);
+            auto d_si = raw(st.d_idx);
+            auto d_sv = raw(st.d_buf);
+            auto pspin = raw(p.spin_vec);
+            small_for("spin_scatter", n_spin, KOKKOS_LAMBDA(int i) {
+                int k = d_si(i);
+                pspin(k, 0) = d_sv(i * 3 + 0);
+                pspin(k, 1) = d_sv(i * 3 + 1);
+                pspin(k, 2) = d_sv(i * 3 + 2);
+            });
+        }
         g_logh_prof.unpack_xfer += wall_now() - t_x0;
     }
 }
@@ -688,7 +763,9 @@ void SubsystemBatch::unpack(SubsystemManager& mgr, Particles& p, const HostSourc
 // does besides collisions is integration error, left unbooked (visible in |dE/E|) and reported as the energy check.
 // ============================================================================
 static void mstar_integrate_one(SubsystemBatch& batch, int s, double G, double eta_gbs, double& dE_out, long& steps_out,
-                                bool& converged_out) {
+                                bool& converged_out, double& kappa_peak_out, bool& used_dev_out) {
+    kappa_peak_out = 1.0;
+    used_dev_out = false;
     const int nb = batch.n_bodies[s], off = batch.offset[s];
     const double dt = batch.dt_target[s];
     double* hpos = batch.flat_pos.data();
@@ -786,8 +863,15 @@ static void mstar_integrate_one(SubsystemBatch& batch, int s, double G, double e
         return T + U;
     };
     const double E0 = energy();
-    double E_ref = E0, pn_dE = 0.0, ext_dE = 0.0, t = 0.0;
+    double E_ref = E0, pn_dE = 0.0, ext_dE = 0.0, sd_dE = 0.0, t = 0.0;
     const bool tide = g_collisional.mstar_tide && (size_t)s * 9 + 8 < batch.tide_A.size();
+    static const bool sdar_pn = [] { const char* e = std::getenv("NBODY_SDAR_PN"); return !e || std::atoi(e) != 0; }();
+    static const bool sdar_ext = [] { const char* e = std::getenv("NBODY_SDAR_EXT"); return !e || std::atoi(e) != 0; }();
+    double ext_tidal_norm = 0.0, ext_share_norm = 0.0;
+    if (!tide && sdar_ext && s < (int)batch.ext_tidal.size()) {
+        ext_tidal_norm = batch.ext_tidal[s] * R_scale * R_scale * R_scale / M_total;
+        ext_share_norm = g_collisional.flyby_cm_eps * g_collisional.e_ref / E_scale;
+    }
     // perturbers in normalised units relative to the c.o.m. at the start (pos, vel) and in its frame
     std::vector<double> pert_n;
     if (tide && (size_t)s + 1 < batch.pert_off.size())
@@ -818,6 +902,11 @@ static void mstar_integrate_one(SubsystemBatch& batch, int s, double G, double e
         g.kmax = g_collisional.gbs_kmax;
         g.max_steps = max_steps;
         g.device = -1;   // device from mstar_crossover_n() bodies (NBODY_MSTAR_CROSSOVER), host engine below
+        g.sdar = g_collisional.sdar && (sdar_pn || n_pn == 0) && (n >= 3 || tide);
+        g.sdar_kref = g_collisional.sdar_kref;
+        g.sdar_c = g_collisional.sdar_c;
+        g.sdar_ext_tidal = ext_tidal_norm;
+        g.sdar_ext_share = ext_share_norm;
         if (tide) {      // a = A x about the c.o.m.: normalised A' = A T_scale^2; perturbers normalised
             g.tide = true;
             for (int q = 0; q < 9; q++) g.tide_A[q] = batch.tide_A[(size_t)s * 9 + q] * T_scale * T_scale;
@@ -842,6 +931,8 @@ static void mstar_integrate_one(SubsystemBatch& batch, int s, double G, double e
         t += g.t_reached;
         pn_dE += g.pn_dE;
         ext_dE += g.ext_dE;
+        sd_dE += g.sd_dE;
+        kappa_peak_out = std::max(kappa_peak_out, g.max_slowdown);
         if (g.status == 0 && g.ok) { reached = true; break; }
         if (g.status != 1) break;   // step limit
         // --- collision of state bodies ci < cj: merge into the compact member (BH) or the heavier, at the c.o.m.
@@ -933,22 +1024,94 @@ static void mstar_integrate_one(SubsystemBatch& batch, int s, double G, double e
             hmass[off + b] = 0.0;
         }
     }
-    // Energy check: the integration error (T + U change minus collisions minus PN work) over |E0|
-    const double err = std::fabs(energy() - E_ref - pn_dE - ext_dE) / (std::fabs(E0) + 1e-300);
+    // Energy check: the integration error (T + U change minus collisions minus PN/tide work minus SDAR jumps) over |E0|
+    const double err = std::fabs(energy() - E_ref - pn_dE - ext_dE - sd_dE) / (std::fabs(E0) + 1e-300);
     dE_out = reached ? err : 1e30;
     converged_out = reached;
     steps_out = steps;
+    used_dev_out = used_dev;
     batch.pn_dE[s] = pn_dE * E_scale;
     batch.ext_dE[s] = ext_dE * E_scale;
+    batch.sd_jump[s] = sd_dE * E_scale;
     batch.t_reached[s] = t * T_scale;
     batch.mstar_used[s] = 1;
-    batch.stat_mstar++;
-    batch.stat_mstar_dev += used_dev ? 1 : 0;
-    batch.stat_mstar_gbs += steps;
-    batch.stat_mstar_nmax = std::max(batch.stat_mstar_nmax, nb);
     if (!reached)
         std::printf("      MSTAR step limit %ld: n=%d t=%.3e of %.3e (normalised)\n", steps, nb, t, dt_norm);
 }
+
+#ifdef USE_MPI
+namespace {
+struct SubsysShmHeader {
+    alignas(64) int next_ticket;
+};
+struct SubsysShmSlotMeta {
+    double V_scale, R_scale, T_scale, E_scale;
+    double energy_error, t_reached, sd_jump, pn_dE, ext_dE, sd_kappa;
+    double stored_spins[6];
+    double wall_time;
+    long steps;
+    int converged;
+    int sec_used, peri_land, peri_miss, irk_sub;
+    int mstar_used, mstar_used_dev;
+    int has_scales, has_aux_vel, has_stored_spins;
+    int had_event;
+};
+struct SubsysShmArena {
+    MPI_Comm comm = MPI_COMM_NULL;
+    MPI_Win win = MPI_WIN_NULL;
+    char* base = nullptr;
+    size_t cap_bytes = 0;
+
+    void free_win() {
+        if (win != MPI_WIN_NULL) {
+            int init = 0, fin = 0;
+            MPI_Initialized(&init);
+            MPI_Finalized(&fin);
+            if (init && !fin) {
+                MPI_Win_unlock_all(win);
+                MPI_Win_free(&win);
+            }
+        }
+        win = MPI_WIN_NULL;
+        comm = MPI_COMM_NULL;
+        base = nullptr;
+        cap_bytes = 0;
+    }
+    char* ensure(size_t need_bytes) {
+        MPI_Comm nc = MPIComm::node_comm();
+        if (win != MPI_WIN_NULL && comm == nc && need_bytes <= cap_bytes) return base;
+        free_win();
+        comm = nc;
+        const size_t alloc_sz = std::max<size_t>((need_bytes + 4095ULL) & ~4095ULL, 4096ULL);
+        MPI_Info info = MPI_INFO_NULL;
+        MPI_CHECK(MPI_Info_create(&info));
+        MPI_CHECK(MPI_Info_set(info, "alloc_shared_noncontig", "false"));
+#if defined(MPI_VERSION) && MPI_VERSION >= 4
+        MPI_CHECK(MPI_Info_set(info, "mpi_assert_memory_alloc_kinds", "system"));
+#endif
+        void* ptr = nullptr;
+        const MPI_Aint rbytes = MPIComm::shm_rank() == 0 ? (MPI_Aint)alloc_sz : 0;
+        MPI_CHECK(MPI_Win_allocate_shared(rbytes, 8, info, nc, &ptr, &win));
+        MPI_CHECK(MPI_Info_free(&info));
+        if (MPIComm::shm_rank() > 0) {
+            MPI_Aint sz0 = 0;
+            int disp0 = 0;
+            MPI_CHECK(MPI_Win_shared_query(win, 0, &sz0, &disp0, &ptr));
+        }
+        base = static_cast<char*>(ptr);
+        MPI_CHECK(MPI_Win_lock_all(MPI_MODE_NOCHECK, win));
+        cap_bytes = alloc_sz;
+        return base;
+    }
+};
+SubsysShmArena& subsys_shm_arena() {
+    static SubsysShmArena a;
+    static bool hook = (Kokkos::push_finalize_hook([] { a.free_win(); }), true);
+    (void)hook;
+    return a;
+}
+} // namespace
+#endif
 
 void logh_integrate_batch_gpu(SubsystemBatch& batch, double G, double eta_gbs) {
     int n_sub = batch.n_subsystems;
@@ -991,26 +1154,57 @@ void logh_integrate_batch_gpu(SubsystemBatch& batch, double G, double eta_gbs) {
                                                                          : 2;
     const int host_threads = Kokkos::DefaultHostExecutionSpace().concurrency();
     const bool serial_subs = n_sub == 1 || n_sub <= stage_par_max;
-    // MSTAR subsystems first, one after the other on this thread (device kernels are not launched from inside the
-    // host-parallel loop below)
+    // MSTAR subsystems: groups routed to device run serially on this thread; host MSTAR groups run inside
+    // work-stealing when OMP_NUM_THREADS == 1 (pure MPI ranks, thread_local mstar::System) or serially here
     batch.mstar_used.assign(n_sub, 0);
     batch.pn_dE.assign(n_sub, 0.0);
     batch.ext_dE.assign(n_sub, 0.0);
     batch.stat_mstar = batch.stat_mstar_dev = batch.stat_mstar_nmax = 0;
     batch.stat_mstar_gbs = 0;
     std::vector<char> is_mstar(n_sub, 0);
+    std::vector<char> is_mstar_dev(n_sub, 0);
+    std::vector<long> mstar_steps_sub(n_sub, 0);
+    std::vector<char> mstar_used_dev_sub(n_sub, 0);
+    static const int shm_steal_min = std::getenv("NBODY_MPI_SHM_MIN_SUB")
+                                         ? std::atoi(std::getenv("NBODY_MPI_SHM_MIN_SUB"))
+                                         : 2;
+    (void)shm_steal_min;
+#ifdef USE_MPI
+    const bool use_mpi_shm_steal = MPIComm::is_distributed() && MPIComm::all_same_node() && MPIComm::shm_enabled() &&
+                                   !gauss_irk_on() && n_sub >= shm_steal_min;
+#else
+    const bool use_mpi_shm_steal = false;
+#endif
+    const bool steal_host_mstar = (host_threads <= 1) && use_mpi_shm_steal;
+    auto sub_multi_pn_spin = [&](int s) -> bool {
+        const int nb = h_nbod(s), off = h_off(s);
+        if (nb < 3 || g_collisional.c_code <= 0.0 || (g_collisional.pn_order & PN_SPIN) == 0) return false;
+        int n_pn = 0;
+        for (int b = 0; b < nb; b++) {
+            const double mb = h_mass(off + b);
+            if (mb > 0.0 && g_collisional.pn_body(mb, batch.flat_stype[off + b]))
+                if (++n_pn >= 2) return true;
+        }
+        return false;
+    };
     double mstar_max_dE = 0.0, mstar_min_dE = 1e30;
     int mstar_caps = 0;
     for (int s = 0; s < n_sub; s++) {
-        if (!g_collisional.mstar_group(h_nbod(s), LOGH_MAX_BODIES)) continue;
+        if (!g_collisional.mstar_group(h_nbod(s), LOGH_MAX_BODIES, sub_multi_pn_spin(s))) continue;
         is_mstar[s] = 1;
+        const bool dev_grp = h_nbod(s) >= mstar_crossover_n();
+        is_mstar_dev[s] = dev_grp ? 1 : 0;
+        if (!dev_grp && steal_host_mstar) continue;
         const double t_s0 = wall_now();
-        double dE = 0;
+        double dE = 0, kp = 1.0;
         long steps = 0;
-        bool conv = false;
-        mstar_integrate_one(batch, s, G, eta_gbs, dE, steps, conv);
+        bool conv = false, udev = false;
+        mstar_integrate_one(batch, s, G, eta_gbs, dE, steps, conv, kp, udev);
+        sd_kappa_sub[s] = kp;
         h_eerr(s) = dE;
         h_conv(s) = conv ? 1 : 0;
+        mstar_steps_sub[s] = steps;
+        mstar_used_dev_sub[s] = udev ? 1 : 0;
         gbs_per_sub[s] = (int)std::min<long>(steps, std::numeric_limits<int>::max());
         mstar_max_dE = std::max(mstar_max_dE, dE);
         mstar_min_dE = std::min(mstar_min_dE, dE);
@@ -1831,18 +2025,10 @@ void logh_integrate_batch_gpu(SubsystemBatch& batch, double G, double eta_gbs) {
         t_sub[s] = wall_now() - t_s0;
     };
     const double t_i0 = wall_now();
-    if (serial_subs) {   // most deep-level batches: one subsystem after the other, GBS stages in parallel
-        max_dE = std::numeric_limits<double>::lowest();
-        min_dE = std::numeric_limits<double>::max();
-        for (int s = 0; s < n_sub; s++) integrate_one(s, total_gbs_steps, max_dE, min_dE, cap_hit);
-    } else {
-        // Longest first (LPT): with dynamic scheduling a long integration started last leaves the other threads
-        // idle at the end of the batch. Cost estimate: n^2 x orbits per interval of the tightest bound pair (the
-        // GBS steps follow the orbits). Each subsystem's result does not depend on the order
-        std::vector<int> order(n_sub);
+    auto compute_lpt_order = [&](const std::vector<int>& work_subs) {
+        std::vector<int> order = work_subs;
         std::vector<double> cost(n_sub, 0.0);
-        for (int s = 0; s < n_sub; s++) {
-            order[s] = s;
+        for (int s : work_subs) {
             const int nb = h_nbod(s), off = h_off(s);
             double orbits = 1.0;
             for (int i = 0; i < nb; i++)
@@ -1863,6 +2049,262 @@ void logh_integrate_batch_gpu(SubsystemBatch& batch, double G, double eta_gbs) {
             cost[s] = (double)nb * nb * orbits;
         }
         std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return cost[x] > cost[y]; });
+        return order;
+    };
+
+#ifdef USE_MPI
+    if (use_mpi_shm_steal) {
+        std::vector<int> work_subs;
+        work_subs.reserve(n_sub);
+        for (int s = 0; s < n_sub; s++) {
+            if (!is_mstar[s] || (!is_mstar_dev[s] && steal_host_mstar)) work_subs.push_back(s);
+        }
+        const int n_work = (int)work_subs.size();
+        if (n_work > 0) {
+            // Save pre-integration input arrays for any rare collision/non-converged local replay
+            const std::vector<double> orig_mass = batch.flat_mass;
+            const std::vector<double> orig_V = batch.stored_V_scale, orig_R = batch.stored_R_scale;
+            const std::vector<double> orig_T = batch.stored_T_scale, orig_E = batch.stored_E_scale;
+            const std::vector<char> orig_scales_set = batch.stored_scales_set;
+            const std::vector<char> orig_has_aux = batch.has_stored_aux_vel;
+            const std::vector<double> orig_aux = batch.stored_aux_vel;
+            const std::vector<char> orig_has_spins = batch.has_stored_spins;
+            const std::vector<double> orig_spins = batch.stored_spins;
+            const std::vector<double> orig_flat_spin = batch.flat_spin;
+
+            const size_t total_bodies = batch.flat_mass.size();
+            const size_t hdr_bytes = (sizeof(SubsysShmHeader) + 63ULL) & ~63ULL;
+            const size_t meta_bytes = ((size_t)n_sub * sizeof(SubsysShmSlotMeta) + 63ULL) & ~63ULL;
+            // Per-body payload: pos_out[3], vel_out[3], mass[1], aux_vel[3], flat_spin[3] = 13 doubles per body
+            const size_t body_bytes = total_bodies * 13ULL * sizeof(double);
+            SubsysShmArena& arena = subsys_shm_arena();
+            char* shm_raw = arena.ensure(hdr_bytes + meta_bytes + body_bytes);
+            auto* shm_hdr = reinterpret_cast<SubsysShmHeader*>(shm_raw);
+            auto* shm_meta = reinterpret_cast<SubsysShmSlotMeta*>(shm_raw + hdr_bytes);
+            auto* shm_body = reinterpret_cast<double*>(shm_raw + hdr_bytes + meta_bytes);
+
+            if (MPIComm::shm_rank() == 0) {
+                std::atomic_ref<int>(shm_hdr->next_ticket).store(0, std::memory_order_relaxed);
+            }
+            MPI_CHECK(MPI_Win_sync(arena.win));
+            MPI_CHECK(MPI_Barrier(arena.comm));
+            MPI_CHECK(MPI_Win_sync(arena.win));
+
+            const std::vector<int> order = compute_lpt_order(work_subs);
+            std::vector<char> computed_here(n_sub, 0);
+
+            auto run_stolen_sub = [&](int s) {
+                computed_here[s] = 1;
+                if (is_mstar[s]) {
+                    const double t_s0 = wall_now();
+                    double dE = 0, kp = 1.0;
+                    long steps = 0;
+                    bool conv = false, udev = false;
+                    mstar_integrate_one(batch, s, G, eta_gbs, dE, steps, conv, kp, udev);
+                    sd_kappa_sub[s] = kp;
+                    h_eerr(s) = dE;
+                    h_conv(s) = conv ? 1 : 0;
+                    mstar_steps_sub[s] = steps;
+                    mstar_used_dev_sub[s] = udev ? 1 : 0;
+                    gbs_per_sub[s] = (int)std::min<long>(steps, std::numeric_limits<int>::max());
+                    t_sub[s] = wall_now() - t_s0;
+                } else {
+                    int dummy_gbs = 0, dummy_caps = 0;
+                    double dummy_mx = -1e300, dummy_mn = 1e300;
+                    integrate_one(s, dummy_gbs, dummy_mx, dummy_mn, dummy_caps);
+                }
+                const int nb = h_nbod(s), off = h_off(s);
+                SubsysShmSlotMeta& m = shm_meta[s];
+                m.V_scale = batch.stored_V_scale[s];
+                m.R_scale = batch.stored_R_scale[s];
+                m.T_scale = batch.stored_T_scale[s];
+                m.E_scale = batch.stored_E_scale[s];
+                m.has_scales = batch.stored_scales_set[s] ? 1 : 0;
+                m.has_aux_vel = batch.has_stored_aux_vel[s] ? 1 : 0;
+                m.has_stored_spins = batch.has_stored_spins[s] ? 1 : 0;
+                for (int c = 0; c < 6; c++) m.stored_spins[c] = batch.stored_spins[s * 6 + c];
+                m.energy_error = h_eerr(s);
+                m.converged = h_conv(s);
+                m.steps = is_mstar[s] ? mstar_steps_sub[s] : (long)gbs_per_sub[s];
+                m.t_reached = batch.t_reached[s];
+                m.sd_jump = batch.sd_jump[s];
+                m.pn_dE = batch.pn_dE[s];
+                m.ext_dE = batch.ext_dE[s];
+                m.sd_kappa = sd_kappa_sub[s];
+                m.sec_used = sec_used_sub[s];
+                m.peri_land = peri_land[s];
+                m.peri_miss = peri_miss[s];
+                m.irk_sub = irk_sub[s];
+                m.mstar_used = batch.mstar_used[s] ? 1 : 0;
+                m.mstar_used_dev = mstar_used_dev_sub[s] ? 1 : 0;
+                m.wall_time = t_sub[s];
+                m.had_event = (!batch.collisions[s].empty() || !h_conv(s)) ? 1 : 0;
+
+                double* sb = shm_body + (size_t)off * 13ULL;
+                const int av_off = batch.stored_aux_vel_offsets[s] * 3;
+                for (int b = 0; b < nb; b++) {
+                    double* row = sb + (size_t)b * 13ULL;
+                    for (int c = 0; c < 3; c++) {
+                        row[c]     = h_pos_out((off + b) * 3 + c);
+                        row[3 + c] = h_vel_out((off + b) * 3 + c);
+                        row[7 + c] = m.has_aux_vel ? batch.stored_aux_vel[av_off + b * 3 + c] : 0.0;
+                        row[10 + c] = batch.has_flat_spin ? batch.flat_spin[(off + b) * 3 + c] : 0.0;
+                    }
+                    row[6] = h_mass(off + b);
+                }
+            };
+
+            auto worker_loop = [&]() {
+                std::atomic_ref<int> ticket(shm_hdr->next_ticket);
+                while (true) {
+                    const int k = ticket.fetch_add(1, std::memory_order_relaxed);
+                    if (k >= n_work) break;
+                    run_stolen_sub(order[k]);
+                }
+            };
+
+            if (serial_subs || host_threads <= 1) {
+                worker_loop();
+            } else {
+                Kokkos::parallel_for("logh_shm_steal",
+                    Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, host_threads),
+                    [&](int) { worker_loop(); });
+            }
+
+            MPI_CHECK(MPI_Win_sync(arena.win));
+            MPI_CHECK(MPI_Barrier(arena.comm));
+            MPI_CHECK(MPI_Win_sync(arena.win));
+
+            // Deterministic unpack of slots 0..n_sub-1 across all ranks (replaying rare collision/event slots locally)
+            for (int s : work_subs) {
+                const SubsysShmSlotMeta& m = shm_meta[s];
+                const int nb = h_nbod(s), off = h_off(s);
+                const int av_off = batch.stored_aux_vel_offsets[s] * 3;
+                if (m.had_event) {
+                    if (!computed_here[s]) {
+                        for (int b = 0; b < nb; b++) h_mass(off + b) = orig_mass[off + b];
+                        batch.stored_V_scale[s] = orig_V[s];
+                        batch.stored_R_scale[s] = orig_R[s];
+                        batch.stored_T_scale[s] = orig_T[s];
+                        batch.stored_E_scale[s] = orig_E[s];
+                        batch.stored_scales_set[s] = orig_scales_set[s];
+                        batch.has_stored_aux_vel[s] = orig_has_aux[s];
+                        if (orig_has_aux[s]) {
+                            for (int q = 0; q < nb * 3; q++) batch.stored_aux_vel[av_off + q] = orig_aux[av_off + q];
+                        }
+                        batch.has_stored_spins[s] = orig_has_spins[s];
+                        for (int c = 0; c < 6; c++) batch.stored_spins[s * 6 + c] = orig_spins[s * 6 + c];
+                        if (batch.has_flat_spin) {
+                            for (int q = 0; q < nb * 3; q++) batch.flat_spin[off * 3 + q] = orig_flat_spin[off * 3 + q];
+                        }
+                        batch.collisions[s].clear();
+                        batch.coll_dE[s] = 0.0;
+                        peri_land[s] = peri_miss[s] = sec_used_sub[s] = irk_sub[s] = 0;
+                        if (is_mstar[s]) {
+                            const double t_s0 = wall_now();
+                            double dE = 0, kp = 1.0;
+                            long steps = 0;
+                            bool conv = false, udev = false;
+                            mstar_integrate_one(batch, s, G, eta_gbs, dE, steps, conv, kp, udev);
+                            sd_kappa_sub[s] = kp;
+                            h_eerr(s) = dE;
+                            h_conv(s) = conv ? 1 : 0;
+                            mstar_steps_sub[s] = steps;
+                            mstar_used_dev_sub[s] = udev ? 1 : 0;
+                            gbs_per_sub[s] = (int)std::min<long>(steps, std::numeric_limits<int>::max());
+                            t_sub[s] = wall_now() - t_s0;
+                        } else {
+                            int dummy_gbs = 0, dummy_caps = 0;
+                            double dummy_mx = -1e300, dummy_mn = 1e300;
+                            integrate_one(s, dummy_gbs, dummy_mx, dummy_mn, dummy_caps);
+                        }
+                    }
+                    continue;
+                }
+
+                // Fast path: read result directly from shared window slot s
+                const double* sb = shm_body + (size_t)off * 13ULL;
+                for (int b = 0; b < nb; b++) {
+                    const double* row = sb + (size_t)b * 13ULL;
+                    for (int c = 0; c < 3; c++) {
+                        h_pos_out((off + b) * 3 + c) = row[c];
+                        h_vel_out((off + b) * 3 + c) = row[3 + c];
+                        if (m.has_aux_vel) batch.stored_aux_vel[av_off + b * 3 + c] = row[7 + c];
+                        if (batch.has_flat_spin) batch.flat_spin[(off + b) * 3 + c] = row[10 + c];
+                    }
+                    h_mass(off + b) = row[6];
+                }
+                batch.stored_V_scale[s] = m.V_scale;
+                batch.stored_R_scale[s] = m.R_scale;
+                batch.stored_T_scale[s] = m.T_scale;
+                batch.stored_E_scale[s] = m.E_scale;
+                batch.stored_scales_set[s] = (char)m.has_scales;
+                batch.has_stored_aux_vel[s] = (char)m.has_aux_vel;
+                batch.has_stored_spins[s] = (char)m.has_stored_spins;
+                for (int c = 0; c < 6; c++) batch.stored_spins[s * 6 + c] = m.stored_spins[c];
+                h_eerr(s) = m.energy_error;
+                h_conv(s) = m.converged;
+                gbs_per_sub[s] = (int)std::min<long>(m.steps, std::numeric_limits<int>::max());
+                if (is_mstar[s]) {
+                    mstar_steps_sub[s] = m.steps;
+                    mstar_used_dev_sub[s] = (char)m.mstar_used_dev;
+                    batch.mstar_used[s] = (char)m.mstar_used;
+                }
+                batch.t_reached[s] = m.t_reached;
+                batch.sd_jump[s] = m.sd_jump;
+                batch.pn_dE[s] = m.pn_dE;
+                batch.ext_dE[s] = m.ext_dE;
+                sd_kappa_sub[s] = m.sd_kappa;
+                sec_used_sub[s] = m.sec_used;
+                peri_land[s] = m.peri_land;
+                peri_miss[s] = m.peri_miss;
+                irk_sub[s] = m.irk_sub;
+                t_sub[s] = m.wall_time;
+
+                if (!computed_here[s] && !is_mstar[s]) {
+                    const double err = m.converged && g_collisional.e_ref > 0.0
+                                           ? m.energy_error * m.E_scale / g_collisional.e_ref : 0.0;
+                    if (gbs_per_sub[s] >= 1000) {
+                        g_stall.note_logh(gbs_per_sub[s], h_dt(s) * TIME_UNIT_MYR, &batch.flat_pid[off],
+                                          &orig_mass[off], nb);
+                    }
+                    (void)err;
+                }
+            }
+        }
+        // Deterministically accumulate reductions in index order 0..n_sub-1
+        max_dE = std::numeric_limits<double>::lowest();
+        min_dE = std::numeric_limits<double>::max();
+        total_gbs_steps = 0;
+        cap_hit = 0;
+        bool any_non_mstar = false;
+        for (int s = 0; s < n_sub; s++) {
+            if (is_mstar[s]) {
+                mstar_max_dE = std::max(mstar_max_dE, h_eerr(s));
+                mstar_min_dE = std::min(mstar_min_dE, h_eerr(s));
+                if (!h_conv(s)) mstar_caps++;
+            } else {
+                any_non_mstar = true;
+                total_gbs_steps += gbs_per_sub[s];
+                max_dE = std::max(max_dE, h_eerr(s));
+                min_dE = std::min(min_dE, h_eerr(s));
+                if (!h_conv(s)) cap_hit++;
+            }
+        }
+        if (!any_non_mstar) { max_dE = 0.0; min_dE = 1e30; }
+    } else
+#endif
+    if (serial_subs) {   // most deep-level batches: one subsystem after the other, GBS stages in parallel
+        max_dE = std::numeric_limits<double>::lowest();
+        min_dE = std::numeric_limits<double>::max();
+        for (int s = 0; s < n_sub; s++) integrate_one(s, total_gbs_steps, max_dE, min_dE, cap_hit);
+    } else {
+        // Longest first (LPT): with dynamic scheduling a long integration started last leaves the other threads
+        // idle at the end of the batch. Cost estimate: n^2 x orbits per interval of the tightest bound pair (the
+        // GBS steps follow the orbits). Each subsystem's result does not depend on the order
+        std::vector<int> all_subs(n_sub);
+        for (int s = 0; s < n_sub; s++) all_subs[s] = s;
+        const std::vector<int> order = compute_lpt_order(all_subs);
         Kokkos::parallel_reduce("logh_batch_host", HostPolicy(0, n_sub).set_chunk_size(1),
                                 [&](int k, int& gbs, double& mx, double& mn, int& caps) {
                                     integrate_one(order[k], gbs, mx, mn, caps);
@@ -1871,7 +2313,14 @@ void logh_integrate_batch_gpu(SubsystemBatch& batch, double G, double eta_gbs) {
                                 Kokkos::Min<double>(min_dE), Kokkos::Sum<int>(cap_hit));
     }
     g_logh_prof.integ += wall_now() - t_i0;
-    for (int s = 0; s < n_sub; s++) total_gbs_steps += is_mstar[s] ? gbs_per_sub[s] : 0;
+    for (int s = 0; s < n_sub; s++) {
+        if (!is_mstar[s]) continue;
+        total_gbs_steps += gbs_per_sub[s];
+        batch.stat_mstar++;
+        batch.stat_mstar_dev += mstar_used_dev_sub[s] ? 1 : 0;
+        batch.stat_mstar_gbs += mstar_steps_sub[s];
+        batch.stat_mstar_nmax = std::max(batch.stat_mstar_nmax, h_nbod(s));
+    }
     if (batch.stat_mstar > 0) {
         max_dE = std::max(max_dE, mstar_max_dE);
         min_dE = std::min(min_dE, mstar_min_dE);

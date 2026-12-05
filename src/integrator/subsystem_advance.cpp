@@ -78,6 +78,11 @@ struct RangeMirror {
     static DeviceStaging& staging() { return DeviceStaging::get<7>(); }   // a host twin in a host subtree
     // nf = 6: positions and velocities, 7: also masses
     void pull(Particles& p, int nf) {
+        if constexpr (kHostAccessibleDevice) {
+            if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("range_mirror_pull");
+            (void)nf;
+            return;
+        }
         DeviceStaging& st = staging();
         const int n = (int)members.size();
         auto d_idx = raw(st.d_idx);
@@ -97,6 +102,10 @@ struct RangeMirror {
         }
     }
     void push(Particles& p) {   // positions and velocities
+        if constexpr (kHostAccessibleDevice) {
+            (void)p;
+            return;
+        }
         DeviceStaging& st = staging();
         const int n = (int)members.size();
         for (int f = 0; f < 6; f++) {
@@ -116,6 +125,17 @@ struct RangeMirror {
     // member_slots: global indices in [s, s + n) (any order, repeats allowed)
     RangeMirror(Particles& p, int s, int n, std::vector<int> member_slots)
         : start(s), count(n), members(std::move(member_slots)) {
+        if constexpr (kHostAccessibleDevice) {
+            if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("range_mirror_init");
+            col[X] = HostCol(p.x.data() + s, n);
+            col[Y] = HostCol(p.y.data() + s, n);
+            col[Z] = HostCol(p.z.data() + s, n);
+            col[VX] = HostCol(p.vx.data() + s, n);
+            col[VY] = HostCol(p.vy.data() + s, n);
+            col[VZ] = HostCol(p.vz.data() + s, n);
+            col[M] = HostCol(p.mass.data() + s, n);
+            return;
+        }
         std::sort(members.begin(), members.end());
         members.erase(std::unique(members.begin(), members.end()), members.end());
         if ((int)hbuf().extent(0) < NF * n) Kokkos::realloc(Kokkos::WithoutInitializing, hbuf(), NF * n);

@@ -45,12 +45,12 @@ else
 fi
 
 WORK_ROOT="${WORK_ROOT:-/ptmp/${USER}/rumi_viper}"
-EXE="${RUMI_EXE:-${WORK_ROOT}/build-viper-mi300a/nbody-kokkos}"
+EXE="${RUMI_EXE:-${WORK_ROOT}/build-viper-mi300a/rumi}"
 RUN_DIR="${RUN_DIR:-${WORK_ROOT}/runs/kroupa_32k}"
 CFG_SRC="${CAMPAIGN_DIR}/config_kroupa_binaries_32k.txt"
 
 if [[ ! -x "${EXE}" ]]; then
-    echo "ERROR: nbody-kokkos binary not found at ${EXE}. Submit build_viper_mi300a.slurm first." >&2
+    echo "ERROR: rumi binary not found at ${EXE}. Submit build_viper_mi300a.slurm first." >&2
     exit 1
 fi
 

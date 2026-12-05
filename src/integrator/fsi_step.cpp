@@ -1,4 +1,5 @@
 #include "small_for.h"
+#include "n2_sinkset.h"
 #include "integrator_internal.h"
 #include "forces.h"
 #include "constants.h"
@@ -8,6 +9,8 @@
 #include "fmm.h"
 #ifdef ENABLE_COLLISIONAL
 #include "collisional_config.h"
+#include "post_newtonian_core.h"
+#include "stellar_cache.h"
 #include "subsystem.h"
 #include "cm_tide.h"
 #endif
@@ -43,7 +46,7 @@ void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
 
 
 
-    (void)N;
+    n2_detail::SinkSetScope n2_set(N);
     acceleration_and_timestep_range(dp.local, my_start, my_count, 0, N, G, soft2, eta);
     Kokkos::fence("integrator.cpp:104");
 
@@ -163,6 +166,72 @@ void fmm_self_acceleration(Particles& p, const Kokkos::View<double*>& x, const K
 
 void fmm_self_acceleration_range(Particles& p, int start, int count, double G, double soft2) {
     fmm_self_acceleration(p, p.x, p.y, p.z, start, count, G, soft2);
+}
+
+void fmm_self_acceleration_distributed(DistributedParticles& dp, int start, int count, double G, double soft2) {
+    if (count <= 0) return;
+    Particles& p = dp.local;
+    const FmmParams prm = make_fmm_params(p, G, soft2);
+    int slice_start = start, slice_count = count;
+    dp.get_force_slice(start, count, slice_start, slice_count);
+    fmm_accelerations(p.x, p.y, p.z, p.mass, fmm_sid_view(p), start, count, prm,
+                      p.ax, p.ay, p.az, nullptr, slice_start, slice_count);
+    Kokkos::fence();
+    if (use_nonblocking_mpi) {
+        dp.iallgather_accelerations_subset(start, count, 0);
+        dp.wait_and_unpack_accelerations(start, count, 0);
+    } else {
+        dp.allgather_accelerations_subset(start, count);
+    }
+}
+
+void fmm_self_acceleration_and_gradient_distributed(DistributedParticles& dp, int start, int count,
+                                                    double G, double soft2, double dt) {
+    if (count <= 0) return;
+    Particles& p = dp.local;
+    const FmmParams prm = make_fmm_params(p, G, soft2);
+    int slice_start = start, slice_count = count;
+    dp.get_force_slice(start, count, slice_start, slice_count);
+    auto sync_pass1 = [&]() {
+        if (use_nonblocking_mpi) {
+            dp.iallgather_accelerations_subset(start, count, 0);
+            dp.wait_and_unpack_accelerations(start, count, 0);
+        } else {
+            dp.allgather_accelerations_subset(start, count);
+        }
+    };
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), start, count, prm,
+                                   dt * dt * GRAD_COEFF, p.ax, p.ay, p.az,
+                                   p.scratch1, p.scratch2, p.scratch3, -1, nullptr,
+                                   {}, {}, {}, slice_start, slice_count, sync_pass1);
+    if (slice_count > 0) {
+        RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+        RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+#ifdef ENABLE_COLLISIONAL
+        RawView gm{p.collisional ? p.grad_mag.data() : nullptr};
+        const double inv_dt2 = 1.0 / (dt * dt);
+        small_for("fmm_grad_apply_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+            const int i = slice_start + ii;
+            const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+            pax(i) += dgx; pay(i) += dgy; paz(i) += dgz;
+            if (gm.ptr) gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz) * inv_dt2;
+        });
+#else
+        small_for("fmm_grad_apply_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+            const int i = slice_start + ii;
+            pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+        });
+#endif
+        Kokkos::fence();
+    }
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        const int f[4] = {1, 2, 3, 4};
+        dp.allgather_fields(&start, &count, 1, f, 4);
+        return;
+    }
+#endif
+    dp.allgather_accelerations_subset(start, count);
 }
 
 void fmm_cross_acceleration(Particles& p, int slow_start, int slow_count, int fast_count, double G, double soft2) {
@@ -416,9 +485,34 @@ void fsi_step(Particles& p, int start, int count,
 // get the mass-weighted mean of their (outside) accelerations instead of their own: v_i += (a_mean - a_i) dt after
 // the kick (momentum exact); the tidal remainder acts inside MSTAR, continuously
 static void mstar_com_kicks(Particles& p, int start, int count, double dt) {
+    const bool check_pn_spin = g_collisional.mstar && g_collisional.c_code > 0.0 && (g_collisional.pn_order & PN_SPIN) != 0;
+    std::vector<double> hm;
+    StellarPropsCache* props = nullptr;
+    if (check_pn_spin) {
+        props = &StellarPropsCache::get();
+        props->ensure(p);
+        hm.resize(p.N);
+        if (host_exec() || kHostAccessibleDevice) {
+            if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("mstar_com_kicks_mass");
+            std::copy(p.mass.data(), p.mass.data() + p.N, hm.begin());
+        } else {
+            auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.mass);
+            std::copy(h.data(), h.data() + p.N, hm.begin());
+        }
+    }
     std::vector<int> off{0}, idx;
     for (const auto& sub : g_subsystem_mgr.active) {
-        if (!g_collisional.mstar_group(sub.n_bodies, LOGH_MAX_BODIES)) continue;
+        bool multi_pn_spin = false;
+        if (check_pn_spin && sub.n_bodies >= 3) {
+            int n_pn = 0;
+            for (int pid : sub.particle_ids) {
+                const int i = g_subsystem_mgr.safe_pid_to_idx(pid);
+                if (i < 0 || i >= p.N || !(hm[i] > 0.0)) continue;
+                const int kw = props->type_of(p, pid);
+                if (g_collisional.pn_body(hm[i], kw) && ++n_pn >= 2) { multi_pn_spin = true; break; }
+            }
+        }
+        if (!g_collisional.mstar_group(sub.n_bodies, LOGH_MAX_BODIES, multi_pn_spin)) continue;
         bool in = true;
         const size_t o = idx.size();
         for (int pid : sub.particle_ids) {
@@ -493,8 +587,12 @@ void fsi_step_distributed(DistributedParticles& dp, int start, int count,
                           double G, double soft2, double dt,
                           bool forces_valid,
                           bool tree_prebuilt,
-                          int global_tree_subset) {
+                          int global_tree_subset,
+                          bool force_direct_n2) {
     if (count <= 0) return;
+#ifdef ENABLE_COLLISIONAL
+    cm_tide::KickSrcScope cmt_src(start, count, dt, G);   // self kicks: the set is its own source
+#endif
 
     // Global tree mode: use subset monopoles from the once-built global tree
     if (global_tree_subset >= 0) {
@@ -587,8 +685,9 @@ void fsi_step_distributed(DistributedParticles& dp, int start, int count,
         return;
     }
 
-    bool tree_mode = use_tree && count >= tree_threshold;
-    long long self_pairs = (long long)count * count;
+    bool tree_mode = !force_direct_n2 && (use_tree && count >= tree_threshold);
+    bool fmm_mode = !force_direct_n2 && (use_fmm && count >= fmm_threshold);
+    long long self_pairs = fmm_mode ? 0LL : (long long)count * count;
 
     // Sync packed positions for vectorized kernel loads
     g_profiler.start();
@@ -597,6 +696,14 @@ void fsi_step_distributed(DistributedParticles& dp, int start, int count,
 
     // U kick (dt/6) - force then kick (separate, matching FROST)
     if (forces_valid) {
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else if (fmm_mode) {
+        g_profiler.start();
+        fmm_self_acceleration_distributed(dp, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE);
         g_profiler.start();
         force_err_inject(dp.local, start, count, count);
         kick_velocities(dp.local, start, count, dt * FSI_KICK);
@@ -653,7 +760,15 @@ void fsi_step_distributed(DistributedParticles& dp, int start, int count,
     g_profiler.stop(StepProfiler::PACK_DATA);
 
     // U-tilde kick (2dt/3) with gradient correction
-    if (tree_mode) {
+    if (fmm_mode) {
+        g_profiler.start();
+        fmm_self_acceleration_and_gradient_distributed(dp, start, count, G, soft2, dt);
+        g_profiler.stop(StepProfiler::SELF_GRAD);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_MOD_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else if (tree_mode) {
         // Tree mode: force + gradient correction + kick
         // Refresh positions (O(N)) instead of rebuilding tree (O(N log N))
         g_profiler.start();
@@ -720,7 +835,15 @@ void fsi_step_distributed(DistributedParticles& dp, int start, int count,
     g_profiler.stop(StepProfiler::PACK_DATA);
 
     // U kick (dt/6) - force then kick
-    if (tree_mode) {
+    if (fmm_mode) {
+        g_profiler.start();
+        fmm_self_acceleration_distributed(dp, start, count, G, soft2);
+        g_profiler.stop(StepProfiler::SELF_FORCE);
+        g_profiler.start();
+        force_err_inject(dp.local, start, count, count);
+        kick_velocities(dp.local, start, count, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    } else if (tree_mode) {
         g_profiler.start();
         g_octree.refresh_positions(dp.local);
         int my_g_off, my_g_cnt;

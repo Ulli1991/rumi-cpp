@@ -10,7 +10,11 @@
 //   6. `dump_ic` round-trip: re-loading the exported ASCII IC file into a fresh session reproduces `advance` bit-for-bit.
 //   7. `save_state` / `load_state` continuation (bit-identical with HDF5, clean error return without HDF5).
 #include "rumi_lib.h"
+#include "collisional_config.h"
 #include "constants.h"
+#ifdef USE_MPI
+#include <mpi.h>
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -27,26 +31,33 @@ namespace fs = std::filesystem;
 namespace {
 
 int g_fail = 0;
+int g_mpi_rank = 0;
 
 void check(const char* label, bool ok, double val = 0.0, double bound = 0.0) {
-    std::printf("  %s %-64s %.3e (bound %.3e)\n", ok ? "ok  " : "FAIL", label, val, bound);
+    if (g_mpi_rank == 0)
+        std::printf("  %s %-64s %.3e (bound %.3e)\n", ok ? "ok  " : "FAIL", label, val, bound);
     if (!ok) g_fail++;
 }
 
 void write_cfg(const fs::path& path, const char* extra = "", bool include_sse = true) {
-    std::ofstream f(path);
-    f << "COLLISIONAL = true\n"
-      << "PRESET = cluster\n"
-      << "INTEGRATOR = hhs\n";
-    if (include_sse) f << "SSE_ENABLED = false\n";
-    f << "TIDAL_FIELD = none\n"
-      << "SOFTENING_PC = 0\n"
-      << "PN_ORDER = 33\n"
-      << "M_PN = 5.0\n"
-      << "ETA_GBS = 1e-11\n"
-      << "PRINT_INTERVAL = 0\n"
-      << "PROFILING = off\n"
-      << extra;
+    if (g_mpi_rank == 0) {
+        std::ofstream f(path);
+        f << "COLLISIONAL = true\n"
+          << "PRESET = cluster\n"
+          << "INTEGRATOR = hhs\n";
+        if (include_sse) f << "SSE_ENABLED = false\n";
+        f << "TIDAL_FIELD = none\n"
+          << "SOFTENING_PC = 0\n"
+          << "PN_ORDER = 33\n"
+          << "M_PN = 5.0\n"
+          << "ETA_GBS = 1e-11\n"
+          << "PRINT_INTERVAL = 0\n"
+          << "PROFILING = off\n"
+          << extra;
+    }
+#ifdef USE_MPI
+    MPI_Barrier(MPI_COMM_WORLD);
+#endif
 }
 
 // Build a hierarchical triple (BH binary 15 + 10 Msun at a = 2e-5 pc, e = 0.4 + 2 Msun star at 4e-4 pc, e = 0.2)
@@ -98,16 +109,36 @@ double conserved_invariant(double G) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     static_assert(RUMI_LIB_API_VERSION == 3, "Expected RUMI_LIB_API_VERSION == 3");
+    int mpi_rank = 0, mpi_size = 1;
+#ifdef USE_MPI
+    MPI_Init(&argc, &argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+    g_mpi_rank = mpi_rank;
+#else
+    (void)argc; (void)argv;
+#endif
     const fs::path work = fs::temp_directory_path() / "rumi_lib_unit_test";
-    fs::remove_all(work);
-    fs::create_directories(work);
+    if (mpi_rank == 0) {
+        fs::remove_all(work);
+        fs::create_directories(work);
+    }
+#ifdef USE_MPI
+    MPI_Barrier(MPI_COMM_WORLD);
+#endif
 
     if (rumi_lib::kokkos_initialize(1, -1) != 0) {
         std::fprintf(stderr, "kokkos_initialize failed\n");
         return 1;
     }
+#ifdef USE_MPI
+    if (mpi_size > 1) {
+        const int rc_att = rumi_lib::attach_comm(MPI_Comm_c2f(MPI_COMM_WORLD));
+        check("attach_comm(MPI_COMM_WORLD) succeeds", rc_att == 0, rc_att, 0);
+    }
+#endif
 
     const double G = G_CODE;
 
@@ -123,7 +154,11 @@ int main() {
 
         const fs::path bad_fmm = work / "bad_fmm.cfg";
         write_cfg(bad_fmm, "USE_FMM = true\n");
-        check("configure rejects USE_FMM = true", rumi_lib::configure(bad_fmm.string().c_str(), 0) != 0);
+        check("configure rejects USE_FMM = true with FMM_HHS_MODE = off", rumi_lib::configure(bad_fmm.string().c_str(), 0) != 0);
+
+        const fs::path bad_fmm_all = work / "bad_fmm_all.cfg";
+        write_cfg(bad_fmm_all, "USE_FMM = true\nFMM_HHS_MODE = depth0_all\n");
+        check("configure rejects USE_FMM = true with FMM_HHS_MODE = depth0_all", rumi_lib::configure(bad_fmm_all.string().c_str(), 0) != 0);
 
         const fs::path bad_sse = work / "bad_sse.cfg";
         write_cfg(bad_sse, "SSE_ENABLED = true\n", false);
@@ -228,11 +263,15 @@ int main() {
 
     // 3. Galilean invariance under shift(dx) + uniform velocity boost (Newtonian config: PN_ORDER = 0, ETA = 0)
     {
-        std::ofstream fn(work / "newtonian.cfg");
-        fn << "COLLISIONAL = true\nPRESET = cluster\nINTEGRATOR = hhs\nSSE_ENABLED = false\n"
-           << "TIDAL_FIELD = none\nSOFTENING_PC = 0\nPN_ORDER = 0\nETA = 0\nETA_GBS = 1e-11\n"
-           << "N_ORB_SECULAR = 1000000\nSECULAR_TRIPLES = false\nSDAR = false\nPRINT_INTERVAL = 0\nPROFILING = off\n";
-        fn.close();
+        if (mpi_rank == 0) {
+            std::ofstream fn(work / "newtonian.cfg");
+            fn << "COLLISIONAL = true\nPRESET = cluster\nINTEGRATOR = hhs\nSSE_ENABLED = false\n"
+               << "TIDAL_FIELD = none\nSOFTENING_PC = 0\nPN_ORDER = 0\nETA = 0\nETA_GBS = 1e-11\n"
+               << "N_ORB_SECULAR = 1000000\nSECULAR_TRIPLES = false\nSDAR = false\nPRINT_INTERVAL = 0\nPROFILING = off\n";
+        }
+#ifdef USE_MPI
+        MPI_Barrier(MPI_COMM_WORLD);
+#endif
         const fs::path newt_cfg = work / "newtonian.cfg";
         check("configure Newtonian config", rumi_lib::configure(newt_cfg.string().c_str(), 0) == 0);
 
@@ -277,10 +316,14 @@ int main() {
 
     // 4. Stellar collision reporting (`merger_events`, `n_mergers`)
     {
-        std::ofstream fc(work / "coll.cfg");
-        fc << "COLLISIONAL = true\nPRESET = cluster\nINTEGRATOR = hhs\nSSE_ENABLED = false\n"
-           << "TIDAL_FIELD = none\nSOFTENING_PC = 0\nPN_ORDER = 0\nETA_GBS = 1e-11\nPRINT_INTERVAL = 0\nPROFILING = off\n";
-        fc.close();
+        if (mpi_rank == 0) {
+            std::ofstream fc(work / "coll.cfg");
+            fc << "COLLISIONAL = true\nPRESET = cluster\nINTEGRATOR = hhs\nSSE_ENABLED = false\n"
+               << "TIDAL_FIELD = none\nSOFTENING_PC = 0\nPN_ORDER = 0\nETA_GBS = 1e-11\nPRINT_INTERVAL = 0\nPROFILING = off\n";
+        }
+#ifdef USE_MPI
+        MPI_Barrier(MPI_COMM_WORLD);
+#endif
         const fs::path coll_cfg = work / "coll.cfg";
         rumi_lib::configure(coll_cfg.string().c_str(), 0);
         // Two main-sequence stars (2.0 + 1.0 Msun, R = 2 Rsun each) on a head-on radial encounter + distant 0.5 Msun star
@@ -322,6 +365,9 @@ int main() {
 
         const fs::path ic_path = work / "dumped_ic.txt";
         check("dump_ic succeeds", rumi_lib::dump_ic(ic_path.string().c_str()) == 0);
+#ifdef USE_MPI
+        MPI_Barrier(MPI_COMM_WORLD);
+#endif
 
         // Parse dumped_ic.txt and compare a fresh set_particles + advance against a second set_particles from dumped state
         std::ifstream in(ic_path);
@@ -449,7 +495,7 @@ int main() {
     //    verifies coupled cluster + binary integration agrees with exact N^2 and conserves the full ledger!
     {
         const fs::path fmm_cfg = work / "fmm_hhs.cfg";
-        write_cfg(fmm_cfg, "USE_FMM = true\nFMM_HHS_MODE = depth0_slow\nFMM_THRESHOLD = 16\nFMM_N_LEAF = 8\nFMM_ORDER = 10\nFMM_THETA = 0.4\nFMM_MIN_FAR_SEP_PC = 0.1\n");
+        write_cfg(fmm_cfg, "USE_FMM = true\nFMM_HHS_MODE = depth0_slow\nFMM_THRESHOLD = 16\nFMM_N_LEAF = 8\nFMM_ORDER = 10\nFMM_THETA = 0.4\nFMM_MIN_FAR_SEP_PC = 0.1\nTREE_DT_MIN_N = 2\nSERIAL_N2_GPU = 0\n");
         const int rc_fmm = rumi_lib::configure(fmm_cfg.string().c_str(), 0);
         check("configure accepts USE_FMM=true + FMM_HHS_MODE=depth0_slow", rc_fmm == 0, rc_fmm, 0);
 
@@ -484,10 +530,162 @@ int main() {
         const double inv1 = conserved_invariant(G);
         const double rel_dE = std::fabs(inv1 - inv0) / std::fabs(E0);
         check("librumi hybrid FMM Mode A conserves ledger <= 1e-9", rel_dE <= 1e-9, rel_dE, 1e-9);
+        if (const char* dump_bin = std::getenv("RUMI_LIB_FMM_DUMP")) {
+            std::vector<double> md(N), xd(3 * N), vd(3 * N);
+            rumi_lib::get_state(md.data(), xd.data(), vd.data());
+            if (mpi_rank == 0) {
+                std::FILE* fb = std::fopen(dump_bin, "wb");
+                if (fb) {
+                    std::fwrite(md.data(), sizeof(double), N, fb);
+                    std::fwrite(xd.data(), sizeof(double), 3 * N, fb);
+                    std::fwrite(vd.data(), sizeof(double), 3 * N, fb);
+                    std::fclose(fb);
+                }
+            }
+        }
     }
 
+    // 9. Multi-subsystem batch (4 hierarchical BH triples): exercises MPI-3 shared-memory
+    //    C++20 std::atomic_ref cross-rank work-stealing (n_sub = 4 >= NBODY_MPI_SHM_MIN_SUB) + 0-ulp rank agreement
+    {
+        const fs::path steal_cfg = work / "shm_steal.cfg";
+        write_cfg(steal_cfg, "SECULAR_TRIPLES = false\n");
+        check("configure accepts multi-triple HHS batch", rumi_lib::configure(steal_cfg.string().c_str(), 0) == 0);
+
+        std::vector<long long> tid, ids;
+        std::vector<double> tm, tx, tv, trad, m, x, v, rad;
+        std::vector<int> tkw, kw;
+        make_triple(G, tid, tm, tx, tv, tkw, trad);
+        const double centers[4][3] = {{0.0, 0.0, 0.0}, {10.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {0.0, 0.0, 10.0}};
+        for (int g = 0; g < 4; g++) {
+            for (int b = 0; b < 3; b++) {
+                ids.push_back(2000 + 10 * g + b);
+                m.push_back(tm[b] * (1.0 + 0.02 * g));
+                kw.push_back(tkw[b]);
+                rad.push_back(trad[b]);
+                for (int c = 0; c < 3; c++) {
+                    x.push_back(centers[g][c] + tx[3 * b + c]);
+                    v.push_back(tv[3 * b + c]);
+                }
+            }
+        }
+        const int N = (int)ids.size();
+        const double dt = 7.33e-7;
+        rumi_lib::set_particles(N, ids.data(), m.data(), x.data(), v.data(), kw.data(), rad.data(), G, dt);
+        double E0 = 0, B0 = 0;
+        rumi_lib::energy(G, &E0, &B0);
+        const double inv0 = conserved_invariant(G);
+        check("multi-triple work-stealing advance step 1 succeeds", rumi_lib::advance(dt, G) == 0);
+        check("multi-triple work-stealing advance step 2 succeeds", rumi_lib::advance(dt, G) == 0);
+        const double inv1 = conserved_invariant(G);
+        const double rel_dE = std::fabs(inv1 - inv0) / std::fabs(E0);
+        check("multi-triple work-stealing conserves ledger <= 1e-9", rel_dE <= 1e-9, rel_dE, 1e-9);
+
+        std::vector<double> md(N), xd(3 * N), vd(3 * N);
+        rumi_lib::get_state(md.data(), xd.data(), vd.data());
+#ifdef USE_MPI
+        if (mpi_size > 1) {
+            auto fnv = [](std::uint64_t h, const void* p, size_t n) {
+                const auto* b = static_cast<const unsigned char*>(p);
+                for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+                return h;
+            };
+            std::uint64_t h = 1469598103934665603ULL;
+            h = fnv(h, md.data(), N * sizeof(double));
+            h = fnv(h, xd.data(), 3 * N * sizeof(double));
+            h = fnv(h, vd.data(), 3 * N * sizeof(double));
+            long long hb[2] = {(long long)h, ~(long long)h};
+            MPI_Allreduce(MPI_IN_PLACE, hb, 2, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+            check("multi-triple state bitwise identical across MPI ranks", hb[0] == ~hb[1]);
+        }
+#endif
+        if (const char* dump_bin = std::getenv("RUMI_LIB_STEAL_DUMP")) {
+            if (mpi_rank == 0) {
+                std::FILE* fb = std::fopen(dump_bin, "wb");
+                if (fb) {
+                    std::fwrite(md.data(), sizeof(double), N, fb);
+                    std::fwrite(xd.data(), sizeof(double), 3 * N, fb);
+                    std::fwrite(vd.data(), sizeof(double), 3 * N, fb);
+                    std::fclose(fb);
+                }
+            }
+        }
+    }
+
+    // 10. Multi-body (N = 4) spinning BH subsystem routed to MSTAR when NBODY_MSTAR=1 (even with MSTAR_THRESHOLD = 9):
+    //     LogH freezes BH spins for N >= 3; routing to MSTAR evolves spins via PN spin-orbit/spin-spin precession!
+#ifdef ENABLE_MSTAR
+    {
+        CollisionalConfig mc;
+        mc.mstar = true;
+        mc.mstar_threshold = 9;
+        check("mstar_group: N=4 non-PN stays on LogH", !mc.mstar_group(4, 8, false));
+        check("mstar_group: N=2 PN-spin stays on LogH", !mc.mstar_group(2, 8, true));
+        check("mstar_group: N=3 PN-spin routes to MSTAR", mc.mstar_group(3, 8, true));
+        check("mstar_group: N=9 > logh_max routes to MSTAR", mc.mstar_group(9, 8, false));
+        mc.mstar_threshold = 6;
+        check("mstar_group: N=6 >= mstar_threshold routes to MSTAR", mc.mstar_group(6, 8, false));
+        mc.mstar = false;
+        check("mstar_group: disabled when mstar=false", !mc.mstar_group(12, 8, true));
+
+        setenv("NBODY_MSTAR", "1", 1);
+        const fs::path pn_cfg = work / "multi_bh_spin.cfg";
+        write_cfg(pn_cfg, "PN_BH_ONLY = true\nSECULAR_TRIPLES = false\nMSTAR_THRESHOLD = 9\n");
+        check("configure accepts multi-BH PN-spin MSTAR routing", rumi_lib::configure(pn_cfg.string().c_str(), 0) == 0);
+
+        const long long ids4[4] = {4000, 4001, 4002, 4003};
+        const double m4[4] = {30.0, 25.0, 2.0, 1.5};
+        const int kw4[4] = {14, 14, 1, 1};
+        const double rad4[4] = {0.0, 0.0, 1.0, 1.0};
+        // Tight inner BH binary (a = 3e-7 pc ~ 60 AU? No, make relativistic: a = 2e-8 pc ~ 4e-3 AU so SO precession is strong!)
+        const double M12 = m4[0] + m4[1], a_in = 1.0e-7;
+        const double v_in = std::sqrt(G * M12 / a_in);
+        const double a_out1 = 4.0e-5, v_out1 = std::sqrt(G * (M12 + m4[2]) / a_out1);
+        const double a_out2 = 2.5e-4, v_out2 = std::sqrt(G * (M12 + m4[2] + m4[3]) / a_out2);
+        const double x4[12] = {
+            -a_in * (m4[1] / M12), 0.0, 0.0,
+             a_in * (m4[0] / M12), 0.0, 0.0,
+             0.0, a_out1, 0.0,
+             0.0, 0.0, a_out2
+        };
+        const double v4[12] = {
+            0.0, -v_in * (m4[1] / M12), 0.0,
+            0.0,  v_in * (m4[0] / M12), 0.0,
+            -v_out1, 0.0, 0.0,
+            v_out2, 0.0, 0.0
+        };
+        const double chi0[12] = {
+            0.6, 0.3, 0.4,
+           -0.4, 0.5, 0.3,
+            0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0
+        };
+        const double dt_spin = 2.0e-8;
+        rumi_lib::set_particles(4, ids4, m4, x4, v4, kw4, rad4, G, dt_spin);
+        rumi_lib::set_spins(chi0);
+        check("4-body spinning BH subsystem advance succeeds", rumi_lib::advance(dt_spin, G) == 0);
+        double chi1[12] = {};
+        rumi_lib::get_spins(chi1);
+        double dchi = 0.0;
+        for (int k = 0; k < 6; k++) dchi += (chi1[k] - chi0[k]) * (chi1[k] - chi0[k]);
+        dchi = std::sqrt(dchi);
+        const double n0_before = std::sqrt(chi0[0]*chi0[0] + chi0[1]*chi0[1] + chi0[2]*chi0[2]);
+        const double n0_after  = std::sqrt(chi1[0]*chi1[0] + chi1[1]*chi1[1] + chi1[2]*chi1[2]);
+        check("4-body BH spins precess via MSTAR (not frozen by LogH)", dchi > 1e-6, 1e-6 / std::max(dchi, 1e-30), 1.0);
+        check("4-body BH spin magnitude |chi_1| conserved <= 1e-9",
+              std::fabs(n0_after - n0_before) <= 1e-9, std::fabs(n0_after - n0_before), 1e-9);
+        unsetenv("NBODY_MSTAR");
+    }
+#endif
+
     rumi_lib::kokkos_finalize();
-    fs::remove_all(work);
-    std::printf("%s (%d failed checks)\n", g_fail ? "FAILED" : "PASSED", g_fail);
+#ifdef USE_MPI
+    MPI_Barrier(MPI_COMM_WORLD);
+#endif
+    if (mpi_rank == 0) fs::remove_all(work);
+#ifdef USE_MPI
+    MPI_Finalize();
+#endif
+    if (mpi_rank == 0) std::printf("%s (%d failed checks)\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -34,4 +34,4 @@ export OMP_PLACES=threads
 export OMPI_MCA_mpi_cuda_support=1
 
 # Run with MPI - each rank gets one GPU via Kokkos device mapping
-srun ./build-mpi/nbody-kokkos --config config.txt --kokkos-map-device-id-by=mpi_rank
+srun ./build-mpi/rumi --config config.txt --kokkos-map-device-id-by=mpi_rank

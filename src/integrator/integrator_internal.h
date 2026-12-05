@@ -42,7 +42,8 @@ void fsi_step_distributed(DistributedParticles& dp, int start, int count,
                           double G, double soft2, double dt,
                           bool forces_valid = false,
                           bool tree_prebuilt = false,
-                          int global_tree_subset = -1);
+                          int global_tree_subset = -1,
+                          bool force_direct_n2 = false);
 
 // =============================================================================
 // Distributed and global-tree force / gradient / timestep wrappers
@@ -65,6 +66,8 @@ void cross_acceleration_and_gradient_distributed(DistributedParticles& dp,
                                                  double G, double soft2, double dt);
 void compute_timestep_distributed(DistributedParticles& dp, int start, int count,
                                   double G, double soft2, double eta);
+bool compute_timestep_min_only_distributed(DistributedParticles& dp, int start, int count,
+                                           double G, double soft2, double eta);
 void cross_acceleration_global_tree(Particles& p,
                                     int slow_start, int slow_count,
                                     int fast_start, int fast_count,
@@ -76,6 +79,9 @@ void cross_acceleration_and_gradient_global_tree(Particles& p,
 
 // FMM self & bipartite cross wrappers (src/integrator/fsi_step.cpp)
 void fmm_self_acceleration_range(Particles& p, int start, int count, double G, double soft2);
+void fmm_self_acceleration_distributed(DistributedParticles& dp, int start, int count, double G, double soft2);
+void fmm_self_acceleration_and_gradient_distributed(DistributedParticles& dp, int start, int count,
+                                                    double G, double soft2, double dt);
 void fmm_cross_acceleration(Particles& p, int slow_start, int slow_count, int fast_count, double G, double soft2);
 void fmm_cross_acceleration_and_gradient(Particles& p, int slow_start, int slow_count, int fast_count,
                                          double G, double soft2, double dt);
@@ -86,7 +92,7 @@ void fmm_cross_gradient_from_snapshot(Particles& p, int slow_start, int slow_cou
 // =============================================================================
 // Host-resident subtrees (src/integrator/host_subtree.cpp)
 // =============================================================================
-bool host_subtree_eligible(const Particles& p, int count, bool use_mpi, bool tree_eligible);
+bool host_subtree_eligible(const Particles& p, int count, bool use_mpi, bool tree_eligible, int depth = -1);
 int hhs_fsi_host_subtree(Particles& p, DistributedParticles* dp, int start, int count, double pivot_dt,
                          double G, double soft2, double dt_min, double eta, bool dt_valid, int depth);
 

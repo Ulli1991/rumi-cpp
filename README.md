@@ -10,7 +10,7 @@ BSD 3-Clause for the core (`LICENSE`); builds configured with `-DENABLE_MSTAR=ON
 
 ## Few-body verification
 
-Generated directly from `nbody-kokkos` against analytical and SHA-256-locked reference solutions (`python3 scripts/make_showcase_figures.py <build>/nbody-kokkos`; exact metrics in `docs/figures/showcase_metrics.json`).
+Generated directly from `rumi` against analytical and SHA-256-locked reference solutions (`python3 scripts/make_showcase_figures.py <build>/rumi`; exact metrics in `docs/figures/showcase_metrics.json`).
 
 ![Reference 3-body choreography, chaotic scattering, and octupole EKL flip](docs/figures/showcase_fewbody_reference.png)
 
@@ -95,9 +95,9 @@ cmake --build build-mpi -j$(nproc)
 ## Running standalone
 
 ```bash
-./build/nbody-kokkos --config config.txt
+./build/rumi --config config.txt
 # or multi-GPU / multi-rank:
-mpirun -np <ngpus> ./build-mpi/nbody-kokkos --config config.txt
+mpirun -np <ngpus> ./build-mpi/rumi --config config.txt
 ```
 
 All 165 configuration keys have a single source of truth in `src/core/params.cpp` and are documented in [docs/CONFIG.md](docs/CONFIG.md) (verified in CTest by `scripts/gen_config_md.py --check`). Unknown keys are rejected at startup so typos never silently fall back to defaults, and every run writes its effective configuration to `run_params.txt`.

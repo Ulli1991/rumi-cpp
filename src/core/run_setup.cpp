@@ -82,9 +82,9 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
                 std::fprintf(stderr, "ERROR: USE_FMM and USE_TREE cannot both be enabled\n");
             return 1;
         }
-        if (MPIComm::is_distributed()) {
+        if (MPIComm::is_distributed() && !(cfg.get_str("INTEGRATOR") == "hhs" && fmm_hhs_mode == 1)) {
             if (MPIComm::rank() == 0)
-                std::fprintf(stderr, "ERROR: USE_FMM is single-rank only (MPI distributed FMM not supported)\n");
+                std::fprintf(stderr, "ERROR: USE_FMM under MPI requires INTEGRATOR = hhs and FMM_HHS_MODE = depth0_slow\n");
             return 1;
         }
         if (cfg.get_str("INTEGRATOR") != "fsi" && fmm_hhs_mode == 0) {

@@ -31,4 +31,4 @@ export OMP_PROC_BIND=spread
 export OMP_PLACES=threads
 
 # Run with MPI - each rank gets one APU via Kokkos device mapping
-srun ./build-hip/nbody-kokkos --config config.txt --kokkos-map-device-id-by=mpi_rank
+srun ./build-hip/rumi --config config.txt --kokkos-map-device-id-by=mpi_rank

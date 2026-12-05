@@ -492,24 +492,32 @@ void timestep_range(Particles& p, int i0, int ni, int j0, int nj, double G, doub
     dt_range<false>(p, i0, ni, j0, nj, G, soft2, eta);
 }
 
-bool compute_timestep_min_only(Particles& p, int start, int count, double G, double soft2, double eta) {
+bool compute_timestep_min_only(Particles& p, int start, int count, double G, double soft2, double eta,
+                               int sink_i0, int sink_ni) {
     if (count <= 1) return true;
+    const int s0 = sink_i0 < 0 ? start : sink_i0;
+    const int sc = sink_i0 < 0 ? count : std::max(0, sink_ni);
 #ifdef ENABLE_COLLISIONAL
     if (p.collisional) {
         Etas e = etas(eta);
         if (e.jerk > 0.0 || check_tree()) return false;
         const TreeMode mode = tree_mode(count, std::min(tree_dt_min_n > 0 ? tree_dt_min_n : 2048, 2048));
         if (mode == TreeMode::None) return false;
-        PairVel cv = pair_vel(p, true, start, start + count);
-        tree_min_dt(mode, p, start, count, start, count, cv, sid_ptr(p, true), G, soft2, e.ff, e.fb);
+        if (sc > 0) {
+            PairVel cv = pair_vel(p, true, start, start + count);
+            tree_min_dt(mode, p, s0, sc, start, count, cv, sid_ptr(p, true), G, soft2, e.ff, e.fb);
+        }
         return true;
     }
 #endif
     Etas e = etas(eta);
+    if (check_tree()) return false;
     const TreeMode mode = tree_mode(count, std::min(tree_dt_min_n > 0 ? tree_dt_min_n : 2048, 2048));
     if (mode == TreeMode::None) return false;
-    PairVel cv = pair_vel(p, false, start, start + count);
-    tree_min_dt(mode, p, start, count, start, count, cv, nullptr, G, soft2, e.ff, e.fb);
+    if (sc > 0) {
+        PairVel cv = pair_vel(p, false, start, start + count);
+        tree_min_dt(mode, p, s0, sc, start, count, cv, nullptr, G, soft2, e.ff, e.fb);
+    }
     return true;
 }
 

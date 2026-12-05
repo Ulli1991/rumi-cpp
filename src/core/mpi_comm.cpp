@@ -7,11 +7,17 @@
 #endif
 #endif
 #ifdef USE_NCCL
+#if defined(KOKKOS_ENABLE_HIP) && __has_include(<rccl/rccl.h>)
+#include <rccl/rccl.h>
+#else
 #include <nccl.h>
 #endif
+#endif
+#include "small_for.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <numeric>
 
@@ -19,6 +25,25 @@ bool gpu_aware_mpi_enabled() {
 #if defined(USE_MPI) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL))
     static const bool ok = [] {
         if (const char* e = std::getenv("NBODY_GPU_AWARE_MPI")) return std::atoi(e) != 0;
+#if defined(MPI_VERSION) && MPI_VERSION >= 4 && defined(MPI_INFO_ENV)
+        int init = 0, fin = 0;
+        MPI_Initialized(&init);
+        MPI_Finalized(&fin);
+        if (init && !fin) {
+            char val[256] = {};
+            int len = (int)sizeof(val), flag = 0;
+            MPI_Info_get_string(MPI_INFO_ENV, "mpi_memory_alloc_kinds", &len, val, &flag);
+            if (flag) {
+#if defined(KOKKOS_ENABLE_CUDA)
+                if (std::strstr(val, "cuda")) return true;
+#elif defined(KOKKOS_ENABLE_HIP)
+                if (std::strstr(val, "rocm")) return true;
+#elif defined(KOKKOS_ENABLE_SYCL)
+                if (std::strstr(val, "ze") || std::strstr(val, "sycl")) return true;
+#endif
+            }
+        }
+#endif
 #if defined(MPIX_CUDA_AWARE_SUPPORT) && defined(KOKKOS_ENABLE_CUDA)
         return MPIX_Query_cuda_support() == 1;
 #elif defined(MPIX_ROCM_AWARE_SUPPORT) && defined(KOKKOS_ENABLE_HIP)
@@ -41,13 +66,52 @@ namespace MPIComm {
 
 static int s_rank = 0;
 static int s_size = 1;
+static int s_shm_rank = 0;
+static int s_shm_size = 1;
+static bool s_all_same_node = true;
 #ifdef USE_MPI
 static MPI_Comm s_comm = MPI_COMM_WORLD;
+static MPI_Comm s_node_comm = MPI_COMM_NULL;
+
+static void free_node_comm() {
+    if (s_node_comm != MPI_COMM_NULL) {
+        int init = 0, fin = 0;
+        MPI_Initialized(&init);
+        MPI_Finalized(&fin);
+        if (init && !fin) MPI_Comm_free(&s_node_comm);
+        s_node_comm = MPI_COMM_NULL;
+    }
+    s_shm_rank = 0;
+    s_shm_size = 1;
+    s_all_same_node = (s_size <= 1);
+}
+
+static void refresh_node_comm() {
+    free_node_comm();
+    if (s_comm == MPI_COMM_NULL || s_size <= 1) {
+        s_shm_rank = 0;
+        s_shm_size = 1;
+        s_all_same_node = true;
+        return;
+    }
+    MPI_CHECK(MPI_Comm_split_type(s_comm, MPI_COMM_TYPE_SHARED, s_rank, MPI_INFO_NULL, &s_node_comm));
+    MPI_CHECK(MPI_Comm_rank(s_node_comm, &s_shm_rank));
+    MPI_CHECK(MPI_Comm_size(s_node_comm, &s_shm_size));
+    s_all_same_node = (s_shm_size == s_size);
+}
+
 MPI_Comm comm() { return s_comm; }
+MPI_Comm node_comm() { return s_node_comm != MPI_COMM_NULL ? s_node_comm : s_comm; }
 void attach(MPI_Comm c) {
     s_comm = c;
-    MPI_CHECK(MPI_Comm_rank(s_comm, &s_rank));
-    MPI_CHECK(MPI_Comm_size(s_comm, &s_size));
+    if (s_comm != MPI_COMM_NULL) {
+        MPI_CHECK(MPI_Comm_rank(s_comm, &s_rank));
+        MPI_CHECK(MPI_Comm_size(s_comm, &s_size));
+    } else {
+        s_rank = 0;
+        s_size = 1;
+    }
+    refresh_node_comm();
 }
 #endif
 
@@ -57,25 +121,41 @@ void init(int* argc, char*** argv) {
     MPI_CHECK(MPI_Init_thread(argc, argv, MPI_THREAD_FUNNELED, &provided));
     MPI_CHECK(MPI_Comm_rank(MPIComm::comm(), &s_rank));
     MPI_CHECK(MPI_Comm_size(MPIComm::comm(), &s_size));
+    refresh_node_comm();
 
     if (s_rank == 0) {
-        std::printf("MPI initialized: %d ranks\n", s_size);
+        std::printf("MPI initialized: %d ranks (%s)\n", s_size,
+                    s_all_same_node ? "shared-memory node" : "multi-node");
     }
 #else
     (void)argc; (void)argv;
     s_rank = 0;
     s_size = 1;
+    s_shm_rank = 0;
+    s_shm_size = 1;
+    s_all_same_node = true;
 #endif
 }
 
 void finalize() {
 #ifdef USE_MPI
+    free_node_comm();
     MPI_CHECK(MPI_Finalize());
 #endif
 }
 
 int rank() { return s_rank; }
 int size() { return s_size; }
+int shm_rank() { return s_shm_rank; }
+int shm_size() { return s_shm_size; }
+bool all_same_node() { return s_all_same_node; }
+bool shm_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NBODY_MPI_SHM");
+        return !e || std::atoi(e) != 0;
+    }();
+    return on;
+}
 
 void barrier() {
 #ifdef USE_MPI
@@ -327,10 +407,12 @@ void DistributedParticles::distribute_initial(Particles& global_particles) {
         std::printf("Replicated particles: %d total, rank 0 computes forces for [%d, %d)\n",
                     N_total, my_start, my_start + my_count);
         std::printf("  MPI topology: i-partitioned (allgatherv)\n");
+        const bool use_shm_print = MPIComm::all_same_node() && MPIComm::shm_enabled() && mpi_transport != MpiTransport::Nccl;
         std::printf("  MPI transport of the allgathers: %s\n",
-                    !HAVE_GPU_BACKEND ? "host memory"
-                    : mpi_transport == MpiTransport::Nccl   ? "NCCL"
-                                                            : "staged through pinned host memory");
+                    mpi_transport == MpiTransport::Nccl ? "NCCL/RCCL"
+                    : use_shm_print                     ? "MPI-3 shared memory (zero-copy)"
+                    : !HAVE_GPU_BACKEND                 ? "host memory"
+                                                        : "staged through pinned host memory");
     }
 
     // Pre-allocate persistent host-staged buffers
@@ -497,6 +579,52 @@ KOKKOS_INLINE_FUNCTION int slice_begin(int c, int n, int r) { const int b = c / 
 KOKKOS_INLINE_FUNCTION int slice_len(int c, int n, int r) { return c / n + (r < c % n ? 1 : 0); }
 }  // namespace
 
+#ifdef USE_MPI
+void DistributedParticles::free_shm_gather() {
+    if (shm_gather_win_ != MPI_WIN_NULL) {
+        int init = 0, fin = 0;
+        MPI_Initialized(&init);
+        MPI_Finalized(&fin);
+        if (init && !fin) {
+            MPI_Win_unlock_all(shm_gather_win_);
+            MPI_Win_free(&shm_gather_win_);
+        }
+    }
+    shm_gather_win_ = MPI_WIN_NULL;
+    shm_gather_comm_ = MPI_COMM_NULL;
+    shm_gather_buf_ = nullptr;
+    shm_gather_cap_ = 0;
+    shm_gather_phase_ = 0;
+}
+
+void DistributedParticles::ensure_shm_gather(size_t need_doubles) {
+    const size_t dbl_cap = 2 * need_doubles;
+    MPI_Comm nc = MPIComm::node_comm();
+    if (shm_gather_win_ != MPI_WIN_NULL && shm_gather_comm_ == nc && dbl_cap <= shm_gather_cap_) return;
+    free_shm_gather();
+    shm_gather_comm_ = nc;
+    MPI_Info info = MPI_INFO_NULL;
+    MPI_CHECK(MPI_Info_create(&info));
+    MPI_CHECK(MPI_Info_set(info, "alloc_shared_noncontig", "false"));
+#if defined(MPI_VERSION) && MPI_VERSION >= 4
+    MPI_CHECK(MPI_Info_set(info, "mpi_assert_memory_alloc_kinds", "system"));
+#endif
+    void* base = nullptr;
+    const MPI_Aint bytes = MPIComm::shm_rank() == 0 ? (MPI_Aint)(dbl_cap * sizeof(double)) : 0;
+    MPI_CHECK(MPI_Win_allocate_shared(bytes, (int)sizeof(double), info, nc, &base, &shm_gather_win_));
+    MPI_CHECK(MPI_Info_free(&info));
+    if (MPIComm::shm_rank() > 0) {
+        MPI_Aint sz0 = 0;
+        int disp0 = 0;
+        MPI_CHECK(MPI_Win_shared_query(shm_gather_win_, 0, &sz0, &disp0, &base));
+    }
+    shm_gather_buf_ = static_cast<double*>(base);
+    MPI_CHECK(MPI_Win_lock_all(MPI_MODE_NOCHECK, shm_gather_win_));
+    shm_gather_cap_ = dbl_cap;
+    shm_gather_phase_ = 0;
+}
+#endif
+
 void DistributedParticles::allgather_fields(const int* seg_start, const int* seg_count, int nseg, const int* fields,
                                             int nf) {
 #ifdef USE_MPI
@@ -513,21 +641,110 @@ void DistributedParticles::allgather_fields(const int* seg_start, const int* seg
         mpi_displs[r] = r == 0 ? 0 : mpi_displs[r - 1] + mpi_counts[r - 1];
     }
     const int n_send = mpi_counts[me], n_recv = nf * total;
-    // NCCL gathers equal blocks: every rank's block padded to the largest (one particle more at most per segment)
     const bool nccl = mpi_transport == MpiTransport::Nccl;
-    const int blk = nccl ? *std::max_element(mpi_counts.begin(), mpi_counts.end()) : 0;
-    const int n_send_buf = nccl ? blk : n_send, n_recv_buf = nccl ? blk * n_ranks : n_recv;
-    if ((int)mpi_acc_send_buf.extent(0) < n_send_buf) Kokkos::realloc(mpi_acc_send_buf, n_send_buf);
-    if ((int)mpi_acc_recv_buf.extent(0) < n_recv_buf) Kokkos::realloc(mpi_acc_recv_buf, n_recv_buf);
+    const bool use_shm = !nccl && MPIComm::all_same_node() && MPIComm::shm_enabled();
 
     // fields: 0 = dt_adapt, 1 = ax, 2 = ay, 3 = az, 4 = grad_mag
     Kokkos::View<double*> F[5] = {local.dt_adapt, local.ax, local.ay, local.az, local.grad_mag};
     RawView f0{F[fields[0]].data()}, f1{nf > 1 ? F[fields[1]].data() : nullptr},
         f2{nf > 2 ? F[fields[2]].data() : nullptr}, f3{nf > 3 ? F[fields[3]].data() : nullptr};
-    RawView send{mpi_acc_send_buf.data()}, recv{mpi_acc_recv_buf.data()};
     const int b0 = s0 + slice_begin(c0, n_ranks, me), l0 = slice_len(c0, n_ranks, me);
     const int b1 = s1 + slice_begin(c1, n_ranks, me);
     const int nmine = n_send / nf;
+    const int nr = n_ranks;
+
+    if (use_shm) {
+        ensure_shm_gather((size_t)std::max(n_recv, 1));
+        double* const cur_buf = shm_gather_buf_ + (shm_gather_phase_ ? (shm_gather_cap_ / 2) : 0);
+        shm_gather_phase_ ^= 1;
+        double* const my_shm = cur_buf + mpi_displs[me];
+        if constexpr (kHostAccessibleDevice) {
+            RawView shm_out{my_shm};
+            Kokkos::parallel_for("gather_pack_shm", nmine, KOKKOS_LAMBDA(int k) {
+                const int i = k < l0 ? b0 + k : b1 + (k - l0);
+                double* o = &shm_out(nf * k);
+                o[0] = f0(i);
+                if (nf > 1) o[1] = f1(i);
+                if (nf > 2) o[2] = f2(i);
+                if (nf > 3) o[3] = f3(i);
+            });
+            Kokkos::fence();
+            g_profiler.mpi_start();
+            MPI_CHECK(MPI_Win_sync(shm_gather_win_));
+            MPI_CHECK(MPI_Barrier(MPIComm::node_comm()));
+            MPI_CHECK(MPI_Win_sync(shm_gather_win_));
+            g_profiler.mpi_stop(8.0 * (n_send + n_recv));
+            RawView shm_in{cur_buf};
+            Kokkos::parallel_for("gather_unpack_shm", total, KOKKOS_LAMBDA(int k) {
+                const int s = k < c0 ? 0 : 1;
+                const int ii = s == 0 ? k : k - c0;
+                int r, off;
+                slice_owner(s == 0 ? c0 : c1, nr, ii, r, off);
+                int pos = nf * (slice_begin(c0, nr, r) + slice_begin(c1, nr, r));
+                if (s == 1) pos += nf * slice_len(c0, nr, r);
+                pos += nf * off;
+                const int i = (s == 0 ? s0 : s1) + ii;
+                const double* q = &shm_in(pos);
+                f0(i) = q[0];
+                if (nf > 1) f1(i) = q[1];
+                if (nf > 2) f2(i) = q[2];
+                if (nf > 3) f3(i) = q[3];
+            });
+            Kokkos::fence();
+            return;
+        } else {
+            if ((int)mpi_acc_send_buf.extent(0) < n_send) Kokkos::realloc(mpi_acc_send_buf, n_send);
+            if ((int)mpi_acc_recv_buf.extent(0) < n_recv) Kokkos::realloc(mpi_acc_recv_buf, n_recv);
+            RawView send{mpi_acc_send_buf.data()}, recv{mpi_acc_recv_buf.data()};
+            Kokkos::parallel_for("gather_pack", nmine, KOKKOS_LAMBDA(int k) {
+                const int i = k < l0 ? b0 + k : b1 + (k - l0);
+                double* o = &send(nf * k);
+                o[0] = f0(i);
+                if (nf > 1) o[1] = f1(i);
+                if (nf > 2) o[2] = f2(i);
+                if (nf > 3) o[3] = f3(i);
+            });
+            using HostUnmgd = Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
+            if (n_send > 0) {
+                HostUnmgd shm_own(my_shm, (size_t)n_send);
+                Kokkos::deep_copy(shm_own, Kokkos::subview(mpi_acc_send_buf, Kokkos::make_pair(0, n_send)));
+            } else {
+                Kokkos::fence();
+            }
+            g_profiler.mpi_start();
+            MPI_CHECK(MPI_Win_sync(shm_gather_win_));
+            MPI_CHECK(MPI_Barrier(MPIComm::node_comm()));
+            MPI_CHECK(MPI_Win_sync(shm_gather_win_));
+            g_profiler.mpi_stop(8.0 * (n_send + n_recv));
+            HostUnmgd shm_all(cur_buf, (size_t)n_recv);
+            Kokkos::deep_copy(Kokkos::subview(mpi_acc_recv_buf, Kokkos::make_pair(0, n_recv)), shm_all);
+            Kokkos::parallel_for("gather_unpack", total, KOKKOS_LAMBDA(int k) {
+                const int s = k < c0 ? 0 : 1;
+                const int ii = s == 0 ? k : k - c0;
+                int r, off;
+                slice_owner(s == 0 ? c0 : c1, nr, ii, r, off);
+                int pos = nf * (slice_begin(c0, nr, r) + slice_begin(c1, nr, r));
+                if (s == 1) pos += nf * slice_len(c0, nr, r);
+                pos += nf * off;
+                const int i = (s == 0 ? s0 : s1) + ii;
+                const double* q = &recv(pos);
+                f0(i) = q[0];
+                if (nf > 1) f1(i) = q[1];
+                if (nf > 2) f2(i) = q[2];
+                if (nf > 3) f3(i) = q[3];
+            });
+            Kokkos::fence();
+            return;
+        }
+    }
+
+    // NCCL gathers equal blocks: every rank's block padded to the largest (one particle more at most per segment)
+    const int blk = nccl ? *std::max_element(mpi_counts.begin(), mpi_counts.end()) : 0;
+    const int n_send_buf = nccl ? blk : n_send, n_recv_buf = nccl ? blk * n_ranks : n_recv;
+    if ((int)mpi_acc_send_buf.extent(0) < n_send_buf) Kokkos::realloc(mpi_acc_send_buf, n_send_buf);
+    if ((int)mpi_acc_recv_buf.extent(0) < n_recv_buf) Kokkos::realloc(mpi_acc_recv_buf, n_recv_buf);
+
+    RawView send{mpi_acc_send_buf.data()}, recv{mpi_acc_recv_buf.data()};
     Kokkos::parallel_for("gather_pack", nmine, KOKKOS_LAMBDA(int k) {
         const int i = k < l0 ? b0 + k : b1 + (k - l0);
         double* o = &send(nf * k);
@@ -542,8 +759,13 @@ void DistributedParticles::allgather_fields(const int* seg_start, const int* seg
 #ifdef USE_NCCL
         // same stream as the pack and unpack kernels: no fence needed around it
         g_profiler.mpi_start();
+#if defined(KOKKOS_ENABLE_HIP)
+        auto stream = Kokkos::DefaultExecutionSpace().hip_stream();
+#else
+        auto stream = Kokkos::DefaultExecutionSpace().cuda_stream();
+#endif
         if (ncclAllGather(mpi_acc_send_buf.data(), mpi_acc_recv_buf.data(), blk, ncclDouble, nccl_comm(),
-                          Kokkos::DefaultExecutionSpace().cuda_stream()) != ncclSuccess) {
+                          stream) != ncclSuccess) {
             std::fprintf(stderr, "ncclAllGather failed\n");
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
@@ -568,7 +790,6 @@ void DistributedParticles::allgather_fields(const int* seg_start, const int* seg
         g_profiler.mpi_stop(8.0 * (n_send_buf + n_recv_buf));   // bytes sent + received by this rank
     }
 
-    const int nr = n_ranks;
     Kokkos::parallel_for("gather_unpack", total, KOKKOS_LAMBDA(int k) {
         const int s = k < c0 ? 0 : 1;
         const int ii = s == 0 ? k : k - c0;
@@ -585,7 +806,7 @@ void DistributedParticles::allgather_fields(const int* seg_start, const int* seg
         if (nf > 2) f2(i) = q[2];
         if (nf > 3) f3(i) = q[3];
     });
-    Kokkos::fence();
+    if (!nccl) Kokkos::fence();
 #else
     (void)seg_start; (void)seg_count; (void)nseg; (void)fields; (void)nf;
 #endif

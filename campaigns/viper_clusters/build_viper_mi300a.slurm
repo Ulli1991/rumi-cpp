@@ -145,4 +145,4 @@ echo "=== Running CTest suite on MI300A APU ==="
 export NBODY_TEST_TIMEOUT=300
 ctest --test-dir "${RUMI_BUILD_DIR}" --output-on-failure -j 4
 
-echo "=== Build and verification complete: ${RUMI_BUILD_DIR}/nbody-kokkos ==="
+echo "=== Build and verification complete: ${RUMI_BUILD_DIR}/rumi ==="

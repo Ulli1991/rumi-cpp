@@ -70,9 +70,11 @@ struct HostSubtree {
     void reserve(int n) {
         if (n <= cap) return;
         cap = n;
-        d_dbl = Kokkos::View<double*>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_d"), (size_t)ND_COLL * n);
-        d_int = Kokkos::View<int*>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_i"), (size_t)NI_COLL * n);
-        d_l = Kokkos::View<int64_t*>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_l"), (size_t)NL * n);
+        if constexpr (!kHostAccessibleDevice) {
+            d_dbl = Kokkos::View<double*>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_d"), (size_t)ND_COLL * n);
+            d_int = Kokkos::View<int*>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_i"), (size_t)NI_COLL * n);
+            d_l = Kokkos::View<int64_t*>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_l"), (size_t)NL * n);
+        }
         h_dbl = PinD(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_hd"), (size_t)ND_COLL * n);
         h_int = PinI(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_hi"), (size_t)NI_COLL * n);
         h_l = PinL(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hs_hl"), (size_t)NL * n);
@@ -113,18 +115,36 @@ struct HostSubtree {
         q.particle_id = i(PID); q.subsystem_id = i(SID); q.stellar_type = i(STYPE);
     }
 
-    // [start, start + n) of p into the host copy: one pack kernel and one transfer per buffer
+    // [start, start + n) of p into the host copy: one pack kernel and one transfer per buffer (or direct coherent copy on APUs)
     void copy_in(Particles& p, int start, int n) {
         reserve(n);
         const bool coll = p.collisional;
-        RawView o{d_dbl.data()};
-        Raw1<int> oi{d_int.data()};
-        Raw1<int64_t> ol{d_l.data()};
         const PtrsD pd = ptrs_d(p);
         const PtrsI pi = ptrs_i(p);
         const int64_t* lx = p.ix.data(); const int64_t* ly = p.iy.data(); const int64_t* lz = p.iz.data();
         const double* sp = coll ? p.spin_vec.data() : nullptr;
         const int ndd = nd(coll), nii = ni(coll);
+        if constexpr (kHostAccessibleDevice) {
+            if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("hs_copy_in");
+            double* hd = h_dbl.data();
+            int* hi = h_int.data();
+            int64_t* hl = h_l.data();
+            for (int f = 0; f < ND_BASE; f++) std::memcpy(hd + (size_t)f * n, pd.v[f] + start, (size_t)n * sizeof(double));
+            if (coll) {
+                for (int f = ND_BASE; f < ND_COLL - 3; f++)
+                    std::memcpy(hd + (size_t)f * n, pd.v[f] + start, (size_t)n * sizeof(double));
+                std::memcpy(spin.data(), sp + 3 * (size_t)start, 3 * (size_t)n * sizeof(double));
+            }
+            for (int f = 0; f < nii; f++) std::memcpy(hi + (size_t)f * n, pi.v[f] + start, (size_t)n * sizeof(int));
+            std::memcpy(hl, lx + start, (size_t)n * sizeof(int64_t));
+            std::memcpy(hl + (size_t)n, ly + start, (size_t)n * sizeof(int64_t));
+            std::memcpy(hl + 2 * (size_t)n, lz + start, (size_t)n * sizeof(int64_t));
+            wrap(p, n);
+            return;
+        }
+        RawView o{d_dbl.data()};
+        Raw1<int> oi{d_int.data()};
+        Raw1<int64_t> ol{d_l.data()};
         Kokkos::parallel_for("hs_pack", n, KOKKOS_LAMBDA(int k) {
             const int s = start + k;
             for (int f = 0; f < ND_BASE; f++) o((size_t)f * n + k) = pd.v[f][s];
@@ -152,13 +172,33 @@ struct HostSubtree {
     void copy_out(Particles& p, int start, int n, int n_out, const std::vector<int>& gone) {
         const bool coll = p.collisional;
         const int ndd = nd(coll), nii = ni(coll);
-        if (coll)
-            for (int k = 0; k < n; k++)
-                for (int c = 0; c < 3; c++) h_dbl((size_t)(SPX + c) * n + k) = spin[3 * (size_t)k + c];
         for (int k = n_out; k < n; k++) {
             h_dbl((size_t)M * n + k) = 0.0;
             if (coll) { h_int((size_t)PID * n + k) = gone[k - n_out]; h_int((size_t)SID * n + k) = -1; }
         }
+        const PtrsD pd = ptrs_d(p);
+        const PtrsI pi = ptrs_i(p);
+        int64_t* lx = p.ix.data(); int64_t* ly = p.iy.data(); int64_t* lz = p.iz.data();
+        double* sp = coll ? p.spin_vec.data() : nullptr;
+        if constexpr (kHostAccessibleDevice) {
+            const double* hd = h_dbl.data();
+            const int* hi = h_int.data();
+            const int64_t* hl = h_l.data();
+            for (int f = 0; f < ND_BASE; f++) std::memcpy(pd.v[f] + start, hd + (size_t)f * n, (size_t)n * sizeof(double));
+            if (coll) {
+                for (int f = ND_BASE; f < ND_COLL - 3; f++)
+                    std::memcpy(pd.v[f] + start, hd + (size_t)f * n, (size_t)n * sizeof(double));
+                std::memcpy(sp + 3 * (size_t)start, spin.data(), 3 * (size_t)n * sizeof(double));
+            }
+            for (int f = 0; f < nii; f++) std::memcpy(pi.v[f] + start, hi + (size_t)f * n, (size_t)n * sizeof(int));
+            std::memcpy(lx + start, hl, (size_t)n * sizeof(int64_t));
+            std::memcpy(ly + start, hl + (size_t)n, (size_t)n * sizeof(int64_t));
+            std::memcpy(lz + start, hl + 2 * (size_t)n, (size_t)n * sizeof(int64_t));
+            return;
+        }
+        if (coll)
+            for (int k = 0; k < n; k++)
+                for (int c = 0; c < 3; c++) h_dbl((size_t)(SPX + c) * n + k) = spin[3 * (size_t)k + c];
         auto cp = [&](auto& dv, auto& h, size_t len) {
             dcopy(Kokkos::subview(dv, Kokkos::make_pair((size_t)0, len)), Kokkos::subview(h, Kokkos::make_pair((size_t)0, len)));
         };
@@ -168,10 +208,6 @@ struct HostSubtree {
         RawView o{d_dbl.data()};
         Raw1<int> oi{d_int.data()};
         Raw1<int64_t> ol{d_l.data()};
-        const PtrsD pd = ptrs_d(p);
-        const PtrsI pi = ptrs_i(p);
-        int64_t* lx = p.ix.data(); int64_t* ly = p.iy.data(); int64_t* lz = p.iz.data();
-        double* sp = coll ? p.spin_vec.data() : nullptr;
         Kokkos::parallel_for("hs_unpack", n, KOKKOS_LAMBDA(int k) {
             const int s = start + k;
             for (int f = 0; f < ND_BASE; f++) pd.v[f][s] = o((size_t)f * n + k);
@@ -203,9 +239,10 @@ HostSubtree& host_subtree() {
 
 // Whether a set of `count` particles runs as a host subtree here: local path (no MPI distribution, no tree), and
 // none of the experiments the host copy does not carry (integer positions, HHS_CC buffers)
-bool host_subtree_eligible(const Particles& p, int count, bool use_mpi, bool tree_eligible) {
+bool host_subtree_eligible(const Particles& p, int count, bool use_mpi, bool tree_eligible, int depth) {
     if (host_subtree_max <= 0 || count > host_subtree_max || host_exec() || use_mpi || tree_eligible) return false;
     if (use_integer_positions || hhs_cc) return false;
+    if (use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold) return false;
 #ifdef ENABLE_COLLISIONAL
 #endif
     (void)p;

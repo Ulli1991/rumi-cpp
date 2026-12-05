@@ -202,13 +202,13 @@ Levels:
 | `TREE_N_LEAF` | int | `32` | internal |  | Largest leaf cell |
 | `TREE_N_GROUP` | int | `64` | internal |  | Particles per tree traversal group |
 | `TREE_GRAD_DIPOLE` | bool | `true` | internal |  | FSI gradient term of accepted tree cells with the acceleration dipole (monopole only: false) |
-| `USE_FMM` | bool | `false` | internal |  | Spherical-harmonics FMM self-forces above FMM_THRESHOLD (INTEGRATOR = fsi, or INTEGRATOR = hhs with FMM_HHS_MODE != off; single rank, not with USE_TREE) |
+| `USE_FMM` | bool | `false` | internal |  | Spherical-harmonics FMM self-forces above FMM_THRESHOLD (INTEGRATOR = fsi on 1 rank, or INTEGRATOR = hhs with FMM_HHS_MODE != off; MPI supported with FMM_HHS_MODE = depth0_slow; not with USE_TREE) |
 | `FMM_THRESHOLD` | int | `10000` | internal |  | FMM self/cross-forces above this count |
 | `FMM_ORDER` | int | `8` | internal |  | FMM solid-harmonic expansion order p (1..20) |
 | `FMM_THETA` | double | `0.5` | internal |  | FMM opening angle: r_A + r_B < theta \|z_A - z_B\| |
 | `FMM_N_LEAF` | int | `64` | internal |  | Particles per FMM leaf cell |
 | `FMM_GRID_ROTATIONS` | int | `0` | internal |  | Randomized FMM domain rotations + octave origin shifts: 0 = fixed lab octree; M >= 1 = average M rotated/shifted trees |
-| `FMM_HHS_MODE` | string | `off` | **experiment** | off\|depth0_slow\|depth0_all | Hybrid FMM + N^2 in HHS-FSI (single rank, depth == 0 only; depth >= 1 stays exact O(N^2)): depth0_slow = FMM on depth-0 slow bulk & dt_sums only (S<->F stays exact N^2); depth0_all = also FMM on depth-0 S<->F cross kicks |
+| `FMM_HHS_MODE` | string | `off` | **experiment** | off\|depth0_slow\|depth0_all | Hybrid FMM + N^2 in HHS-FSI (depth == 0 only; depth >= 1 stays exact O(N^2)): depth0_slow = FMM on depth-0 slow bulk & dt_sums only (S<->F stays exact N^2; single-rank & MPI); depth0_all = also FMM on depth-0 S<->F cross kicks (single rank) |
 | `FMM_MIN_FAR_SEP_PC` | double | `-1.0` | **experiment** |  | Hard near-field P2P radius (pc) for FMM: any cell pair closer than this uses exact fp64 P2P (-1: max(2 * R_NGB_MAX, 0.2) when COLLISIONAL, 0 otherwise) |
 | `TREE_DT_MIN_N` | int | `-1` | internal |  | Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, 300000 with FLYBY_CM_VELOCITY) |
 | `TREE_NGB_MIN_N` | int | `-1` | internal |  | The same for the neighbour search (-1: host builds 2048, GPU 32768) |
@@ -318,7 +318,8 @@ Levels:
 | `NBODY_MSTAR_NO_TIDCAP` | =1 (experiment): no tidal-sampling (FLYBY_CM_EPS) cap on the steps of MSTAR groups, the other step criteria alone (BIFROST-like) |
 | `NBODY_MSTAR_PERT_ACC` | =0 (NBODY_MSTAR_TIDE): perturbers inside MSTAR on straight lines instead of the predicted x + v t + a t^2 / 2 (a: FSI acceleration relative to the group's c.o.m.; default on) |
 | `NBODY_MSTAR_PERT_R` | =f (NBODY_MSTAR_TIDE): bodies within f x the group radius of an MSTAR group's c.o.m. act inside MSTAR with their exact pull on straight lines (perturbers), the others through the tidal tensor (default 3) |
-| `NBODY_MSTAR_TEAM_N` | =n: MSTAR groups up to n bodies run every GBS row inside one device team, one launch per step (default 96; ENABLE_MSTAR builds) |
+| `NBODY_MSTAR_TEAM_N` | =n: MSTAR host groups up to n bodies run every GBS row inside one team, one launch per step (default 24; ENABLE_MSTAR builds) |
+| `NBODY_MSTAR_TEAM_N_DEV` | =n: MSTAR device groups up to n bodies run every GBS row inside one device team (default 0: staged path; ENABLE_MSTAR builds) |
 | `NBODY_SLOW0_STATS` | Statistics of small all-fast HHS sets, printed at the end |
 | `NBODY_SMALL_FOR` | Largest loop run on the host where it can access device memory (default 256; 0: off) |
 | `NBODY_SMALL_N2` | Largest pair count run on the host where it can access device memory (default 4096) |
@@ -326,6 +327,8 @@ Levels:
 | `NBODY_N2_P` | N^2 kernels: force P = 1, 2, 4 threads per sink (default per kernel, results identical) |
 | `NBODY_N2_R` | N^2 kernels: force teams of TS / R threads, R = 1, 2 (default per kernel, results identical) |
 | `NBODY_GPU_AWARE_MPI` | =0/1: override auto-detected CUDA/ROCm GPU-aware MPI buffer support for tree allreduces |
+| `NBODY_MPI_SHM` | =0/1: intra-node MPI-3 shared-memory zero-copy allgather and C++20 atomic subsystem work-stealing (default 1) |
+| `NBODY_MPI_SHM_MIN_SUB` | =n: minimum batch size for cross-rank MPI-3 shared-memory subsystem work-stealing (default 2) |
 
 <!-- notes: written by hand below this line; gen_config_md.py keeps them -->
 

@@ -36,4 +36,4 @@ export UCX_TLS=rc,rocm_copy,rocm_ipc,gdr_copy
 export UCX_RNDV_SCHEME=put_zcopy
 
 # Run with MPI - each rank gets one APU via Kokkos device mapping
-srun ./build-hip/nbody-kokkos --config config.txt --kokkos-map-device-id-by=mpi_rank
+srun ./build-hip/rumi --config config.txt --kokkos-map-device-id-by=mpi_rank

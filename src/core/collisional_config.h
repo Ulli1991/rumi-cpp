@@ -100,8 +100,11 @@ struct CollisionalConfig {
     bool mstar_tide = false;           // NBODY_MSTAR_TIDE=1: c.o.m. kicks + continuous tide inside MSTAR groups
     // Group size limit of subsystem formation (logh_max: LOGH_MAX_BODIES)
     int subsys_max_bodies(int logh_max) const { return mstar ? (mstar_max > logh_max ? mstar_max : logh_max) : logh_max; }
-    // A subsystem of n bodies is integrated by MSTAR
-    bool mstar_group(int n, int logh_max) const { return mstar && (n > logh_max || n >= mstar_threshold); }
+    // A subsystem of n bodies is integrated by MSTAR (also 3+ body groups with 2+ PN-spin members: LogH evolves spins
+    // only for 2-body pairs)
+    bool mstar_group(int n, int logh_max, bool multi_body_pn_spin = false) const {
+        return mstar && (n > logh_max || n >= mstar_threshold || (n >= 3 && multi_body_pn_spin));
+    }
 
     // Stellar evolution
     bool sse_enabled = true;           // runtime stellar evolution

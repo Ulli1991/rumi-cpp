@@ -19,7 +19,8 @@ every call (`set_particles`, `advance`, `energy`); `G_CODE` is not used by the l
   with the subsystem's members, a, e and dt, instead of advancing ever more slowly; SUBSYS_ERR lines are at most one
   per subsystem and step.
 - **Step:** `advance(dt, G)` is one standalone HHS step (`INTEGRATOR = hhs`, `ETA_RESTART = 0`, i.e. `PRESET = cluster`).
-  Hybrid depth-0 slow FMM (`USE_FMM = true`, `FMM_HHS_MODE = depth0_slow`) is supported on single-rank library runs;
+  Hybrid depth-0 slow FMM (`USE_FMM = true`, `FMM_HHS_MODE = depth0_slow`) is supported on both single-rank and
+  multi-rank MPI library runs;
   `ETA_RESTART > 0`, `SSE_ENABLED`, `TIDAL_FIELD`, `USE_TREE` and `INTEGER_POSITIONS` are refused.
 - **Spins:** `set_spins` / `get_spins` by slot, dimensionless chi vectors (after `set_particles`, which zeroes them):
   the PN spin couplings of BH binaries (`PN_ORDER` bit 32) and the merger remnants (`get_spins` gives the remnant's

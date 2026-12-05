@@ -4,6 +4,7 @@
 // - Without arguments (CTest `fmm_unit`): asserting unit suite checking convergence with multipole order p,
 //   opening angle theta, momentum conservation to round-off, cubic-spline near-field softening, and subsystem exclusion.
 #include "fmm.h"
+#include "dt_tree.h"
 #include "n2_kernels.h"
 #include <Kokkos_Core.hpp>
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -648,6 +650,190 @@ int run_unit_suite() {
         check("cross_split: global L2 rel grad error <= 2e-5", rel_g <= 2e-5, rel_g, 2e-5);
         check("cross_split: force momentum dP <= 1e-14", dPa <= 1e-14, dPa, 1e-14);
         check("cross_split: grad momentum dP <= 1e-13", dPg <= 1e-13, dPg, 1e-13);
+    }
+
+    // 9. Strict 0-ulp multi-slice parity (MPI sink-slice partitioning) for fmm_accelerations,
+    //    fmm_accelerations_and_gradient (M=0, M=1, M=4, with sid >= 0, spline/unsoftened, min_far_sep > 0,
+    //    offset i0 > 0, and empty c_r = 0 slice), plus dtt::min_pair_dt multi-slice parity!
+    {
+        const int pad = 17, Ns = 193, tot = pad + Ns + 9;
+        Kokkos::View<double*> xs("xs", tot), ys("ys", tot), zs("zs", tot), ms("ms", tot);
+        Kokkos::View<double*> vxs("vxs", tot), vys("vys", tot), vzs("vzs", tot);
+        Kokkos::View<int*> sids("sids", tot);
+        {
+            Kokkos::View<double*> xp, yp, zp, mp;
+            make_plummer(tot, 20261205ULL, xp, yp, zp, mp);
+            Kokkos::deep_copy(xs, xp); Kokkos::deep_copy(ys, yp); Kokkos::deep_copy(zs, zp); Kokkos::deep_copy(ms, mp);
+            auto hx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), xs);
+            auto hy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ys);
+            auto hz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), zs);
+            auto hvx = Kokkos::create_mirror_view(vxs), hvy = Kokkos::create_mirror_view(vys), hvz = Kokkos::create_mirror_view(vzs);
+            auto hsid = Kokkos::create_mirror_view(sids);
+            std::mt19937_64 vrng(7717ULL);
+            std::normal_distribution<double> N01(0.0, 1.0);
+            for (int i = 0; i < tot; i++) {
+                hvx(i) = N01(vrng); hvy(i) = N01(vrng); hvz(i) = N01(vrng);
+                hsid(i) = -1;
+            }
+            // Place subsystem partners across slice boundaries!
+            hx(pad + 60) = hx(pad + 2) + 8e-4; hy(pad + 60) = hy(pad + 2) - 5e-4; hz(pad + 60) = hz(pad + 2) + 3e-4;
+            hsid(pad + 2) = 0; hsid(pad + 60) = 0;
+            hx(pad + 140) = hx(pad + 95) - 6e-4; hy(pad + 140) = hy(pad + 95) + 4e-4; hz(pad + 140) = hz(pad + 95) - 2e-4;
+            hsid(pad + 95) = 1; hsid(pad + 140) = 1;
+            Kokkos::deep_copy(xs, hx); Kokkos::deep_copy(ys, hy); Kokkos::deep_copy(zs, hz);
+            Kokkos::deep_copy(vxs, hvx); Kokkos::deep_copy(vys, hvy); Kokkos::deep_copy(vzs, hvz);
+            Kokkos::deep_copy(sids, hsid);
+        }
+
+        // 4 non-empty disjoint slices covering [pad, pad + Ns) plus an empty c_r = 0 slice in the middle
+        const int slice_i0[5] = {pad,      pad + 41, pad + 90, pad + 90, pad + 137};
+        const int slice_n[5]  = {41,       49,       0,        47,       Ns - 137};
+
+        auto bit_diff_count = [&](const Kokkos::View<double*>& a, const Kokkos::View<double*>& b, int i0, int n) {
+            auto ha = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), a);
+            auto hb = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), b);
+            int bad = 0;
+            for (int k = 0; k < n; k++) {
+                if (std::memcmp(&ha(i0 + k), &hb(i0 + k), sizeof(double)) != 0) bad++;
+            }
+            return bad;
+        };
+
+        for (int grot : {0, 1, 4}) {
+            FmmParams prm;
+            prm.p = 7;
+            prm.theta = 0.5;
+            prm.n_leaf = 16;
+            prm.kernel = (grot == 4) ? 2 : 0;
+            prm.eps = (grot == 4) ? 0.015 : 0.0;
+            prm.min_far_sep = 0.12;
+            prm.grid_rotations = grot;
+            prm.seed = 0x123456789abcdef0ULL + (uint64_t)grot;
+
+            // 9a. fmm_accelerations: full [pad, pad+Ns) vs 5 slices (4 non-empty + 1 empty)
+            Kokkos::View<double*> ax_ref("ax_ref", tot), ay_ref("ay_ref", tot), az_ref("az_ref", tot);
+            Kokkos::View<double*> ax_sl("ax_sl", tot), ay_sl("ay_sl", tot), az_sl("az_sl", tot);
+            Kokkos::deep_copy(ax_ref, -999.0); Kokkos::deep_copy(ay_ref, -999.0); Kokkos::deep_copy(az_ref, -999.0);
+            Kokkos::deep_copy(ax_sl,  -777.0); Kokkos::deep_copy(ay_sl,  -777.0); Kokkos::deep_copy(az_sl,  -777.0);
+            fmm_accelerations(xs, ys, zs, ms, sids, pad, Ns, prm, ax_ref, ay_ref, az_ref);
+            for (int r = 0; r < 5; r++) {
+                Kokkos::View<double*> tx("tx", tot), ty("ty", tot), tz("tz", tot);
+                Kokkos::deep_copy(tx, 12345.0 + r); Kokkos::deep_copy(ty, -54321.0 - r); Kokkos::deep_copy(tz, 9999.0 + r);
+                fmm_accelerations(xs, ys, zs, ms, sids, pad, Ns, prm, tx, ty, tz, nullptr, slice_i0[r], slice_n[r]);
+                // Verify non-slice slots were NOT touched!
+                auto htx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), tx);
+                int touched_outside = 0;
+                const double sentinel = 12345.0 + r;
+                for (int q = 0; q < tot; q++) {
+                    if (q < slice_i0[r] || q >= slice_i0[r] + slice_n[r]) {
+                        if (std::memcmp(&htx(q), &sentinel, sizeof(double)) != 0) touched_outside++;
+                    }
+                }
+                if (touched_outside > 0) fails++;
+                if (slice_n[r] > 0) {
+                    const auto rng_pair = Kokkos::make_pair(slice_i0[r], slice_i0[r] + slice_n[r]);
+                    Kokkos::deep_copy(Kokkos::subview(ax_sl, rng_pair), Kokkos::subview(tx, rng_pair));
+                    Kokkos::deep_copy(Kokkos::subview(ay_sl, rng_pair), Kokkos::subview(ty, rng_pair));
+                    Kokkos::deep_copy(Kokkos::subview(az_sl, rng_pair), Kokkos::subview(tz, rng_pair));
+                }
+            }
+            const int bad_a = bit_diff_count(ax_ref, ax_sl, pad, Ns) +
+                              bit_diff_count(ay_ref, ay_sl, pad, Ns) +
+                              bit_diff_count(az_ref, az_sl, pad, Ns);
+            char lab_a[96];
+            std::snprintf(lab_a, sizeof lab_a, "0-ulp multi-slice fmm_accelerations (grid_rot=%d)", grot);
+            check(lab_a, bad_a == 0, (double)bad_a, 0.0);
+
+            // 9b. fmm_accelerations_and_gradient with 2-phase MPI allgather simulation via sync_pass1_acc:
+            //     Rank r evaluates Pass 1 on slice r -> sync_pass1_acc gathers all slices -> Pass 2 evaluates grad on slice r!
+            Kokkos::View<double*> gax_ref("gax_ref", tot), gay_ref("gay_ref", tot), gaz_ref("gaz_ref", tot);
+            Kokkos::View<double*> ggx_ref("ggx_ref", tot), ggy_ref("ggy_ref", tot), ggz_ref("ggz_ref", tot);
+            fmm_accelerations_and_gradient(xs, ys, zs, ms, sids, pad, Ns, prm, 0.25,
+                                           gax_ref, gay_ref, gaz_ref, ggx_ref, ggy_ref, ggz_ref, -1);
+
+            // Simulate Pass-1 collective buffer across all 5 ranks first (deterministic replicated state)
+            Kokkos::View<double*> pass1_ax("p1_ax", tot), pass1_ay("p1_ay", tot), pass1_az("p1_az", tot);
+            for (int r = 0; r < 5; r++) {
+                fmm_accelerations(xs, ys, zs, ms, sids, pad, Ns, prm,
+                                  pass1_ax, pass1_ay, pass1_az, nullptr, slice_i0[r], slice_n[r]);
+            }
+            Kokkos::View<double*> gax_sl("gax_sl", tot), gay_sl("gay_sl", tot), gaz_sl("gaz_sl", tot);
+            Kokkos::View<double*> ggx_sl("ggx_sl", tot), ggy_sl("ggy_sl", tot), ggz_sl("ggz_sl", tot);
+            int sync_calls = 0;
+            for (int r = 0; r < 5; r++) {
+                Kokkos::View<double*> rx("rx", tot), ry("ry", tot), rz("rz", tot);
+                Kokkos::View<double*> rgx("rgx", tot), rgy("rgy", tot), rgz("rgz", tot);
+                Kokkos::deep_copy(rx, -1e9); Kokkos::deep_copy(ry, -1e9); Kokkos::deep_copy(rz, -1e9);
+                Kokkos::deep_copy(rgx, 7e7); Kokkos::deep_copy(rgy, -7e7); Kokkos::deep_copy(rgz, 3e7);
+                auto sync_cb = [&]() {
+                    sync_calls++;
+                    // Verify this rank's own slice in rx..rz already equals pass1_ax..az BEFORE overwriting other slices!
+                    if (slice_n[r] > 0) {
+                        const int self_bad = bit_diff_count(rx, pass1_ax, slice_i0[r], slice_n[r]) +
+                                             bit_diff_count(ry, pass1_ay, slice_i0[r], slice_n[r]) +
+                                             bit_diff_count(rz, pass1_az, slice_i0[r], slice_n[r]);
+                        if (self_bad > 0) fails++;
+                    }
+                    const auto full_rng = Kokkos::make_pair(pad, pad + Ns);
+                    Kokkos::deep_copy(Kokkos::subview(rx, full_rng), Kokkos::subview(pass1_ax, full_rng));
+                    Kokkos::deep_copy(Kokkos::subview(ry, full_rng), Kokkos::subview(pass1_ay, full_rng));
+                    Kokkos::deep_copy(Kokkos::subview(rz, full_rng), Kokkos::subview(pass1_az, full_rng));
+                };
+                fmm_accelerations_and_gradient(xs, ys, zs, ms, sids, pad, Ns, prm, 0.25,
+                                               rx, ry, rz, rgx, rgy, rgz, -1, nullptr,
+                                               {}, {}, {}, slice_i0[r], slice_n[r], sync_cb);
+                // Verify rgx..rgz outside [slice_i0[r], slice_i0[r]+slice_n[r]) stayed untouched!
+                auto hrgx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), rgx);
+                const double g_sentinel = 7e7;
+                for (int q = 0; q < tot; q++) {
+                    if (q < slice_i0[r] || q >= slice_i0[r] + slice_n[r]) {
+                        if (std::memcmp(&hrgx(q), &g_sentinel, sizeof(double)) != 0) fails++;
+                    }
+                }
+                if (slice_n[r] > 0) {
+                    const auto rng_pair = Kokkos::make_pair(slice_i0[r], slice_i0[r] + slice_n[r]);
+                    Kokkos::deep_copy(Kokkos::subview(gax_sl, rng_pair), Kokkos::subview(rx, rng_pair));
+                    Kokkos::deep_copy(Kokkos::subview(gay_sl, rng_pair), Kokkos::subview(ry, rng_pair));
+                    Kokkos::deep_copy(Kokkos::subview(gaz_sl, rng_pair), Kokkos::subview(rz, rng_pair));
+                    Kokkos::deep_copy(Kokkos::subview(ggx_sl, rng_pair), Kokkos::subview(rgx, rng_pair));
+                    Kokkos::deep_copy(Kokkos::subview(ggy_sl, rng_pair), Kokkos::subview(rgy, rng_pair));
+                    Kokkos::deep_copy(Kokkos::subview(ggz_sl, rng_pair), Kokkos::subview(rgz, rng_pair));
+                }
+            }
+            const int bad_ga = bit_diff_count(gax_ref, gax_sl, pad, Ns) +
+                               bit_diff_count(gay_ref, gay_sl, pad, Ns) +
+                               bit_diff_count(gaz_ref, gaz_sl, pad, Ns);
+            const int bad_gg = bit_diff_count(ggx_ref, ggx_sl, pad, Ns) +
+                               bit_diff_count(ggy_ref, ggy_sl, pad, Ns) +
+                               bit_diff_count(ggz_ref, ggz_sl, pad, Ns);
+            char lab_g[96];
+            std::snprintf(lab_g, sizeof lab_g, "0-ulp multi-slice fmm_acc_and_grad (grid_rot=%d, sync=%d)", grot, sync_calls);
+            check(lab_g, bad_ga == 0 && bad_gg == 0 && sync_calls == 5, (double)(bad_ga + bad_gg), 0.0);
+        }
+
+        // 9c. dtt::min_pair_dt 0-ulp multi-slice parity (R = 3 disjoint slices vs full [pad, pad + Ns))
+        {
+            using Exec = Kokkos::DefaultExecutionSpace;
+            dtt::PointTree<Exec> Tpos, Tvel;
+            Tpos.build(pad, Ns, xs.data(), ys.data(), zs.data(), vxs.data(), vys.data(), vzs.data(), ms.data(), false, true);
+            Tvel.build(pad, Ns, xs.data(), ys.data(), zs.data(), vxs.data(), vys.data(), vzs.data(), ms.data(), true, false);
+            dtt::DtParams dprm{1.0, 0.0, 0.2, 0.2, 30.0, nullptr, nullptr};
+            Kokkos::View<double*> dt_ref("dt_ref", tot), dt_sl("dt_sl", tot);
+            Kokkos::deep_copy(dt_ref, -1.0);
+            Kokkos::deep_copy(dt_sl, -2.0);
+            dtt::min_pair_dt(Tpos, Tvel, pad, Ns, xs.data(), ys.data(), zs.data(),
+                             vxs.data(), vys.data(), vzs.data(), ms.data(), sids.data(), dt_ref.data(), dprm);
+            Kokkos::fence();
+            const int ds0[3] = {pad, pad + 61, pad + 129};
+            const int dsn[3] = {61,  68,       Ns - 129};
+            for (int r = 0; r < 3; r++) {
+                dtt::min_pair_dt(Tpos, Tvel, ds0[r], dsn[r], xs.data(), ys.data(), zs.data(),
+                                 vxs.data(), vys.data(), vzs.data(), ms.data(), sids.data(), dt_sl.data(), dprm);
+            }
+            Kokkos::fence();
+            const int bad_dt = bit_diff_count(dt_ref, dt_sl, pad, Ns);
+            check("0-ulp multi-slice dtt::min_pair_dt (R=3 vs full)", bad_dt == 0, (double)bad_dt, 0.0);
+        }
     }
 
     fmm_release();

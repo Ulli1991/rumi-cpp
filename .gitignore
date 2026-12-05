@@ -2,6 +2,7 @@
 build*/
 nbody
 nbody-kokkos
+rumi
 src/*.o
 src/*.o
 *.o

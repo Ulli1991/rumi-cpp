@@ -340,7 +340,7 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
         Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged> hv(h.data(), h.size());
         dcopy(Kokkos::subview(cid, Kokkos::make_pair(fast_start, fast_start + (int)h.size())), hv);
     };
-    const bool fmm_d0_slow = !dp && use_fmm && fmm_hhs_mode >= 1 && depth == 0 && slow_count >= fmm_threshold;
+    const bool fmm_d0_slow = use_fmm && fmm_hhs_mode >= 1 && depth == 0 && slow_count >= fmm_threshold;
     const bool fmm_d0_cross = !dp && use_fmm && fmm_hhs_mode >= 2 && depth == 0 && slow_count > 0 &&
                               (slow_count + fast_count()) >= fmm_threshold;
     auto cross = [&](bool with_grad) {
@@ -518,8 +518,9 @@ int hhs_fsi_recursive_impl(
     bool use_mpi = dp && (serial_n2_gpu == 0 || count > serial_n2_gpu) && !cc_set;
     bool tree_eligible = dp && use_tree && count >= tree_threshold;
 
+    const bool fmm_d0_eligible = use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold;
     // Host-resident subtree (HOST_SUBTREE_MAX): the whole sub-recursion of this set on the host
-    if (host_subtree_eligible(p, count, use_mpi, tree_eligible)) {
+    if (host_subtree_eligible(p, count, use_mpi, tree_eligible, depth)) {
         g_hhs_counters.cpu++;
         ledger_type(7);
         return n_removed + hhs_fsi_host_subtree(p, dp, start, count, pivot_dt, G, soft2, dt_min, eta, dt_valid, depth);
@@ -551,9 +552,9 @@ int hhs_fsi_recursive_impl(
             g_profiler.stop(StepProfiler::TREE_MAINT);
             fsi_step_distributed(*dp, start, count, G, soft2, pivot_dt, false, false, 0);
         } else if (use_mpi) {
-            fsi_step_distributed(*dp, start, count, G, soft2, pivot_dt);
+            fsi_step_distributed(*dp, start, count, G, soft2, pivot_dt, false, false, -1, !fmm_d0_eligible);
         } else {
-            fsi_step(p, start, count, G, soft2, pivot_dt, false, true);
+            fsi_step(p, start, count, G, soft2, pivot_dt, false, !fmm_d0_eligible);
         }
         return 0;
     }
@@ -616,14 +617,26 @@ int hhs_fsi_recursive_impl(
             tree_momentum_correction(p, start, count);
             forces_valid = true;
             tree_built_for_subset = true;
+        } else if (use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold) {
+            if (use_mpi) {
+                if (compute_timestep_min_only_distributed(*dp, start, count, G, soft2, eta)) {
+                    fmm_self_acceleration_distributed(*dp, start, count, G, soft2);
+                    forces_valid = can_reuse_slow_forces(p);
+                } else {
+                    p.pack_pos_range(start, count);
+                    p.pack_vel_range(start, count);
+                    compute_timestep_distributed(*dp, start, count, G, soft2, eta);
+                }
+            } else if (compute_timestep_min_only(p, start, count, G, soft2, eta)) {
+                fmm_self_acceleration_range(p, start, count, G, soft2);
+                forces_valid = can_reuse_slow_forces(p);
+            } else {
+                compute_timestep_subset(p, start, count, G, soft2, eta);
+            }
         } else if (use_mpi) {
             p.pack_pos_range(start, count);
             p.pack_vel_range(start, count);
             compute_timestep_distributed(*dp, start, count, G, soft2, eta);
-        } else if (use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold &&
-                   compute_timestep_min_only(p, start, count, G, soft2, eta)) {
-            fmm_self_acceleration_range(p, start, count, G, soft2);
-            forces_valid = can_reuse_slow_forces(p);
         } else {
             compute_timestep_subset(p, start, count, G, soft2, eta);
         }
@@ -816,15 +829,15 @@ int hhs_fsi_recursive_impl(
         // closing self-acceleration whenever can_reuse_slow_forces(p) holds.
         const double h = pivot_dt * 0.5;
         const bool chain_k1 = can_reuse_slow_forces(p);
+        const bool fmm_d0_leaf = use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold;
         if (dp && global_tree_available && tree_eligible) {
             for (int k = 0; k < 2; k++)
                 fsi_step_distributed(*dp, start, count, G, soft2, h, k == 0 ? forces_valid : chain_k1, false, 0);
         } else if (use_mpi) {
             for (int k = 0; k < 2; k++)
                 fsi_step_distributed(*dp, start, count, G, soft2, h, k == 0 ? forces_valid : chain_k1,
-                                     k == 0 && tree_built_for_subset);
+                                     k == 0 && tree_built_for_subset, -1, !fmm_d0_leaf);
         } else {
-            const bool fmm_d0_leaf = use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold;
             fsi_step(p, start, count, G, soft2, h, forces_valid, !fmm_d0_leaf);
             fsi_step(p, start, count, G, soft2, h, chain_k1, !fmm_d0_leaf);
         }
@@ -882,7 +895,7 @@ int hhs_fsi_recursive_impl(
     // Tree / depth-0 FMM flags for cross-force and self-force (depth >= 1 is ALWAYS exact O(N^2))
     bool use_tree_cross = tree_for_subs && use_tree && count >= tree_threshold;
     bool use_tree_self = tree_for_subs && use_tree && slow_count >= tree_threshold;
-    const bool use_fmm_self = !use_mpi && !use_tree_self && use_fmm && fmm_hhs_mode >= 1 &&
+    const bool use_fmm_self = !use_tree_self && use_fmm && fmm_hhs_mode >= 1 &&
                               depth == 0 && slow_count >= fmm_threshold;
     const bool use_fmm_cross = !use_mpi && !use_tree_cross && use_fmm && fmm_hhs_mode >= 2 &&
                                depth == 0 && (slow_count + fast_count) >= fmm_threshold;
@@ -938,7 +951,8 @@ int hhs_fsi_recursive_impl(
         fsi_step_distributed(*dp, slow_start, slow_count, G, soft2, pivot_dt * 0.5,
                              false, false, 0);
     } else if (use_mpi) {
-        fsi_step_distributed(*dp, slow_start, slow_count, G, soft2, pivot_dt * 0.5);
+        fsi_step_distributed(*dp, slow_start, slow_count, G, soft2, pivot_dt * 0.5,
+                             false, false, -1, !use_fmm_self);
     } else {
         fsi_step(p, slow_start, slow_count, G, soft2, pivot_dt * 0.5, false, !use_fmm_self);
     }
@@ -1044,7 +1058,8 @@ int hhs_fsi_recursive_impl(
         fsi_step_distributed(*dp, slow_start, slow_count, G, soft2, pivot_dt * 0.5,
                              false, false, 0);
     } else if (use_mpi) {
-        fsi_step_distributed(*dp, slow_start, slow_count, G, soft2, pivot_dt * 0.5, reuse_slow);
+        fsi_step_distributed(*dp, slow_start, slow_count, G, soft2, pivot_dt * 0.5,
+                             reuse_slow, false, -1, !use_fmm_self);
     } else {
         fsi_step(p, slow_start, slow_count, G, soft2, pivot_dt * 0.5, reuse_slow, !use_fmm_self);
     }

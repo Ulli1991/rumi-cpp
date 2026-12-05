@@ -27,6 +27,13 @@
 // Automatically queries CUDA/ROCm MPI buffer support at runtime (OpenMPI MPIX_Query_*_support
 // or NBODY_GPU_AWARE_MPI=0/1 override), falling back cleanly to pinned host staging.
 // =============================================================================
+// Check if we're on a GPU backend
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
+#define HAVE_GPU_BACKEND 1
+#else
+#define HAVE_GPU_BACKEND 0
+#endif
+
 bool gpu_aware_mpi_enabled();
 
 // MPI_TRANSPORT of the per-particle allgathers (mpi_comm.cpp allgather_fields): host = pack on the device, stage
@@ -65,6 +72,8 @@ void finalize();
 #ifdef USE_MPI
 // The communicator of every RUMI++ collective (MPI_COMM_WORLD unless attach() set another)
 MPI_Comm comm();
+// Node-shared sub-communicator (MPI_COMM_TYPE_SHARED) of comm()
+MPI_Comm node_comm();
 // Library use: run on comm (the host initialised MPI and owns the communicator); rank and size are comm's
 void attach(MPI_Comm comm);
 #endif
@@ -72,6 +81,10 @@ void attach(MPI_Comm comm);
 // Get rank and size
 int rank();
 int size();
+int shm_rank();
+int shm_size();
+bool all_same_node();
+bool shm_enabled();
 
 // Barrier
 void barrier();
@@ -118,6 +131,42 @@ struct DistributedParticles {
 
     // Persistent host-staged buffers (reused across calls, avoids per-call allocation)
     std::vector<double> host_send_dt, host_recv_dt;  // timestep staging
+
+#ifdef USE_MPI
+    // MPI-3/MPI-4 intra-node shared-memory gather window (allocated once, resized on demand)
+    MPI_Comm shm_gather_comm_ = MPI_COMM_NULL;
+    MPI_Win shm_gather_win_ = MPI_WIN_NULL;
+    double* shm_gather_buf_ = nullptr;
+    size_t shm_gather_cap_ = 0;
+    int shm_gather_phase_ = 0;
+    void free_shm_gather();
+    void ensure_shm_gather(size_t need_doubles);
+    ~DistributedParticles() { free_shm_gather(); }
+    DistributedParticles() = default;
+    DistributedParticles(const DistributedParticles&) = delete;
+    DistributedParticles& operator=(DistributedParticles&& o) noexcept {
+        if (this != &o) {
+            free_shm_gather();
+            local = std::move(o.local);
+            my_start = o.my_start; my_count = o.my_count;
+            N_local = o.N_local; N_total = o.N_total;
+            mpi_acc_send_buf = std::move(o.mpi_acc_send_buf);
+            mpi_acc_recv_buf = std::move(o.mpi_acc_recv_buf);
+            mpi_counts = std::move(o.mpi_counts);
+            mpi_displs = std::move(o.mpi_displs);
+            host_send_pinned = std::move(o.host_send_pinned);
+            host_recv_pinned = std::move(o.host_recv_pinned);
+            host_send_dt = std::move(o.host_send_dt);
+            host_recv_dt = std::move(o.host_recv_dt);
+            shm_gather_comm_ = o.shm_gather_comm_; o.shm_gather_comm_ = MPI_COMM_NULL;
+            shm_gather_win_ = o.shm_gather_win_; o.shm_gather_win_ = MPI_WIN_NULL;
+            shm_gather_buf_ = o.shm_gather_buf_; o.shm_gather_buf_ = nullptr;
+            shm_gather_cap_ = o.shm_gather_cap_; o.shm_gather_cap_ = 0;
+            shm_gather_phase_ = o.shm_gather_phase_; o.shm_gather_phase_ = 0;
+        }
+        return *this;
+    }
+#endif
 
     // Initialize distributed particles from a global particle set
     // Only rank 0 should have the full particle set initially

@@ -7,6 +7,7 @@
 // Momentum is conserved to round-off: both directions of a cell pair use the same rotation.
 
 #include <Kokkos_Core.hpp>
+#include <functional>
 
 struct FmmParams {
     int p = 12;            // expansion order
@@ -34,19 +35,23 @@ struct FmmStats {
     double t_tree = 0, t_up = 0, t_lists = 0, t_m2l = 0, t_p2p = 0, t_down = 0, t_grad = 0;
 };
 
-// Accelerations of particles [i0, i0+n) from each other (overwrites ax, ay, az there). sid: subsystem ids
-// (members of one subsystem do not interact) or empty.
+// Accelerations of particles [i0, i0+n) from each other (or restricted to sink slice [sink_i0, sink_i0+sink_n)
+// when sink_i0 >= 0; overwrites ax, ay, az on the active sink range). sid: subsystem ids (members of one subsystem
+// do not interact) or empty.
 void fmm_accelerations(const Kokkos::View<double*>& x, const Kokkos::View<double*>& y, const Kokkos::View<double*>& z,
                        const Kokkos::View<double*>& m, const Kokkos::View<int*>& sid, int i0, int n,
                        const FmmParams& prm, Kokkos::View<double*> ax, Kokkos::View<double*> ay,
-                       Kokkos::View<double*> az, FmmStats* stats = nullptr);
+                       Kokkos::View<double*> az, FmmStats* stats = nullptr,
+                       int sink_i0 = -1, int sink_n = -1);
 
 // Conservative FMM accelerations + exact Rantala et al. (2021) analytical FSI gradient on the same frozen tree/MAC
 // lists (docs/FMM_FSI_MATH.md Theorem 5):
-//   ax, ay, az <- Pass-1 FMM accelerations on [i0, i0+n)
-//   gx, gy, gz <- coeff_dt2 * (1 / m_i) d/dx_i (1/2 sum_{j in S} m_j |a_j|^2)
+//   ax, ay, az <- Pass-1 FMM accelerations on [sink_i0, sink_i0+sink_n) (or [i0, i0+n) when sink_i0 < 0)
+//   gx, gy, gz <- coeff_dt2 * (1 / m_i) d/dx_i (1/2 sum_{j in S} m_j |a_j|^2) on [sink_i0, sink_i0+sink_n)
 //   slow_count < 0 includes all n particles (flat FSI or symmetric cross). Optional pre_ax..az: external accelerations
 //   contracted into the analytical Jacobian instead of Pass 1's own oax..oaz (e.g. when HHS_CC adds component-inter forces).
+//   sync_pass1_acc: optional MPI allgather callback invoked after Pass-1 writes ax..az on [sink_i0, sink_i0+sink_n)
+//   so Pass-2 reads complete accelerations on all sources [i0, i0+n).
 void fmm_accelerations_and_gradient(
     const Kokkos::View<double*>& x, const Kokkos::View<double*>& y, const Kokkos::View<double*>& z,
     const Kokkos::View<double*>& m, const Kokkos::View<int*>& sid, int i0, int n,
@@ -55,6 +60,8 @@ void fmm_accelerations_and_gradient(
     Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
     int slow_count = -1, FmmStats* stats = nullptr,
     const Kokkos::View<double*>& pre_ax = {}, const Kokkos::View<double*>& pre_ay = {},
-    const Kokkos::View<double*>& pre_az = {});
+    const Kokkos::View<double*>& pre_az = {},
+    int sink_i0 = -1, int sink_n = -1,
+    const std::function<void()>& sync_pass1_acc = {});
 
 void fmm_release();   // before Kokkos::finalize
