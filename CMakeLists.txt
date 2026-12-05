@@ -453,7 +453,7 @@ if(ENABLE_MSTAR)
     endforeach()
 endif()
 if(USE_MPI)
-    foreach(case spin_mpi2 mergers_mpi2 mpi_1v2 rankcount_binaries rankcount_mergers rankcount_triples rankcount_natal_kicks rankcount_fmm_hhs)
+    foreach(case spin_mpi2 mergers_mpi2 mpi_1v2 rankcount_binaries rankcount_mergers rankcount_triples rankcount_natal_kicks rankcount_fmm_hhs rankcount_fmm_hhs_all rankcount_hhs_cc)
         add_test(NAME ${case} COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
                  $<TARGET_FILE:rumi_exe> ${case})
         set_tests_properties(${case} PROPERTIES

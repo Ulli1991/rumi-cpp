@@ -341,19 +341,37 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
         dcopy(Kokkos::subview(cid, Kokkos::make_pair(fast_start, fast_start + (int)h.size())), hv);
     };
     const bool fmm_d0_slow = use_fmm && fmm_hhs_mode >= 1 && depth == 0 && slow_count >= fmm_threshold;
-    const bool fmm_d0_cross = !dp && use_fmm && fmm_hhs_mode >= 2 && depth == 0 && slow_count > 0 &&
+    const bool fmm_d0_cross = use_fmm && fmm_hhs_mode >= 2 && depth == 0 && slow_count > 0 &&
                               (slow_count + fast_count()) >= fmm_threshold;
     auto cross = [&](bool with_grad) {
         const int nf = fast_count();
+        const bool use_mpi_cc = dp && (serial_n2_gpu == 0 || (slow_count + nf) > serial_n2_gpu);
         g_profiler.start();
         const bool do_fmm_cross = fmm_d0_cross && nf > 0 && (slow_count + nf) >= fmm_threshold;
         if (do_fmm_cross) {
-            fmm_cross_acceleration(p, slow_start, slow_count, nf, G, soft2);
+            if (use_mpi_cc) fmm_cross_acceleration_distributed(*dp, slow_start, slow_count, nf, G, soft2);
+            else fmm_cross_acceleration(p, slow_start, slow_count, nf, G, soft2);
+        } else if (use_mpi_cc) {
+            if (slow_count > 0 && nf > 0) {
+                p.pack_pos_range(slow_start, slow_count + nf);
+                cross_acceleration_distributed(*dp, slow_start, slow_count, fast_start, nf, G, soft2);
+            } else {
+                zero_accelerations(p, slow_start, slow_count + nf);
+            }
         } else {
             cross_acceleration(p, slow_start, slow_count, fast_start, nf, G, soft2);   // nf = 0 or slow = 0: zero
         }
         set_cid();
-        cc_inter_acceleration(p, fast_start, nf, cid.data(), G, soft2);
+        if (use_mpi_cc && nf > 0) {
+            int sf0 = fast_start, sfc = nf;
+            dp->get_force_slice(fast_start, nf, sf0, sfc);
+            n2_detail::SinkSetScope sc_cc(nf);
+            cc_inter_acceleration_range(p, sf0, sfc, fast_start, nf, cid.data(), G, soft2);
+            Kokkos::fence();
+            dp->allgather_accelerations_subset(fast_start, nf);
+        } else {
+            cc_inter_acceleration(p, fast_start, nf, cid.data(), G, soft2);
+        }
         if (with_grad) {
             if (do_fmm_cross) {
                 const int tot = slow_count + nf;
@@ -369,11 +387,64 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
                     const int i = s0 + ii;
                     ox(i) = ax(i); oy(i) = ay(i); oz(i) = az(i);
                 });
-                fmm_cross_gradient_from_snapshot(p, slow_start, slow_count, nf, snx, sny, snz, G, soft2, pivot_dt);
-                cc_inter_gradient(p, fast_start, nf, cid.data(),
-                                  GradSnapshot{snx.data() + fast_start, sny.data() + fast_start,
-                                               snz.data() + fast_start, fast_start},
-                                  G, soft2, pivot_dt);
+                if (use_mpi_cc) {
+                    fmm_cross_gradient_from_snapshot_distributed(*dp, slow_start, slow_count, nf,
+                                                                 snx, sny, snz, G, soft2, pivot_dt);
+                    int sf0 = fast_start, sfc = nf;
+                    dp->get_force_slice(fast_start, nf, sf0, sfc);
+                    n2_detail::SinkSetScope sc_ccg(nf);
+                    cc_inter_gradient_range(p, sf0, sfc, fast_start, nf, cid.data(),
+                                            GradSnapshot{snx.data() + fast_start, sny.data() + fast_start,
+                                                         snz.data() + fast_start, fast_start},
+                                            G, soft2, pivot_dt);
+                    Kokkos::fence();
+                    dp->allgather_accelerations_subset(fast_start, nf);
+                } else {
+                    fmm_cross_gradient_from_snapshot(p, slow_start, slow_count, nf, snx, sny, snz, G, soft2, pivot_dt);
+                    cc_inter_gradient(p, fast_start, nf, cid.data(),
+                                      GradSnapshot{snx.data() + fast_start, sny.data() + fast_start,
+                                                   snz.data() + fast_start, fast_start},
+                                      G, soft2, pivot_dt);
+                }
+            } else if (use_mpi_cc) {
+                const int tot = slow_count + nf;
+                if ((int)snx.extent(0) < slow_start + tot) {
+                    Kokkos::realloc(snx, slow_start + tot);
+                    Kokkos::realloc(sny, slow_start + tot);
+                    Kokkos::realloc(snz, slow_start + tot);
+                }
+                dcopy(Kokkos::subview(snx, Kokkos::make_pair(slow_start, slow_start + tot)),
+                      Kokkos::subview(p.ax, Kokkos::make_pair(slow_start, slow_start + tot)));
+                dcopy(Kokkos::subview(sny, Kokkos::make_pair(slow_start, slow_start + tot)),
+                      Kokkos::subview(p.ay, Kokkos::make_pair(slow_start, slow_start + tot)));
+                dcopy(Kokkos::subview(snz, Kokkos::make_pair(slow_start, slow_start + tot)),
+                      Kokkos::subview(p.az, Kokkos::make_pair(slow_start, slow_start + tot)));
+                GradSnapshot snap_f{snx.data() + fast_start, sny.data() + fast_start, snz.data() + fast_start, fast_start};
+                if (slow_count > 0 && nf > 0) {
+                    GradSnapshot snap_s{snx.data() + slow_start, sny.data() + slow_start, snz.data() + slow_start, slow_start};
+                    int ss0 = slow_start, ssc = slow_count;
+                    dp->get_force_slice(slow_start, slow_count, ss0, ssc);
+                    n2_detail::SinkSetScope sc_s(slow_count);
+                    gradient_correction_range(p, ss0, ssc, fast_start, nf, snap_s, snap_f, G, soft2, pivot_dt, p.collisional);
+                    int sf0 = fast_start, sfc = nf;
+                    dp->get_force_slice(fast_start, nf, sf0, sfc);
+                    n2_detail::SinkSetScope sc_f(nf);
+                    gradient_correction_range(p, sf0, sfc, slow_start, slow_count, snap_f, snap_s, G, soft2, pivot_dt, p.collisional);
+                    Kokkos::fence();
+                    dp->allgather_accelerations_two(slow_start, slow_count, fast_start, nf);
+                    if (p.collisional) {
+                        const int st_arr[2] = {slow_start, fast_start}, ct_arr[2] = {slow_count, nf}, f_arr[1] = {4};
+                        dp->allgather_fields(st_arr, ct_arr, 2, f_arr, 1);
+                    }
+                }
+                if (nf > 0) {
+                    int sf0 = fast_start, sfc = nf;
+                    dp->get_force_slice(fast_start, nf, sf0, sfc);
+                    n2_detail::SinkSetScope sc_ccg(nf);
+                    cc_inter_gradient_range(p, sf0, sfc, fast_start, nf, cid.data(), snap_f, G, soft2, pivot_dt);
+                    Kokkos::fence();
+                    dp->allgather_accelerations_subset(fast_start, nf);
+                }
             } else {
                 if ((int)snx.extent(0) < nf) { Kokkos::realloc(snx, nf); Kokkos::realloc(sny, nf); Kokkos::realloc(snz, nf); }
                 RawView ax{p.ax.data()}, ay{p.ay.data()}, az{p.az.data()}, ox{snx.data()}, oy{sny.data()}, oz{snz.data()};
@@ -425,9 +496,13 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
     auto restore = []() {};
 #endif
     cross(false); kick(FSI_KICK);
+    const bool use_mpi_slow = dp && (serial_n2_gpu == 0 || slow_count > serial_n2_gpu);
     const bool cache_slow = slow_count > 0 && can_reuse_slow_forces(p);
     if (slow_count > 0) {
-        fsi_step(p, slow_start, slow_count, G, soft2, pivot_dt * 0.5, false, !fmm_d0_slow);
+        if (use_mpi_slow)
+            fsi_step_distributed(*dp, slow_start, slow_count, G, soft2, pivot_dt * 0.5, false, false, -1, !fmm_d0_slow);
+        else
+            fsi_step(p, slow_start, slow_count, G, soft2, pivot_dt * 0.5, false, !fmm_d0_slow);
         if (cache_slow) save_slow_acc(depth, p, slow_start, slow_count);
     }
     recurse_all();
@@ -438,7 +513,10 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
     if (slow_count > 0) {
         const bool reuse_slow = cache_slow && (n_removed == 0);
         if (reuse_slow) restore_slow_acc(depth, p, slow_start, slow_count);
-        fsi_step(p, slow_start, slow_count, G, soft2, pivot_dt * 0.5, reuse_slow, !fmm_d0_slow);
+        if (use_mpi_slow)
+            fsi_step_distributed(*dp, slow_start, slow_count, G, soft2, pivot_dt * 0.5, reuse_slow, false, -1, !fmm_d0_slow);
+        else
+            fsi_step(p, slow_start, slow_count, G, soft2, pivot_dt * 0.5, reuse_slow, !fmm_d0_slow);
     }
     cross(false); kick(FSI_KICK);
     return n_removed;
@@ -510,12 +588,11 @@ int hhs_fsi_recursive_impl(
         ~DepthScope() { NBODY_NVTX_POP(); g_profiler.cur_depth = saved; }
     } depth_scope(depth);
 
-    // HHS_CC splits sets of at most cc_max particles; they run locally on every rank (replicated), so that the
-    // integration does not depend on the number of ranks
-    const int cc_max = hhs_cc_max >= 0 ? hhs_cc_max : std::max(serial_n2_gpu, 16384);
-    const bool cc_set = hhs_cc && count <= cc_max;
+    // HHS_CC splits fast sets into connected components (both single-rank and MPI-distributed); when hhs_cc_max < 0
+    // (default), any fast set up to max(serial_n2_gpu, 65536) is eligible even at depth 0 when count = N > 65536.
+    const bool cc_set = hhs_cc && (hhs_cc_max < 0 || count <= hhs_cc_max);
     // Dispatch flags: MPI for large subsets when distributed
-    bool use_mpi = dp && (serial_n2_gpu == 0 || count > serial_n2_gpu) && !cc_set;
+    bool use_mpi = dp && (serial_n2_gpu == 0 || count > serial_n2_gpu);
     bool tree_eligible = dp && use_tree && count >= tree_threshold;
 
     const bool fmm_d0_eligible = use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold;
@@ -844,8 +921,9 @@ int hhs_fsi_recursive_impl(
         return n_removed;
     }
 
-    // HHS_CC: split the fast set into components when it falls apart (local path only)
-    if (cc_set && !tree_eligible && fast_count >= 2) {
+    // HHS_CC: split the fast set into components when it falls apart (single-rank and MPI-distributed)
+    const int cc_fast_cap = hhs_cc_max >= 0 ? hhs_cc_max : std::max(serial_n2_gpu, 65536);
+    if (cc_set && !tree_eligible && fast_count >= 2 && fast_count <= cc_fast_cap) {
         g_profiler.start();
         std::vector<int> comps = cc_components(p, fast_start, fast_count, pivot_dt, G, soft2, eta, hhs_cc_min);
         g_profiler.stop(StepProfiler::PARTITION);
@@ -897,7 +975,7 @@ int hhs_fsi_recursive_impl(
     bool use_tree_self = tree_for_subs && use_tree && slow_count >= tree_threshold;
     const bool use_fmm_self = !use_tree_self && use_fmm && fmm_hhs_mode >= 1 &&
                               depth == 0 && slow_count >= fmm_threshold;
-    const bool use_fmm_cross = !use_mpi && !use_tree_cross && use_fmm && fmm_hhs_mode >= 2 &&
+    const bool use_fmm_cross = !use_tree_cross && use_fmm && fmm_hhs_mode >= 2 &&
                                depth == 0 && (slow_count + fast_count) >= fmm_threshold;
 
     // Mark slow/fast/other in global tree
@@ -920,11 +998,15 @@ int hhs_fsi_recursive_impl(
     if (use_tree_cross) {
         cross_acceleration_global_tree(p, slow_start, slow_count,
                                         fast_start, fast_count, G, soft2);
+    } else if (use_fmm_cross) {
+        if (use_mpi) {
+            fmm_cross_acceleration_distributed(*dp, slow_start, slow_count, fast_count, G, soft2);
+        } else {
+            fmm_cross_acceleration(p, slow_start, slow_count, fast_count, G, soft2);
+        }
     } else if (use_mpi) {
         p.pack_pos_range(slow_start, slow_count + fast_count);
         cross_acceleration_distributed(*dp, slow_start, slow_count, fast_start, fast_count, G, soft2);
-    } else if (use_fmm_cross) {
-        fmm_cross_acceleration(p, slow_start, slow_count, fast_count, G, soft2);
     } else {
         cross_acceleration(p, slow_start, slow_count, fast_start, fast_count, G, soft2);
     }
@@ -998,11 +1080,16 @@ int hhs_fsi_recursive_impl(
     if (use_tree_cross) {
         cross_acceleration_and_gradient_global_tree(p, slow_start, slow_count,
                                                      fast_start, fast_count, G, soft2, pivot_dt);
+    } else if (fmm_cross_mid) {
+        if (use_mpi) {
+            fmm_cross_acceleration_and_gradient_distributed(*dp, slow_start, slow_count,
+                                                            fast_count, G, soft2, pivot_dt);
+        } else {
+            fmm_cross_acceleration_and_gradient(p, slow_start, slow_count, fast_count, G, soft2, pivot_dt);
+        }
     } else if (use_mpi) {
         cross_acceleration_and_gradient_distributed(*dp, slow_start, slow_count,
                                                     fast_start, fast_count, G, soft2, pivot_dt);
-    } else if (fmm_cross_mid) {
-        fmm_cross_acceleration_and_gradient(p, slow_start, slow_count, fast_count, G, soft2, pivot_dt);
     } else {
         cross_acceleration(p, slow_start, slow_count, fast_start, fast_count, G, soft2);
         cross_gradient_correction(p, slow_start, slow_count, fast_start, fast_count, G, soft2, pivot_dt);
@@ -1077,11 +1164,15 @@ int hhs_fsi_recursive_impl(
     if (use_tree_cross) {
         cross_acceleration_global_tree(p, slow_start, slow_count,
                                         fast_start, fast_count, G, soft2);
+    } else if (fmm_cross_end) {
+        if (use_mpi) {
+            fmm_cross_acceleration_distributed(*dp, slow_start, slow_count, fast_count, G, soft2);
+        } else {
+            fmm_cross_acceleration(p, slow_start, slow_count, fast_count, G, soft2);
+        }
     } else if (use_mpi) {
         p.pack_pos_range(slow_start, slow_count + fast_count);
         cross_acceleration_distributed(*dp, slow_start, slow_count, fast_start, fast_count, G, soft2);
-    } else if (fmm_cross_end) {
-        fmm_cross_acceleration(p, slow_start, slow_count, fast_count, G, soft2);
     } else {
         cross_acceleration(p, slow_start, slow_count, fast_start, fast_count, G, soft2);
     }

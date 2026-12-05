@@ -166,7 +166,7 @@ int configure(const char* config_file, int verbose) {
     auto fail = [](const char* m) { std::fprintf(stderr, "RUMI++ library: %s\n", m); return 1; };
     if (!g_collisional.enabled) return fail("needs COLLISIONAL = true");
     if (use_tree) return fail("USE_TREE is not supported");
-    if (use_fmm && fmm_hhs_mode != 1) return fail("USE_FMM in library mode requires FMM_HHS_MODE = depth0_slow");
+    if (use_fmm && fmm_hhs_mode < 1) return fail("USE_FMM in library mode requires FMM_HHS_MODE = depth0_slow|depth0_all");
     if (cfg.get_str("INTEGRATOR") != "hhs") return fail("needs INTEGRATOR = hhs");
     if (g_collisional.eta_restart > 0.0) return fail("ETA_RESTART > 0 (step restarts) is not supported: use PRESET = cluster or ETA_RESTART = 0");
     if (g_collisional.sse_enabled) return fail("SSE_ENABLED: the host evolves the stars");

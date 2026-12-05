@@ -24,7 +24,7 @@ extern bool use_nonblocking_mpi;        // MPI_NON_BLOCKING config toggle
 extern bool use_tree;                   // USE_TREE config toggle
 extern bool hhs_cc;                     // HHS_CC: fast sets split into connected components (Janes et al. 2014)
 extern int hhs_cc_min;                  // HHS_CC_MIN: components smaller than this recurse together as one group (0: off)
-extern int hhs_cc_max;                  // HHS_CC_MAX: largest set split, run locally on every rank (default max(SERIAL_N2_GPU, 16384))
+extern int hhs_cc_max;                  // HHS_CC_MAX: largest set split (-1: fast_count <= max(SERIAL_N2_GPU, 65536))
 extern int tree_threshold;              // Particle count above which tree is used (default: 10000)
 extern double tree_theta;               // Opening angle (default: 0.5)
 extern bool tree_grad_dipole;            // FSI gradient: cell acceleration dipole on accepted cells

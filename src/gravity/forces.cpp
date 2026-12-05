@@ -128,6 +128,7 @@ struct TreeStats {
 template <class Exec>
 struct TreePair {
     dtt::PointTree<Exec> pos, vel;
+    dtt::HashCellList<Exec> ngb_hcl;
 };
 template <class Exec>
 TreePair<Exec>& trees() {
@@ -452,7 +453,7 @@ static void dt_range(Particles& p, int i0, int ni, int j0, int nj, double G, dou
     };
     // The tree bounds cover the ff/fb pair steps and the FLYBY_CM_EPS tidal-sampling step (cv.k, dt_tree.h)
     const TreeMode mode = tree_mode(nj);
-    if (mode != TreeMode::None) {
+    if ( mode != TreeMode::None ) {
         // minimum over the pair steps from the tree into dt_adapt; collisional mode then accumulates the partner-free
         // acceleration and jerk over all sources (O(N^2), identical sums) and applies the jerk criterion as DtK does
         tree_min_dt(mode, p, i0, ni, j0, nj, cv, sid_ptr(p, COLL), G, soft2, e.ff, e.fb);
@@ -538,7 +539,7 @@ static void neighbor_search_kernel(Particles& p, int start, int count, double G,
                                    double pivot_dt, bool allow_tree = true) {
     auto& mgr = g_subsystem_mgr;
     const TreeMode mode = allow_tree ? tree_mode(count, tree_ngb_min_n) : TreeMode::None;
-    if (mode != TreeMode::None) {
+    if ( mode != TreeMode::None ) {
         dtt::NgbOut o{mgr.ngb_pair_i.data(), mgr.ngb_pair_j.data(), mgr.ngb_pair_bound.data(), mgr.ngb_count.data(),
                       mgr.ngb_pair_a.data(), mgr.ngb_pair_e.data(), mgr.ngb_pair_E.data(), mgr.max_ngb_pairs};
         const double *X = p.x.data(), *Y = p.y.data(), *Z = p.z.data(), *VX = p.vx.data(), *VY = p.vy.data(),
@@ -546,14 +547,14 @@ static void neighbor_search_kernel(Particles& p, int start, int count, double G,
         if (mode == TreeMode::Host) {
             Kokkos::fence("forces.cpp:353");
             auto& T = trees<HostExec>();
-            T.pos.build(start, count, X, Y, Z, VX, VY, VZ, M, false);
-            dtt::ngb_pairs(T.pos, start, count, X, Y, Z, VX, VY, VZ, M, G, r_ngb, r_ngb_max * r_ngb_max, pivot_dt, o,
-                           g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
+            T.ngb_hcl.build(start, count, r_ngb_max, X, Y, Z, VX, VY, VZ, M);
+            dtt::ngb_pairs_hash_cell_list(T.ngb_hcl, G, r_ngb, r_ngb_max * r_ngb_max, pivot_dt, o,
+                                          g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
         } else {
             auto& T = trees<DevExec>();
-            T.pos.build(start, count, X, Y, Z, VX, VY, VZ, M, false);
-            dtt::ngb_pairs(T.pos, start, count, X, Y, Z, VX, VY, VZ, M, G, r_ngb, r_ngb_max * r_ngb_max, pivot_dt, o,
-                           g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
+            T.ngb_hcl.build(start, count, r_ngb_max, X, Y, Z, VX, VY, VZ, M);
+            dtt::ngb_pairs_hash_cell_list(T.ngb_hcl, G, r_ngb, r_ngb_max * r_ngb_max, pivot_dt, o,
+                                          g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
         }
         Kokkos::fence("forces.cpp:362");
         return;
@@ -650,12 +651,12 @@ Kokkos::View<int*>& cc_buf(int k) {   // 0: edge i, 1: edge j, 2: counter
 }
 }  // namespace
 
-std::vector<int> cc_components(Particles& p, int start, int count, double pivot, double G, double soft2, double eta,
-                               int min_size) {
-    std::vector<int> sizes{count};
-    if (count < 2) return sizes;
-    const int max_edges = 16 * count + 1024;
-    if ((int)cc_buf(0).extent(0) < max_edges) { Kokkos::realloc(cc_buf(0), max_edges); Kokkos::realloc(cc_buf(1), max_edges); }
+static bool collect_fast_pair_edges(Particles& p, int start, int count, double pivot, double G, double soft2,
+                                    double eta, std::vector<std::pair<int, int>>& edges_out, int max_edges) {
+    edges_out.clear();
+    if (count < 2) return true;
+    const int cap = max_edges > 0 ? max_edges : (16 * count + 1024);
+    if ((int)cc_buf(0).extent(0) < cap) { Kokkos::realloc(cc_buf(0), cap); Kokkos::realloc(cc_buf(1), cap); }
     if (cc_buf(2).extent(0) < 1) Kokkos::realloc(cc_buf(2), 1);
     dcopy(cc_buf(2), 0);
     Etas e = etas(eta);
@@ -663,15 +664,46 @@ std::vector<int> cc_components(Particles& p, int start, int count, double pivot,
     static bool hook = (Kokkos::push_finalize_hook([] { dmin = Kokkos::View<double*>(); }), true);
     (void)hook;
     if ((int)dmin.extent(0) < count) Kokkos::realloc(dmin, count);
-    // the pair time steps of DtK/AccDtK: with FLYBY_CM_VELOCITY the subsystem c.o.m. velocity of members
-    // (FROST-CLUSTERS II sec. 2.1)
     PairVel cv = pair_vel(p, p.collisional, start, start + count);
-    PairMinK pm{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, cv.x, cv.y, cv.z, cv.k, cv.kf,
-                {dmin.data()}, start, sid_ptr(p, p.collisional), G, soft2, e.ff, e.fb};
-    run_n2("cc_pair_min", start, count, start, count, pm);
-    // NBODY_CHECK_CC: the split must see the pair time steps of the time-step kernel (DtK, over a superset of
-    // this set, only lowered afterwards by other criteria), so no particle's pair minimum here may lie below
-    // its dt_adapt. Reports the particles that violate it (relative tolerance 1e-12 for FMA contraction).
+    const int* sid = sid_ptr(p, p.collisional);
+    const TreeMode mode = tree_mode(count);
+    if ( mode != TreeMode::None ) {
+        auto run_tree_edges = [&](auto exec_tag) {
+            using Exec = decltype(exec_tag);
+            auto& T = trees<Exec>();
+            const double *X = p.x.data(), *Y = p.y.data(), *Z = p.z.data(), *M = p.mass.data();
+            T.pos.build(start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, false, true, cv.k.ptr, cv.kf.ptr);
+            T.vel.build(start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, true, false, cv.k.ptr, cv.kf.ptr);
+            dtt::DtParams prm{G, soft2, e.ff, e.fb, tree_dt_vc_fac, cv.k.ptr, cv.kf.ptr};
+            dtt::min_pair_dt(T.pos, T.vel, start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, sid,
+                             dmin.data() - start, prm);
+            dtt::fast_pair_edges(T.pos, T.vel, start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, sid,
+                                 dmin.data() - start, pivot, cc_buf(0).data(), cc_buf(1).data(), cc_buf(2).data(),
+                                 cap, prm);
+        };
+        if (mode == TreeMode::Host) {
+            Kokkos::fence("forces.cpp:cc_tree_host");
+            run_tree_edges(HostExec{});
+        } else {
+            run_tree_edges(DevExec{});
+        }
+        Kokkos::fence("forces.cpp:cc_tree_done");
+    } else {
+        PairMinK pm{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, cv.x, cv.y, cv.z, cv.k, cv.kf,
+                    {dmin.data()}, start, sid, G, soft2, e.ff, e.fb};
+        run_n2("cc_pair_min", start, count, start, count, pm);
+        auto launch = [&](auto coll_tag) {
+            constexpr bool COLL = decltype(coll_tag)::value;
+            EdgeK<COLL> k{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, cv.x, cv.y, cv.z, cv.k, cv.kf,
+                          sid_ptr(p, COLL), cc_buf(0).data(), cc_buf(1).data(), cc_buf(2).data(), cap,
+                          G, soft2, e.ff, e.fb, pivot, {dmin.data()}, start};
+            run_n2("cc_edges", start, count, start, count, k);
+        };
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional) launch(std::true_type{}); else
+#endif
+        launch(std::false_type{});
+    }
     static const bool check_cc = std::getenv("NBODY_CHECK_CC") != nullptr;
     if (check_cc) {
         RawView dm{dmin.data()}, dta{p.dt_adapt.data()};
@@ -681,27 +713,54 @@ std::vector<int> cc_components(Particles& p, int start, int count, double pivot,
         }, nbad);
         if (nbad > 0) std::printf("CC_CHECK: %d of %d particles with a pair step below dt_adapt\n", nbad, count);
     }
-    auto launch = [&](auto coll_tag) {
-        constexpr bool COLL = decltype(coll_tag)::value;
-        EdgeK<COLL> k{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, cv.x, cv.y, cv.z, cv.k, cv.kf,
-                      sid_ptr(p, COLL), cc_buf(0).data(), cc_buf(1).data(), cc_buf(2).data(), max_edges,
-                      G, soft2, e.ff, e.fb, pivot, {dmin.data()}, start};
-        run_n2("cc_edges", start, count, start, count, k);
-    };
-#ifdef ENABLE_COLLISIONAL
-    if (p.collisional) launch(std::true_type{}); else
-#endif
-    launch(std::false_type{});
     int n_edges = 0;
     dcopy(n_edges, Kokkos::subview(cc_buf(2), 0));
-    if (n_edges > max_edges) return sizes;   // dense: one component
+    if (n_edges > cap) return false;
     auto hi = host_copy(Kokkos::subview(cc_buf(0), Kokkos::make_pair(0, n_edges)));
     auto hj = host_copy(Kokkos::subview(cc_buf(1), Kokkos::make_pair(0, n_edges)));
+    edges_out.reserve((size_t)n_edges + 64);
+    for (int k = 0; k < n_edges; k++) {
+        int a = hi(k) - start, b = hj(k) - start;
+        if (a > b) std::swap(a, b);
+        if (a >= 0 && b < count && a != b) edges_out.push_back({a, b});
+    }
+#ifdef ENABLE_COLLISIONAL
+    // In tree mode, subsystem-internal pairs (sid >= 0) were skipped in the tree walk and are added in O(count) here:
+    if (mode != TreeMode::None && p.collisional) {
+        auto hsid = host_copy(Kokkos::subview(p.subsystem_id, Kokkos::make_pair(start, start + count)));
+        std::vector<std::pair<int, int>> by_sid;
+        for (int k = 0; k < count; k++) if (hsid(k) >= 0) by_sid.push_back({hsid(k), k});
+        std::sort(by_sid.begin(), by_sid.end());
+        size_t i = 0;
+        while (i < by_sid.size()) {
+            size_t j = i + 1;
+            while (j < by_sid.size() && by_sid[j].first == by_sid[i].first) j++;
+            for (size_t u = i; u < j; u++)
+                for (size_t v = u + 1; v < j; v++) {
+                    int a = by_sid[u].second, b = by_sid[v].second;
+                    if (a > b) std::swap(a, b);
+                    edges_out.push_back({a, b});
+                }
+            i = j;
+        }
+        if ((int)edges_out.size() > cap) return false;
+    }
+#endif
+    return true;
+}
+
+std::vector<int> cc_components(Particles& p, int start, int count, double pivot, double G, double soft2, double eta,
+                               int min_size) {
+    std::vector<int> sizes{count};
+    if (count < 2) return sizes;
+    std::vector<std::pair<int, int>> edges;
+    if (!collect_fast_pair_edges(p, start, count, pivot, G, soft2, eta, edges, 16 * count + 1024))
+        return sizes;   // dense: one component
     std::vector<int> parent(count);
     for (int k = 0; k < count; k++) parent[k] = k;
     auto find = [&](int a) { while (parent[a] != a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; };
-    for (int k = 0; k < n_edges; k++) {
-        int a = find(hi(k) - start), b = find(hj(k) - start);
+    for (const auto& [u, v] : edges) {
+        int a = find(u), b = find(v);
         if (a != b) parent[std::max(a, b)] = std::min(a, b);
     }
     // components ordered by their first slot; slots in their original order inside a component
@@ -742,12 +801,34 @@ std::vector<int> cc_components(Particles& p, int start, int count, double pivot,
     return sizes;
 }
 
-void cc_inter_acceleration(Particles& p, int start, int count, const int* cid, double G, double soft2) {
+void cc_inter_acceleration_range(Particles& p, int sink_start, int sink_count, int src_start, int src_count,
+                                 const int* cid, double G, double soft2) {
+    if (sink_count <= 0 || src_count <= 0) return;
     auto launch = [&](auto coll_tag) {
         constexpr bool COLL = decltype(coll_tag)::value;
         ForceCidK<COLL> k{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, {p.ax.data()}, {p.ay.data()},
                           {p.az.data()}, sid_ptr(p, COLL), cid, G, soft2};
-        run_n2("cc_inter_force", start, count, start, count, k);
+        run_n2("cc_inter_force", sink_start, sink_count, src_start, src_count, k);
+    };
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) { launch(std::true_type{}); return; }
+#endif
+    launch(std::false_type{});
+}
+
+void cc_inter_acceleration(Particles& p, int start, int count, const int* cid, double G, double soft2) {
+    cc_inter_acceleration_range(p, start, count, start, count, cid, G, soft2);
+}
+
+void cc_inter_gradient_range(Particles& p, int sink_start, int sink_count, int src_start, int src_count,
+                             const int* cid, const GradSnapshot& s, double G, double soft2, double dt) {
+    if (sink_count <= 0 || src_count <= 0) return;
+    auto launch = [&](auto coll_tag) {
+        constexpr bool COLL = decltype(coll_tag)::value;
+        GradCidK<COLL> k{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, {p.ax.data()}, {p.ay.data()},
+                         {p.az.data()}, {s.x}, {s.y}, {s.z}, s.offset, sid_ptr(p, COLL), cid,
+                         G * dt * dt * GRAD_COEFF, soft2};
+        run_n2("cc_inter_grad", sink_start, sink_count, src_start, src_count, k);
     };
 #ifdef ENABLE_COLLISIONAL
     if (p.collisional) { launch(std::true_type{}); return; }
@@ -757,15 +838,5 @@ void cc_inter_acceleration(Particles& p, int start, int count, const int* cid, d
 
 void cc_inter_gradient(Particles& p, int start, int count, const int* cid, const GradSnapshot& s, double G, double soft2,
                        double dt) {
-    auto launch = [&](auto coll_tag) {
-        constexpr bool COLL = decltype(coll_tag)::value;
-        GradCidK<COLL> k{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, {p.ax.data()}, {p.ay.data()},
-                         {p.az.data()}, {s.x}, {s.y}, {s.z}, s.offset, sid_ptr(p, COLL), cid,
-                         G * dt * dt * GRAD_COEFF, soft2};
-        run_n2("cc_inter_grad", start, count, start, count, k);
-    };
-#ifdef ENABLE_COLLISIONAL
-    if (p.collisional) { launch(std::true_type{}); return; }
-#endif
-    launch(std::false_type{});
+    cc_inter_gradient_range(p, start, count, start, count, cid, s, G, soft2, dt);
 }

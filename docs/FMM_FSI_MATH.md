@@ -1,6 +1,6 @@
 # Mathematical Analysis of 4th-Order FMM on Forward Symplectic Integrators (Chin 1997, Chin 2005, Rantala+ 2021)
 
-This note gives a self-contained derivation and numerical test of whether — and under what exact conditions — a Fast Multipole Method (FMM, `src/gravity/fmm.cpp`) can be discretized on the 4th-order **Forward Symplectic Integrator (FSI)** and **Hierarchical Hamiltonian Splitting (`HHS-FSI`)** used in RUMI++ (`src/integrator/fsi_step.cpp`, `src/integrator/integrator.cpp`).
+This note gives a self-contained derivation and numerical test of whether — and under what exact conditions — a Fast Multipole Method (FMM, `src/gravity/fmm.cpp`) can be discretized on the 4th-order **Forward Symplectic Integrator (FSI)** and **Hierarchical Hamiltonian Splitting (`HHS-FSI`)** used in RUMI++ (`src/integrator/fsi_step.cpp`, `src/integrator/integrator.cpp`). All six theorems below (including pairwise HOLD-type `HHS-FSI` commutator reduction) are formally machine-checked in Lean 4 (`docs/proofs/FmmFsiTheorems.lean`, 18 theorems, zero `sorry`, zero `Classical.choice`).
 
 ---
 

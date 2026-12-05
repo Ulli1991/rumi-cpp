@@ -156,10 +156,6 @@ int main(int argc, char** argv) {
         write_cfg(bad_fmm, "USE_FMM = true\n");
         check("configure rejects USE_FMM = true with FMM_HHS_MODE = off", rumi_lib::configure(bad_fmm.string().c_str(), 0) != 0);
 
-        const fs::path bad_fmm_all = work / "bad_fmm_all.cfg";
-        write_cfg(bad_fmm_all, "USE_FMM = true\nFMM_HHS_MODE = depth0_all\n");
-        check("configure rejects USE_FMM = true with FMM_HHS_MODE = depth0_all", rumi_lib::configure(bad_fmm_all.string().c_str(), 0) != 0);
-
         const fs::path bad_sse = work / "bad_sse.cfg";
         write_cfg(bad_sse, "SSE_ENABLED = true\n", false);
         check("configure rejects SSE_ENABLED = true", rumi_lib::configure(bad_sse.string().c_str(), 0) != 0);
@@ -535,6 +531,33 @@ int main(int argc, char** argv) {
             rumi_lib::get_state(md.data(), xd.data(), vd.data());
             if (mpi_rank == 0) {
                 std::FILE* fb = std::fopen(dump_bin, "wb");
+                if (fb) {
+                    std::fwrite(md.data(), sizeof(double), N, fb);
+                    std::fwrite(xd.data(), sizeof(double), 3 * N, fb);
+                    std::fwrite(vd.data(), sizeof(double), 3 * N, fb);
+                    std::fclose(fb);
+                }
+            }
+        }
+
+        // Mode B (`FMM_HHS_MODE = depth0_all`): also exercises bipartite S<->F FMM cross forces + gradients under MPI
+        const fs::path fmm_b_cfg = work / "fmm_hhs_all.cfg";
+        write_cfg(fmm_b_cfg, "USE_FMM = true\nFMM_HHS_MODE = depth0_all\nFMM_THRESHOLD = 16\nFMM_N_LEAF = 8\nFMM_ORDER = 10\nFMM_THETA = 0.4\nFMM_MIN_FAR_SEP_PC = 0.1\nTREE_DT_MIN_N = 2\nSERIAL_N2_GPU = 0\n");
+        const int rc_fmm_b = rumi_lib::configure(fmm_b_cfg.string().c_str(), 0);
+        check("configure accepts USE_FMM=true + FMM_HHS_MODE=depth0_all", rc_fmm_b == 0, rc_fmm_b, 0);
+        rumi_lib::set_particles(N, ids.data(), m.data(), x.data(), v.data(), kw.data(), rad.data(), G, dt);
+        double Eb0 = 0, Bb0 = 0;
+        rumi_lib::energy(G, &Eb0, &Bb0);
+        const double inv_b0 = conserved_invariant(G);
+        check("librumi hybrid FMM Mode B (depth0_all) advance succeeds", rumi_lib::advance(dt, G) == 0);
+        const double inv_b1 = conserved_invariant(G);
+        const double rel_dEb = std::fabs(inv_b1 - inv_b0) / std::fabs(Eb0);
+        check("librumi hybrid FMM Mode B conserves ledger <= 1e-9", rel_dEb <= 1e-9, rel_dEb, 1e-9);
+        if (const char* dump_bin_b = std::getenv("RUMI_LIB_FMM_B_DUMP")) {
+            std::vector<double> md(N), xd(3 * N), vd(3 * N);
+            rumi_lib::get_state(md.data(), xd.data(), vd.data());
+            if (mpi_rank == 0) {
+                std::FILE* fb = std::fopen(dump_bin_b, "wb");
                 if (fb) {
                     std::fwrite(md.data(), sizeof(double), N, fb);
                     std::fwrite(xd.data(), sizeof(double), 3 * N, fb);

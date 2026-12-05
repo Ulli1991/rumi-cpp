@@ -202,20 +202,20 @@ Levels:
 | `TREE_N_LEAF` | int | `32` | internal |  | Largest leaf cell |
 | `TREE_N_GROUP` | int | `64` | internal |  | Particles per tree traversal group |
 | `TREE_GRAD_DIPOLE` | bool | `true` | internal |  | FSI gradient term of accepted tree cells with the acceleration dipole (monopole only: false) |
-| `USE_FMM` | bool | `false` | internal |  | Spherical-harmonics FMM self-forces above FMM_THRESHOLD (INTEGRATOR = fsi on 1 rank, or INTEGRATOR = hhs with FMM_HHS_MODE != off; MPI supported with FMM_HHS_MODE = depth0_slow; not with USE_TREE) |
+| `USE_FMM` | bool | `false` | internal |  | Spherical-harmonics FMM self-forces above FMM_THRESHOLD (INTEGRATOR = fsi on 1 rank, or INTEGRATOR = hhs with FMM_HHS_MODE != off on 1 or multiple MPI ranks; not with USE_TREE) |
 | `FMM_THRESHOLD` | int | `10000` | internal |  | FMM self/cross-forces above this count |
 | `FMM_ORDER` | int | `8` | internal |  | FMM solid-harmonic expansion order p (1..20) |
 | `FMM_THETA` | double | `0.5` | internal |  | FMM opening angle: r_A + r_B < theta \|z_A - z_B\| |
 | `FMM_N_LEAF` | int | `64` | internal |  | Particles per FMM leaf cell |
 | `FMM_GRID_ROTATIONS` | int | `0` | internal |  | Randomized FMM domain rotations + octave origin shifts: 0 = fixed lab octree; M >= 1 = average M rotated/shifted trees |
-| `FMM_HHS_MODE` | string | `off` | **experiment** | off\|depth0_slow\|depth0_all | Hybrid FMM + N^2 in HHS-FSI (depth == 0 only; depth >= 1 stays exact O(N^2)): depth0_slow = FMM on depth-0 slow bulk & dt_sums only (S<->F stays exact N^2; single-rank & MPI); depth0_all = also FMM on depth-0 S<->F cross kicks (single rank) |
+| `FMM_HHS_MODE` | string | `off` | **experiment** | off\|depth0_slow\|depth0_all | Hybrid FMM + N^2 in HHS-FSI (depth == 0 only; depth >= 1 stays exact O(N^2)): depth0_slow = FMM on depth-0 slow bulk & dt_sums only (S<->F stays exact N^2; single-rank & MPI); depth0_all = also FMM on depth-0 S<->F cross kicks (single-rank & MPI) |
 | `FMM_MIN_FAR_SEP_PC` | double | `-1.0` | **experiment** |  | Hard near-field P2P radius (pc) for FMM: any cell pair closer than this uses exact fp64 P2P (-1: max(2 * R_NGB_MAX, 0.2) when COLLISIONAL, 0 otherwise) |
 | `TREE_DT_MIN_N` | int | `-1` | internal |  | Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, 300000 with FLYBY_CM_VELOCITY) |
 | `TREE_NGB_MIN_N` | int | `-1` | internal |  | The same for the neighbour search (-1: host builds 2048, GPU 32768) |
 | `TREE_DT_CPU_MAX` | int | `0` | internal |  | Host-thread tree search for sets up to this size (host builds / APUs; 0: off) |
 | `TREE_DT_VC_FAC` | double | `30.0` | internal |  | Low-speed split of the tree time-step search (multiple of V_c) |
 | `HHS_CC` | bool | `false` | **experiment** |  | Fast HHS sets split into connected components (Janes et al. 2014) |
-| `HHS_CC_MAX` | int | `-1` | **experiment** |  | Largest set split, run locally on every rank (-1: max(SERIAL_N2_GPU, 16384)) |
+| `HHS_CC_MAX` | int | `-1` | **experiment** |  | Largest set split into components (-1: fast_count <= max(SERIAL_N2_GPU, 65536), MPI-safe) |
 | `HHS_CC_MIN` | int | `0` | **experiment** |  | Components smaller than this recurse together as one group (0: off) |
 | `INTEGER_POSITIONS` | bool | `false` | **experiment** |  | int64 positions (exact drift, MPI-safe) |
 | `DOMAIN_HALFSIZE_PC` | double | `200` | **experiment** |  | Half-size of the INTEGER_POSITIONS domain (pc) |

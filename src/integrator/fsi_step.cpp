@@ -242,6 +242,26 @@ void fmm_cross_acceleration(Particles& p, int slow_start, int slow_count, int fa
                       prm, p.ax, p.ay, p.az);
 }
 
+void fmm_cross_acceleration_distributed(DistributedParticles& dp, int slow_start, int slow_count, int fast_count,
+                                        double G, double soft2) {
+    if (slow_count <= 0 || fast_count <= 0) return;
+    Particles& p = dp.local;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cross_split = slow_count;
+    const int tot = slow_count + fast_count;
+    int slice_start = slow_start, slice_count = tot;
+    dp.get_force_slice(slow_start, tot, slice_start, slice_count);
+    fmm_accelerations(p.x, p.y, p.z, p.mass, fmm_sid_view(p), slow_start, tot,
+                      prm, p.ax, p.ay, p.az, nullptr, slice_start, slice_count);
+    Kokkos::fence();
+    if (use_nonblocking_mpi) {
+        dp.iallgather_accelerations_subset(slow_start, tot, 0);
+        dp.wait_and_unpack_accelerations(slow_start, tot, 0);
+    } else {
+        dp.allgather_accelerations_subset(slow_start, tot);
+    }
+}
+
 void fmm_cross_acceleration_and_gradient(Particles& p, int slow_start, int slow_count, int fast_count,
                                          double G, double soft2, double dt) {
     if (slow_count <= 0 || fast_count <= 0) return;
@@ -268,6 +288,57 @@ void fmm_cross_acceleration_and_gradient(Particles& p, int slow_start, int slow_
         pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
     });
 #endif
+}
+
+void fmm_cross_acceleration_and_gradient_distributed(DistributedParticles& dp, int slow_start, int slow_count,
+                                                     int fast_count, double G, double soft2, double dt) {
+    if (slow_count <= 0 || fast_count <= 0) return;
+    Particles& p = dp.local;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cross_split = slow_count;
+    const int tot = slow_count + fast_count;
+    int slice_start = slow_start, slice_count = tot;
+    dp.get_force_slice(slow_start, tot, slice_start, slice_count);
+    auto sync_pass1 = [&]() {
+        if (use_nonblocking_mpi) {
+            dp.iallgather_accelerations_subset(slow_start, tot, 0);
+            dp.wait_and_unpack_accelerations(slow_start, tot, 0);
+        } else {
+            dp.allgather_accelerations_subset(slow_start, tot);
+        }
+    };
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), slow_start, tot,
+                                   prm, dt * dt * GRAD_COEFF, p.ax, p.ay, p.az,
+                                   p.scratch1, p.scratch2, p.scratch3, -1, nullptr,
+                                   {}, {}, {}, slice_start, slice_count, sync_pass1);
+    if (slice_count > 0) {
+        RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+        RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+#ifdef ENABLE_COLLISIONAL
+        RawView gm{p.collisional ? p.grad_mag.data() : nullptr};
+        const double inv_dt2 = 1.0 / (dt * dt);
+        small_for("fmm_cross_grad_apply_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+            const int i = slice_start + ii;
+            const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+            pax(i) += dgx; pay(i) += dgy; paz(i) += dgz;
+            if (gm.ptr) gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz) * inv_dt2;
+        });
+#else
+        small_for("fmm_cross_grad_apply_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+            const int i = slice_start + ii;
+            pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+        });
+#endif
+        Kokkos::fence();
+    }
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        const int f[4] = {1, 2, 3, 4};
+        dp.allgather_fields(&slow_start, &tot, 1, f, 4);
+        return;
+    }
+#endif
+    dp.allgather_accelerations_subset(slow_start, tot);
 }
 
 void fmm_cross_gradient_from_snapshot(Particles& p, int slow_start, int slow_count, int fast_count,
@@ -300,6 +371,52 @@ void fmm_cross_gradient_from_snapshot(Particles& p, int slow_start, int slow_cou
         pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
     });
 #endif
+}
+
+void fmm_cross_gradient_from_snapshot_distributed(DistributedParticles& dp, int slow_start, int slow_count,
+                                                  int fast_count, const Kokkos::View<double*>& snap_ax,
+                                                  const Kokkos::View<double*>& snap_ay,
+                                                  const Kokkos::View<double*>& snap_az,
+                                                  double G, double soft2, double dt) {
+    if (slow_count <= 0 || fast_count <= 0) return;
+    Particles& p = dp.local;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cross_split = slow_count;
+    const int tot = slow_count + fast_count;
+    int slice_start = slow_start, slice_count = tot;
+    dp.get_force_slice(slow_start, tot, slice_start, slice_count);
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), slow_start, tot,
+                                   prm, dt * dt * GRAD_COEFF, p.scratch4, p.scratch5, p.scratch6,
+                                   p.scratch1, p.scratch2, p.scratch3, -1, nullptr,
+                                   snap_ax, snap_ay, snap_az, slice_start, slice_count);
+    if (slice_count > 0) {
+        RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+        RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+#ifdef ENABLE_COLLISIONAL
+        RawView gm{p.collisional ? p.grad_mag.data() : nullptr};
+        const double inv_dt2 = 1.0 / (dt * dt);
+        small_for("fmm_cross_snap_apply_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+            const int i = slice_start + ii;
+            const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+            pax(i) += dgx; pay(i) += dgy; paz(i) += dgz;
+            if (gm.ptr) gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz) * inv_dt2;
+        });
+#else
+        small_for("fmm_cross_snap_apply_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+            const int i = slice_start + ii;
+            pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+        });
+#endif
+        Kokkos::fence();
+    }
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        const int f[4] = {1, 2, 3, 4};
+        dp.allgather_fields(&slow_start, &tot, 1, f, 4);
+        return;
+    }
+#endif
+    dp.allgather_accelerations_subset(slow_start, tot);
 }
 
 void fsi_step(Particles& p, int start, int count,

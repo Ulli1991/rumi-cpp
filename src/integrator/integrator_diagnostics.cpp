@@ -288,6 +288,8 @@ struct EnergyLedger {
     static constexpr int NT = 8;
     double type_own[NT] = {}, type_abs[NT] = {}, depth_abs[MD] = {};
     int type_calls[NT] = {};
+    double fmm_d0_own = 0.0, fmm_d0_abs = 0.0;
+    int fmm_d0_calls = 0;
     // classes: 0 sec2 nonPN, 1 sec2 PN, 2 sec3, 3 LogH n2 nonPN, 4 LogH n3 nonPN, 5 LogH n4+ nonPN, 6 LogH PN (any n)
     static constexpr int NC = 7;
     double cls_dE[NC] = {}, cls_abs[NC] = {};
@@ -683,6 +685,11 @@ int hhs_fsi_recursive_ledger(
             g_ledger.depth_abs[dd] += std::fabs(r.own);
             const int t = std::min(std::max(fr.type, 0), EnergyLedger::NT - 1);
             g_ledger.type_own[t] += r.own; g_ledger.type_abs[t] += std::fabs(r.own); g_ledger.type_calls[t]++;
+            if (use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold) {
+                g_ledger.fmm_d0_own += r.own;
+                g_ledger.fmm_d0_abs += std::fabs(r.own);
+                g_ledger.fmm_d0_calls++;
+            }
         }
 #ifdef ENABLE_COLLISIONAL
         if (count <= 32) {
@@ -724,6 +731,9 @@ int hhs_fsi_recursive_ledger(
             for (int t = 0; t < EnergyLedger::NT; t++)
                 std::printf(" %s %.4e %.4e %d", tn[t], g_ledger.type_own[t], g_ledger.type_abs[t], g_ledger.type_calls[t]);
             std::printf("\n");
+            if (g_ledger.fmm_d0_calls > 0)
+                std::printf("ELEDGER fmm_d0 (mode %d, sum own | sum |own| | calls): %.4e %.4e %d\n",
+                            fmm_hhs_mode, g_ledger.fmm_d0_own, g_ledger.fmm_d0_abs, g_ledger.fmm_d0_calls);
         }
         std::printf("ELEDGER classes (sum dE_int | sum |dE_int| | n): sec2 %.4e %.4e %lld  sec2pn %.4e %.4e %lld  sec3 %.4e %.4e %lld"
                     "  logh2 %.4e %.4e %lld  logh3 %.4e %.4e %lld  logh4p %.4e %.4e %lld  loghpn %.4e %.4e %lld\n",

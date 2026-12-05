@@ -1697,6 +1697,19 @@ def fmm_hhs_collisional(exe, label, cfg):
         if int(p_ord) > 6:
             ok &= check(f"{label} p={p_ord} spectral convergence vs p=6", dx / prev_dx, 0.35)
         prev_dx = max(dx, 1e-30)
+    # Mode B (`depth0_all`): bipartite S<->F cross FMM + NBODY_ELEDGER fmm_d0 tracking
+    os.environ["NBODY_ELEDGER"] = "1"
+    out_b, rows_b = run_output(exe, dict(cfg, USE_FMM="true", FMM_HHS_MODE="depth0_all", FMM_THRESHOLD="16",
+                                         FMM_N_LEAF="16", FMM_THETA="0.4", FMM_ORDER="10",
+                                         FMM_MIN_FAR_SEP_PC="0.2"), dump=True)
+    del os.environ["NBODY_ELEDGER"]
+    ok &= check(f"{label} Mode B hybrid FMM banner", out_b.count("hhs_mode=depth0_all"), 1, lower=True)
+    ok &= check(f"{label} Mode B ELEDGER fmm_d0 row", out_b.count("ELEDGER fmm_d0"), 1, lower=True)
+    diag_b = diagnostics(out_b)
+    ok &= check(f"{label} Mode B p=10 max|dE/E|", max(r[0] for r in diag_b), max(3.0 * de_ref, 5e-9))
+    ok &= check(f"{label} Mode B p=10 max|dP|/M [km/s]", max(r[1] for r in diag_b), 1e-13)
+    dx_b = math.sqrt(sum((a[2 + k] - b[2 + k]) ** 2 for a, b in zip(rows_b, ref_rows) for k in range(3)) / len(ref_rows))
+    ok &= check(f"{label} Mode B p=10 rms |x_fmm - x_n2|", dx_b, 5e-8)
     return ok
 
 
@@ -2998,6 +3011,20 @@ CASES = {
                                                               USE_FMM="true", FMM_HHS_MODE="depth0_slow",
                                                               FMM_THRESHOLD="16", FMM_N_LEAF="16", FMM_THETA="0.4",
                                                               FMM_ORDER="8", FMM_MIN_FAR_SEP_PC="0.2")),
+    "rankcount_fmm_hhs_all": lambda exe: rank_count_identical(exe, "hybrid FMM Mode B (depth0_all), split sets",
+                                                             dict(BINARIES, PLUMMER_N="512", PLUMMER_M_TOTAL="300",
+                                                                  PLUMMER_R_HALF="1.0", BINARY_FRAC="0.2", PN_ORDER="31",
+                                                                  TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3",
+                                                                  SERIAL_N2_GPU="64", TREE_DT_MIN_N="2",
+                                                                  USE_FMM="true", FMM_HHS_MODE="depth0_all",
+                                                                  FMM_THRESHOLD="16", FMM_N_LEAF="16", FMM_THETA="0.4",
+                                                                  FMM_ORDER="8", FMM_MIN_FAR_SEP_PC="0.2")),
+    "rankcount_hhs_cc": lambda exe: rank_count_identical(exe, "distributed HHS_CC, split sets",
+                                                        dict(BINARIES, PLUMMER_N="512", PLUMMER_M_TOTAL="300",
+                                                             PLUMMER_R_HALF="1.0", BINARY_FRAC="0.2",
+                                                             TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3",
+                                                             SERIAL_N2_GPU="64", TREE_DT_MIN_N="2",
+                                                             HHS_CC="true", HHS_CC_MIN="16")),
     "mpi_1v2": lambda exe: ranks_agree(exe, "1 vs 2 ranks", dict(BINARIES, TOTAL_TIME_MYR="5e-3", REPLICA_CHECK_INTERVAL="1"),
                                        1e-13),
     "mergers_cpu_path": lambda exe: mergers(exe, "mergers cpu path", dict(MERGERS, HOST_SUBTREE_MAX="64", ETA_RESTART="0"),

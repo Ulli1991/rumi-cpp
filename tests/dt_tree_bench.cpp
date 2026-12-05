@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
         const double G = G_CODE, eta_ff = 0.2, eta_fb = 0.2, eta_jerk = 0.1;
         std::printf("# exec %s, binary fraction %.2f, cm velocity %d, V_c factor %.3f\n", Exec::name(), fbin, (int)cm, vc);
         std::printf("# %8s %9s %9s %9s %9s %9s %9s %9s %9s %9s %7s %7s %9s\n", "N", "n2coll", "n2dt", "build", "query",
-                    "sums", "n2ngb", "treengb", "pairs/i", "ngb", "diff", "ndiff", "pairsB/i");
+                    "sums", "n2ngb", "hclngb", "pairs/i", "ngb", "diff", "ndiff", "pairsB/i");
         for (int N : Ns) {
             // density as a 200k cluster with r_h = 3.1 pc scaled to the set size (subsets are denser than the cluster)
             const double rh = rh_fix > 0 ? rh_fix : 3.1 * std::cbrt(N / 200000.0);
@@ -266,24 +266,55 @@ int main(int argc, char** argv) {
                 std::sort(v.begin(), v.end());
                 return v;
             };
-            const double t_n2g = timeit(reps, [&] { Kokkos::deep_copy(cnt, 0); run_n2("ngb_n2", 0, N, 0, N, kg); });
+            const double t_n2g = timeit(reps, [&] {
+                Kokkos::deep_copy(cnt, 0);
+                Kokkos::deep_copy(pi, -1); Kokkos::deep_copy(pj, -1); Kokkos::deep_copy(pa, 0.0);
+                run_n2("ngb_n2", 0, N, 0, N, kg);
+            });
             auto ng_ref = sorted_pairs();
             dtt::NgbOut o{pi.data(), pj.data(), pb.data(), cnt.data(), pa.data(), pe.data(), pE.data(), maxp};
-            const double t_tg = timeit(reps, [&] {
+            dtt::HashCellList<Exec> HCL;
+            const double t_hg_cl = timeit(reps, [&] {
                 Kokkos::deep_copy(cnt, 0);
-                T.build(0, N, X.ptr, Y.ptr, Z.ptr, VX.ptr, VY.ptr, VZ.ptr, M.ptr, false);
-                dtt::ngb_pairs(T, 0, N, X.ptr, Y.ptr, Z.ptr, VX.ptr, VY.ptr, VZ.ptr, M.ptr, G, 1e-3, 0.01, 1e-3, o);
+                Kokkos::deep_copy(pi, -1); Kokkos::deep_copy(pj, -1); Kokkos::deep_copy(pa, 0.0);
+                HCL.build(0, N, 0.1, X.ptr, Y.ptr, Z.ptr, VX.ptr, VY.ptr, VZ.ptr, M.ptr);
+                dtt::ngb_pairs_hash_cell_list(HCL, G, 1e-3, 0.01, 1e-3, o);
             });
-            auto ng = sorted_pairs();
-            int ngdiff = ng.size() != ng_ref.size();
-            for (size_t k = 0; !ngdiff && k < ng.size(); k++)
-                ngdiff = ng[k].first != ng_ref[k].first || std::memcmp(&ng[k].second, &ng_ref[k].second, 8) != 0;
-            std::printf("  %8d %9.3e %9.3e %9.3e %9.3e %9.3e %9.3e %9.3e %9.1f %9zu %7d %7d %9.1f\n", N, t_n2c, t_n2d, t_build,
-                        t_q, t_s, t_n2g, t_tg, (double)np / N, ng_ref.size(), diff, ngdiff, (double)npB / N);
+            auto ng_hcl = sorted_pairs();
+            int hcldiff = ng_hcl.size() != ng_ref.size();
+            for (size_t k = 0; !hcldiff && k < ng_hcl.size(); k++)
+                hcldiff = ng_hcl[k].first != ng_ref[k].first || std::memcmp(&ng_hcl[k].second, &ng_ref[k].second, 8) != 0;
+            // Also verify cross-cell half-shell stencil with larger r_ngb_max = 0.5 pc (dense multi-cell pairs):
+            if (!hcldiff && std::getenv("BENCH_STRICT") && std::atoi(std::getenv("BENCH_STRICT")) != 0) {
+                NgbK kg2{X, Y, Z, M, VX, VY, VZ, pi.data(), pj.data(), pb.data(), cnt.data(), pa.data(), pe.data(), pE.data(),
+                         maxp, G, 0.25, 0.25, 0.2};
+                Kokkos::deep_copy(cnt, 0); Kokkos::deep_copy(pi, -1); Kokkos::deep_copy(pj, -1); Kokkos::deep_copy(pa, 0.0);
+                run_n2("ngb_n2_wide", 0, N, 0, N, kg2);
+                int n2_cnt = 0; Kokkos::deep_copy(n2_cnt, Kokkos::subview(cnt, 0));
+                auto ref2 = sorted_pairs();
+                Kokkos::deep_copy(cnt, 0); Kokkos::deep_copy(pi, -1); Kokkos::deep_copy(pj, -1); Kokkos::deep_copy(pa, 0.0);
+                HCL.build(0, N, 0.5, X.ptr, Y.ptr, Z.ptr, VX.ptr, VY.ptr, VZ.ptr, M.ptr);
+                dtt::ngb_pairs_hash_cell_list(HCL, G, 0.25, 0.25, 0.2, o);
+                int hcl_cnt = 0; Kokkos::deep_copy(hcl_cnt, Kokkos::subview(cnt, 0));
+                auto got2 = sorted_pairs();
+                hcldiff = (hcl_cnt != n2_cnt) || (got2.size() != ref2.size());
+                for (size_t k = 0; !hcldiff && n2_cnt <= maxp && k < got2.size(); k++)
+                    hcldiff = got2[k].first != ref2[k].first || std::memcmp(&got2[k].second, &ref2[k].second, 8) != 0;
+            }
+
+            std::printf("  %8d %9.3e %9.3e %9.3e %9.3e %9.3e %9.3e %9.3e %9.1f %9zu %7d %7d %9.1f\n",
+                        N, t_n2c, t_n2d, t_build, t_q, t_s, t_n2g, t_hg_cl,
+                        (double)np / N, ng_ref.size(), diff, hcldiff, (double)npB / N);
+            if (std::getenv("BENCH_STRICT") && std::atoi(std::getenv("BENCH_STRICT")) != 0 &&
+                (diff != 0 || hcldiff != 0)) {
+                std::fflush(stdout);
+                std::abort();
+            }
             if constexpr (!std::is_same_v<Exec, HostExec>) {
-                // host-thread tree on host copies (the TREE_DT_CPU_MAX path of an APU), against the device N^2 above
+                // host-thread tree/cell-list on host copies (the TREE_DT_CPU_MAX path of an APU), against the device N^2 above
                 DevArrays<Kokkos::HostSpace> h(c);
                 dtt::PointTree<HostExec> HT, HV;
+                dtt::HashCellList<HostExec> HHCL;
                 const double* hx = h.x.data(); const double* hy = h.y.data(); const double* hz = h.z.data();
                 const double* hm = h.m.data();
                 const double* hcx = h.cvx.data(); const double* hcy = h.cvy.data(); const double* hcz = h.cvz.data();
@@ -299,8 +330,8 @@ int main(int argc, char** argv) {
                 dtt::NgbOut ho{qi.data(), qj.data(), qb.data(), qc.data(), qa.data(), qe.data(), qE.data(), maxp};
                 const double t_hg = timeit(reps, [&] {
                     qc(0) = 0;
-                    HT.build(0, N, hx, hy, hz, hvx, hvy, hvz, hm, false);
-                    dtt::ngb_pairs(HT, 0, N, hx, hy, hz, hvx, hvy, hvz, hm, G, 1e-3, 0.01, 1e-3, ho);
+                    HHCL.build(0, N, 0.1, hx, hy, hz, hvx, hvy, hvz, hm);
+                    dtt::ngb_pairs_hash_cell_list(HHCL, G, 1e-3, 0.01, 1e-3, ho);
                 });
                 std::printf("# host tree (%s, %d threads) N=%d: time step %.3e s, neighbours %.3e s (%d pairs); dt differing "
                             "from device N^2 (rsqrt vs 1/sqrt) %d\n", HostExec::name(), HostExec().concurrency(), N, t_hd,

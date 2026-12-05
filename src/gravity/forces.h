@@ -91,5 +91,9 @@ std::vector<int> cc_components(Particles& p, int start, int count, double pivot,
                                int min_size = 0);
 // Accelerations and gradient corrections from other components (cid per particle), added to ax, ay, az
 void cc_inter_acceleration(Particles& p, int start, int count, const int* cid, double G, double soft2);
+void cc_inter_acceleration_range(Particles& p, int sink_start, int sink_count, int src_start, int src_count,
+                                 const int* cid, double G, double soft2);
 void cc_inter_gradient(Particles& p, int start, int count, const int* cid, const GradSnapshot& s, double G,
                        double soft2, double dt);
+void cc_inter_gradient_range(Particles& p, int sink_start, int sink_count, int src_start, int src_count,
+                             const int* cid, const GradSnapshot& s, double G, double soft2, double dt);
