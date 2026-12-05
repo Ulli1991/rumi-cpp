@@ -171,7 +171,7 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     });
 
     // ---- tree topology on the device from sorted Morton keys (BFS order: levels contiguous, zero host copies) ----
-    const size_t init_cap = std::max<size_t>(256, (size_t)(2 * (n / std::max(1, prm.n_leaf)) + 64));
+    const size_t init_cap = std::max<size_t>(256, (size_t)(8 * (n / std::max(1, prm.n_leaf)) + 256));
     ensure(S.cbeg, init_cap, "fmm_cbeg"); ensure(S.cend, init_cap, "fmm_cend");
     ensure(S.cparent, init_cap, "fmm_cpar"); ensure(S.cfirst, init_cap, "fmm_cfirst");
     ensure(S.cnchild, init_cap, "fmm_cnch");
@@ -227,9 +227,9 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
         const int c2 = c1 + n_next;
         if (S.cbeg.extent(0) < (size_t)c2) {
             const size_t grow = std::max<size_t>((size_t)c2 * 2, 256);
-            Kokkos::realloc(S.cbeg, grow); Kokkos::realloc(S.cend, grow);
-            Kokkos::realloc(S.cparent, grow); Kokkos::realloc(S.cfirst, grow);
-            Kokkos::realloc(S.cnchild, grow); Kokkos::realloc(S.gbox, grow);
+            Kokkos::resize(S.cbeg, grow); Kokkos::resize(S.cend, grow);
+            Kokkos::resize(S.cparent, grow); Kokkos::resize(S.cfirst, grow);
+            Kokkos::resize(S.cnchild, grow); Kokkos::resize(S.gbox, grow);
         }
         auto w_cbeg = S.cbeg, w_cend = S.cend, w_cpar = S.cparent, w_cfirst = S.cfirst, w_cnch = S.cnchild;
         auto w_gbox = S.gbox;

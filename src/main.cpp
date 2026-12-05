@@ -13,6 +13,8 @@
 #include "profiling.h"
 #include "params.h"
 #include "run_setup.h"
+#include "domain_particles.h"
+#include "fmm_let.h"
 #ifdef USE_HDF5
 #include "restart.h"
 #include "snapshot.h"
@@ -661,6 +663,123 @@ int main(int argc, char** argv) {
         if (use_integer_positions) {
             int_pos_scale = domain_halfsize / (double)(1LL << 62);
             int_pos_inv_scale = 1.0 / int_pos_scale;
+        }
+
+        if (cfg.get_bool("DOMAIN_DECOMP")) {
+            // Phase 3 O(N_total / R) DomainParticles + Locally Essential Tree (LET-FMM) driver
+            DomainParticles dom;
+            auto t_d0 = std::chrono::high_resolution_clock::now();
+            if (test == "particle_file") {
+#ifdef USE_HDF5
+                const std::string ic_path = cfg.get_str("IC_FILE");
+                if (dom.load_hdf5_striped(ic_path, false, true) != 0) {
+                    if (my_rank == 0) std::fprintf(stderr, "ERROR: DOMAIN_DECOMP failed to load HDF5 IC '%s'\n", ic_path.c_str());
+                    release_integrator_globals(); Kokkos::finalize(); MPIComm::finalize(); return 1;
+                }
+#else
+                if (my_rank == 0) std::fprintf(stderr, "ERROR: DOMAIN_DECOMP particle_file requires USE_HDF5\n");
+                release_integrator_globals(); Kokkos::finalize(); MPIComm::finalize(); return 1;
+#endif
+            } else if (test == "plummer") {
+                // Parallel rank-striped Plummer sampling in O(N_total / R) RAM, followed by 3D Morton rebalance!
+                const int n_loc = ((my_rank + 1) * N_plummer) / n_ranks - (my_rank * N_plummer) / n_ranks;
+                const double m_loc = M_total_msun * ((double)n_loc / std::max(1, N_plummer));
+                const double rh_use = r_half_pc > 0.0 ? r_half_pc : scic_mass_size_r_half(M_total_msun);
+                Particles p_loc;
+                if (n_loc > 0) {
+                    init_plummer(p_loc, n_loc, m_loc, rh_use, seed + 10007 * my_rank, mass_dist, age_gyr, metallicity,
+                                 remove_bh, 0.0, bin_a_min_au, bin_a_max_au, false, 0, 0, 0, 0, 0, 0.0, &ic_sse_cfg, binary_pop, binary_peri_check);
+                    // Scale velocities to global cluster mass M_total_msun (virial v ~ sqrt(M_total / M_loc))
+                    const double v_scale = m_loc > 0.0 ? std::sqrt(M_total_msun / m_loc) : 1.0;
+                    const int id_base = (my_rank * N_plummer) / n_ranks;
+                    auto hvx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vx);
+                    auto hvy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vy);
+                    auto hvz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vz);
+                    auto horig = Kokkos::create_mirror_view(p_loc.orig_index);
+                    for (int i = 0; i < p_loc.N; i++) {
+                        hvx(i) *= v_scale; hvy(i) *= v_scale; hvz(i) *= v_scale;
+                        horig(i) = id_base + i;
+                    }
+                    Kokkos::deep_copy(p_loc.vx, hvx); Kokkos::deep_copy(p_loc.vy, hvy); Kokkos::deep_copy(p_loc.vz, hvz);
+                    Kokkos::deep_copy(p_loc.orig_index, horig);
+                } else {
+                    p_loc.allocate(1, false);
+                    p_loc.N = 0;
+                }
+                dom.assign_local(p_loc);
+                p_loc.deallocate();
+                dom.rebalance();
+            } else {
+                if (my_rank == 0) std::fprintf(stderr, "ERROR: DOMAIN_DECOMP supports TEST_CASE = plummer or particle_file\n");
+                release_integrator_globals(); Kokkos::finalize(); MPIComm::finalize(); return 1;
+            }
+            double ke0 = 0.0, pe0 = 0.0;
+            const double E0 = compute_domain_let_total_energy(dom, G, soft2, &ke0, &pe0);
+            auto t_d1 = std::chrono::high_resolution_clock::now();
+            if (my_rank == 0) {
+                std::printf("=== RUMI++ DOMAIN_DECOMP + LET-FMM: N=%lld across %d ranks (rank 0 owned=%d) ===\n",
+                            (long long)dom.N_total, n_ranks, dom.N_owned);
+                std::printf("Setup + rebalance + LET E0: %.3f s  (KE0=%.6e, PE0=%.6e, E0=%.6e)\n",
+                            std::chrono::duration<double>(t_d1 - t_d0).count(), ke0, pe0, E0);
+                std::fflush(stdout);
+            }
+            double t = 0.0;
+            int step = 0;
+            bool fsi_valid = false;
+            auto t_loop0 = std::chrono::high_resolution_clock::now();
+            while (t < t_final) {
+                auto st0 = std::chrono::high_resolution_clock::now();
+                fsi_step_domain_let(dom, G, soft2, dt_max, fsi_valid);
+                fsi_valid = true;
+                t += dt_max;
+                step++;
+                if (step % 10 == 0) {
+                    dom.rebalance();
+                    fsi_valid = false;
+                }
+                auto st1 = std::chrono::high_resolution_clock::now();
+                const double sw = std::chrono::duration<double>(st1 - st0).count();
+                if (my_rank == 0 && step <= 5) {
+                    std::printf("Step %d: %.3fs, dt=%.2e Myr\n", step, sw, dt_max * g_units.time_unit_myr);
+                    std::fflush(stdout);
+                }
+                if (print_interval > 0 && step % print_interval == 0) {
+                    double ke = 0.0, pe = 0.0;
+                    const double E = compute_domain_let_total_energy(dom, G, soft2, &ke, &pe);
+                    const double rel_dE = std::fabs((E - E0) / (std::fabs(E0) + 1e-30));
+                    note_dE_rel(rel_dE);
+                    if (my_rank == 0) {
+                        std::printf("  [LET diag] step=%d  t=%.4e Myr  |dE/E0|=%.3e\n",
+                                    step, t * g_units.time_unit_myr, rel_dE);
+                        std::fflush(stdout);
+                    }
+                }
+#ifdef USE_HDF5
+                if (snapshot_interval > 0 && step % snapshot_interval == 0) {
+                    char spath[512];
+                    std::snprintf(spath, sizeof(spath), "%s/%s_%03d.hdf5",
+                                  cfg.get_str("SNAPSHOT_DIR").c_str(), cfg.get_str("SNAPSHOT_BASE").c_str(), step);
+                    dom.write_hdf5_striped(spath, t);
+                }
+#endif
+            }
+            auto t_loop1 = std::chrono::high_resolution_clock::now();
+            double keF = 0.0, peF = 0.0;
+            const double EF = compute_domain_let_total_energy(dom, G, soft2, &keF, &peF);
+            const double final_dE = std::fabs((EF - E0) / (std::fabs(E0) + 1e-30));
+            note_dE_rel(final_dE);
+            if (my_rank == 0) {
+                std::printf("Step wall  %.3f s (%d steps, %.3f ms/step)\n",
+                            std::chrono::duration<double>(t_loop1 - t_loop0).count(), step,
+                            step > 0 ? 1e3 * std::chrono::duration<double>(t_loop1 - t_loop0).count() / step : 0.0);
+                std::printf("max |dE/E0| = %.15e\n", dE_rel_max());
+                std::fflush(stdout);
+            }
+            dom.deallocate();
+            release_integrator_globals();
+            Kokkos::finalize();
+            MPIComm::finalize();
+            return 0;
         }
 
         Particles p;

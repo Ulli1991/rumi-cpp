@@ -36,6 +36,7 @@ add_executable(rumi_exe
     ${SRC_DIR}/gravity/tree.cpp
     ${SRC_DIR}/gravity/tree_forces.cpp
     ${SRC_DIR}/gravity/fmm.cpp
+    ${SRC_DIR}/gravity/fmm_let.cpp
     ${SRC_DIR}/integrator/integrator.cpp
     ${SRC_DIR}/integrator/force_err_inject.cpp
     ${SRC_DIR}/integrator/fsi_step.cpp
@@ -229,14 +230,15 @@ target_include_directories(tree-forces-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/g
 target_link_libraries(tree-forces-test Kokkos::kokkos)
 target_compile_features(tree-forces-test PRIVATE cxx_std_20)
 
-# Phase 2 spatial DomainParticles + striped HDF5 hyperslab I/O test (tests/domain_particles_test.cpp)
+# Phase 2/3 spatial DomainParticles + LET-FMM + striped HDF5 hyperslab I/O test (tests/domain_particles_test.cpp)
 set(_dom_test_src ${CMAKE_CURRENT_SOURCE_DIR}/tests/domain_particles_test.cpp
-                  ${SRC_DIR}/core/domain_particles.cpp ${SRC_DIR}/core/particles.cpp ${SRC_DIR}/core/mpi_comm.cpp)
+                  ${SRC_DIR}/core/domain_particles.cpp ${SRC_DIR}/core/particles.cpp ${SRC_DIR}/core/mpi_comm.cpp
+                  ${SRC_DIR}/gravity/fmm.cpp ${SRC_DIR}/gravity/fmm_let.cpp)
 if(USE_HDF5 AND HDF5_FOUND)
     list(APPEND _dom_test_src ${SRC_DIR}/io/h5_util.cpp)
 endif()
 add_executable(domain-particles-test ${_dom_test_src})
-target_include_directories(domain-particles-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/io)
+target_include_directories(domain-particles-test PRIVATE ${SRC_DIR}/core ${SRC_DIR}/gravity ${SRC_DIR}/io)
 target_link_libraries(domain-particles-test Kokkos::kokkos)
 target_compile_features(domain-particles-test PRIVATE cxx_std_20)
 if(ENABLE_COLLISIONAL)

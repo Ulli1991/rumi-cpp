@@ -49,8 +49,9 @@ bool use_fmm_potential_for(int n);
 // (defaults to full [start, start + count) when sink_i0 < 0). Includes all j != i (intra-subsystem pairs in exact P2P).
 void fmm_potential_range(const Particles& p, int start, int count, double G, double soft2,
                          Kokkos::View<double*> phi, int sink_i0 = -1, int sink_n = -1);
-// Forward declaration for distributed particles
+// Forward declaration for distributed & domain-decomposed particles
 struct DistributedParticles;
+struct DomainParticles;
 
 // Single-level FSI step on [start, start+count)
 // forces_valid: if true, skip first force computation (accelerations already in ax/ay/az)
@@ -104,6 +105,10 @@ void compute_global_acceleration_and_timestep(Particles& p, double G, double sof
 // Each rank computes for its slice, then allgather accelerations and timesteps
 void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
                                                  double G, double soft2, double eta);
+
+// Phase 3 DomainParticles + LET-FMM 4th-order symplectic FSI step and diagnostics (O(N_total / R) RAM per rank)
+void fsi_step_domain_let(DomainParticles& dom, double G, double soft2, double dt, bool forces_valid = false);
+double compute_domain_let_total_energy(DomainParticles& dom, double G, double soft2, double* ke_out = nullptr, double* pe_out = nullptr);
 
 // Release global Kokkos Views held by the integrator (call before Kokkos::finalize)
 void release_integrator_globals();

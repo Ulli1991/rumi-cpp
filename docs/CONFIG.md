@@ -1,6 +1,6 @@
 # Config reference
 
-All 184 keys of the config file (`config.txt`, or `--config <file>`), generated from the parameter table in `src/core/params.cpp` by `scripts/gen_config_md.py`. Every key has one default, in that table; an unknown key in a config file is an error. Each run writes the effective value of every key, and whether it came from the file or the default, to `run_params.txt`.
+All 185 keys of the config file (`config.txt`, or `--config <file>`), generated from the parameter table in `src/core/params.cpp` by `scripts/gen_config_md.py`. Every key has one default, in that table; an unknown key in a config file is an error. Each run writes the effective value of every key, and whether it came from the file or the default, to `run_params.txt`.
 
 Levels:
 
@@ -211,6 +211,7 @@ Levels:
 | `FMM_HHS_MODE` | string | `off` | **experiment** | off\|depth0_slow\|depth0_all\|all_depths | Hybrid FMM + N^2 in HHS-FSI: depth0_slow = FMM on depth-0 slow bulk & dt_sums only (S<->F and depth >= 1 stay exact N^2; single-rank & MPI); depth0_all = also FMM on depth-0 S<->F cross kicks (single-rank & MPI); all_depths = FMM on slow bulk, S<->F cross, and HHS_CC inter-component kicks at any depth >= 0 whenever set size >= FMM_THRESHOLD (near-field < FMM_MIN_FAR_SEP_PC, subsystems, and intra-component pairs stay exact fp64 N^2; single-rank & MPI) |
 | `FMM_MIN_FAR_SEP_PC` | double | `-1.0` | **experiment** |  | Hard near-field P2P radius (pc) for FMM: any cell pair closer than this uses exact fp64 P2P (-1: max(2 * R_NGB_MAX, 0.2) when COLLISIONAL, 0 otherwise) |
 | `FMM_POTENTIAL` | string | `auto` | **experiment** | off\|auto\|on | Potential energy & snapshot potential via O(N) conservative FMM when USE_FMM is enabled: off = always exact O(N^2); auto = FMM for N >= 100000, exact O(N^2) below; on = FMM whenever N >= FMM_THRESHOLD |
+| `DOMAIN_DECOMP` | bool | `false` | **experiment** |  | Spatial 3D Morton domain decomposition + Locally Essential Tree (LET-FMM) with O(N_total / R) RAM per MPI rank (INTEGRATOR = fsi with USE_FMM = true) |
 | `TREE_DT_MIN_N` | int | `-1` | internal |  | Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, 300000 with FLYBY_CM_VELOCITY) |
 | `TREE_NGB_MIN_N` | int | `-1` | internal |  | The same for the neighbour search (-1: host builds 2048, GPU 32768) |
 | `TREE_DT_CPU_MAX` | int | `0` | internal |  | Host-thread tree search for sets up to this size (host builds / APUs; 0: off) |

@@ -135,7 +135,7 @@ inline void launch_fmm_p2p_pot(
                             #pragma omp simd reduction(+:bp)
                             for (int j = jb0; j < jb1; j++) {
                                 const double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
-                                bp += sm(j) / std::sqrt(dx * dx + dy * dy + dz * dz);
+                                bp += sm(j) / Kokkos::sqrt(dx * dx + dy * dy + dz * dz);
                             }
                         }
                         double yv = bp - cpa[u], tv = spa[u] + yv; cpa[u] = (tv - spa[u]) - yv; spa[u] = tv;

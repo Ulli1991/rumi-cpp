@@ -275,6 +275,8 @@ const std::vector<ParamSpec> kParams = {
      "Hard near-field P2P radius (pc) for FMM: any cell pair closer than this uses exact fp64 P2P (-1: max(2 * R_NGB_MAX, 0.2) when COLLISIONAL, 0 otherwise)"},
     {"FMM_POTENTIAL", S, "auto", "Performance and parallelism", EXPERIMENT, "off|auto|on",
      "Potential energy & snapshot potential via O(N) conservative FMM when USE_FMM is enabled: off = always exact O(N^2); auto = FMM for N >= 100000, exact O(N^2) below; on = FMM whenever N >= FMM_THRESHOLD"},
+    {"DOMAIN_DECOMP", B, "false", "Performance and parallelism", EXPERIMENT, "",
+     "Spatial 3D Morton domain decomposition + Locally Essential Tree (LET-FMM) with O(N_total / R) RAM per MPI rank (INTEGRATOR = fsi with USE_FMM = true)"},
     {"TREE_DT_MIN_N", I, "-1", "Performance and parallelism", INTERNAL, "",
      "Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, "
      "300000 with FLYBY_CM_VELOCITY)"},

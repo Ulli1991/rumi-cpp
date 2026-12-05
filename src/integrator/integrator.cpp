@@ -10,6 +10,7 @@
 #include "profiling.h"
 #include "tree.h"
 #include "fmm.h"
+#include "fmm_let.h"
 #ifdef ENABLE_COLLISIONAL
 #include "collisional_config.h"
 #include "subsystem.h"
@@ -144,7 +145,7 @@ void restore_slow_acc(int depth, Particles& p, int start, int count) {
 
 }  // namespace
 
-void release_integrator_globals() { g_octree = Octree(); fmm_release(); slow_acc_cache_release(); }  // before Kokkos::finalize
+void release_integrator_globals() { g_octree = Octree(); fmm_release(); fmm_let_release(); slow_acc_cache_release(); }  // before Kokkos::finalize
 
 
 // ==========================================================================

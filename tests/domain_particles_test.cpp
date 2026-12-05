@@ -12,6 +12,7 @@
 //      exact global particle set, coordinates, velocities, masses, IDs, and subsystem co-location.
 
 #include "domain_particles.h"
+#include "fmm_let.h"
 #include "profiling.h"
 #include <Kokkos_Core.hpp>
 #include <algorithm>
@@ -266,6 +267,146 @@ int run_suite() {
         for (int pid : halo_set) if (owned_set.count(pid)) no_self_overlap = false;
         check("exchange_halo(r_cut) exact completeness + zero self-duplication",
               halo_values_exact && no_missing_ngb && no_self_overlap);
+        dom.clear_halo();
+    }
+
+    // 4. Phase 3 Locally Essential Tree (LET-FMM) verification across MPI ranks vs exact fp64 O(N^2) ground truth!
+    //    Checks:
+    //      a) fmm_let_potential & fmm_let_total_potential_energy (including all intra-subsystem pairs in exact P2P)
+    //      b) fmm_let_accelerations + analytical Rantala (2021) Pass-2 FSI gradient (with subsystem exclusion sid_i == sid_j)
+    //      c) O(N_total / R) locality: imported LET particles + cells strictly smaller than N_tot on R >= 2 ranks!
+    {
+        const double G = 4.300917270038e-3;
+        const double coeff_dt2 = 0.05;
+        // Exact fp64 O(N^2) ground truth on `truth` (480 stars, 40 binaries + 10 triples)
+        std::map<int, int> pid_to_t;
+        for (int i = 0; i < N_tot; i++) pid_to_t[truth[i].pid] = i;
+
+        std::vector<double> ref_phi(N_tot, 0.0), ref_ax(N_tot, 0.0), ref_ay(N_tot, 0.0), ref_az(N_tot, 0.0);
+        double ref_pe = 0.0;
+        for (int i = 0; i < N_tot; i++) {
+            double phi_i = 0.0, axi = 0.0, ayi = 0.0, azi = 0.0;
+            for (int j = 0; j < N_tot; j++) {
+                if (j == i) continue;
+                const double dx = truth[j].x - truth[i].x;
+                const double dy = truth[j].y - truth[i].y;
+                const double dz = truth[j].z - truth[i].z;
+                const double r2 = dx * dx + dy * dy + dz * dz;
+                const double ir = 1.0 / std::sqrt(r2);
+                phi_i += -G * truth[j].mass * ir;
+                const bool same_sid = use_coll && (truth[i].sid >= 0 && truth[i].sid == truth[j].sid);
+                if (!same_sid) {
+                    const double g = G * truth[j].mass * ir * ir * ir;
+                    axi += g * dx; ayi += g * dy; azi += g * dz;
+                }
+            }
+            ref_phi[i] = phi_i;
+            ref_pe += 0.5 * truth[i].mass * phi_i;
+            ref_ax[i] = axi; ref_ay[i] = ayi; ref_az[i] = azi;
+        }
+        std::vector<double> ref_gx(N_tot, 0.0), ref_gy(N_tot, 0.0), ref_gz(N_tot, 0.0);
+        for (int i = 0; i < N_tot; i++) {
+            double gxi = 0.0, gyi = 0.0, gzi = 0.0;
+            for (int j = 0; j < N_tot; j++) {
+                if (j == i) continue;
+                const bool same_sid = use_coll && (truth[i].sid >= 0 && truth[i].sid == truth[j].sid);
+                if (same_sid) continue;
+                const double dx = truth[j].x - truth[i].x;
+                const double dy = truth[j].y - truth[i].y;
+                const double dz = truth[j].z - truth[i].z;
+                const double dax = ref_ax[j] - ref_ax[i];
+                const double day = ref_ay[j] - ref_ay[i];
+                const double daz = ref_az[j] - ref_az[i];
+                const double r2 = dx * dx + dy * dy + dz * dz;
+                const double ir = 1.0 / std::sqrt(r2), ir3 = ir * ir * ir, kv = -3.0 * ir3 * ir * ir;
+                const double rda = dx * dax + dy * day + dz * daz;
+                gxi += G * truth[j].mass * (ir3 * dax + kv * rda * dx);
+                gyi += G * truth[j].mass * (ir3 * day + kv * rda * dy);
+                gzi += G * truth[j].mass * (ir3 * daz + kv * rda * dz);
+            }
+            ref_gx[i] = coeff_dt2 * gxi;
+            ref_gy[i] = coeff_dt2 * gyi;
+            ref_gz[i] = coeff_dt2 * gzi;
+        }
+
+        FmmParams prm;
+        prm.p = 12;
+        prm.theta = 0.45;
+        prm.n_leaf = 8;   // 8-particle leaves -> ~15 leaves/rank across 4 ranks, exercising both LET M2L & pruned P2P!
+        prm.G = G;
+        prm.min_far_sep = 0.05;
+        prm.geometric_centers = true;
+
+        Kokkos::View<double*> d_phi("test_let_phi", std::max(1, dom.N_owned));
+        FmmLetStats st_pot{}, st_ag{};
+        fmm_let_potential(dom, prm, d_phi, &st_pot);
+        const double let_pe = fmm_let_total_potential_energy(dom, prm);
+
+        Kokkos::View<double*> d_gx("test_let_gx", std::max(1, dom.N_owned));
+        Kokkos::View<double*> d_gy("test_let_gy", std::max(1, dom.N_owned));
+        Kokkos::View<double*> d_gz("test_let_gz", std::max(1, dom.N_owned));
+        fmm_let_accelerations_and_gradient(dom, prm, coeff_dt2, d_gx, d_gy, d_gz, &st_ag);
+
+        auto h_orig = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.orig_index);
+        auto h_phi  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_phi);
+        auto h_ax   = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.ax);
+        auto h_ay   = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.ay);
+        auto h_az   = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.az);
+        auto h_gx   = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gx);
+        auto h_gy   = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gy);
+        auto h_gz   = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gz);
+
+        double a_rms2 = 0.0, g_rms2 = 0.0;
+        for (int i = 0; i < N_tot; i++) {
+            a_rms2 += ref_ax[i] * ref_ax[i] + ref_ay[i] * ref_ay[i] + ref_az[i] * ref_az[i];
+            g_rms2 += ref_gx[i] * ref_gx[i] + ref_gy[i] * ref_gy[i] + ref_gz[i] * ref_gz[i];
+        }
+        const double a_rms = std::sqrt(a_rms2 / N_tot);
+        const double g_rms = std::sqrt(g_rms2 / N_tot);
+
+        double loc_err_phi = 0.0, loc_da2_sum = 0.0, loc_dg2_sum = 0.0, loc_max_a = 0.0, loc_max_g = 0.0;
+        for (int i = 0; i < dom.N_owned; i++) {
+            const int ti = pid_to_t[h_orig(i)];
+            const double e_phi = std::abs(h_phi(i) - ref_phi[ti]) / (std::abs(ref_phi[ti]) + 1e-30);
+            const double da2 = (h_ax(i) - ref_ax[ti]) * (h_ax(i) - ref_ax[ti]) +
+                               (h_ay(i) - ref_ay[ti]) * (h_ay(i) - ref_ay[ti]) +
+                               (h_az(i) - ref_az[ti]) * (h_az(i) - ref_az[ti]);
+            const double dg2 = (h_gx(i) - ref_gx[ti]) * (h_gx(i) - ref_gx[ti]) +
+                               (h_gy(i) - ref_gy[ti]) * (h_gy(i) - ref_gy[ti]) +
+                               (h_gz(i) - ref_gz[ti]) * (h_gz(i) - ref_gz[ti]);
+            loc_err_phi = std::max(loc_err_phi, e_phi);
+            loc_da2_sum += da2;
+            loc_dg2_sum += dg2;
+            loc_max_a = std::max(loc_max_a, std::sqrt(da2) / (a_rms + 1e-30));
+            loc_max_g = std::max(loc_max_g, std::sqrt(dg2) / (g_rms + 1e-30));
+        }
+        double max_err_phi = loc_err_phi, tot_da2 = loc_da2_sum, tot_dg2 = loc_dg2_sum;
+        double max_err_a = loc_max_a, max_err_g = loc_max_g;
+#ifdef USE_MPI
+        if (MPIComm::is_distributed()) {
+            MPI_Allreduce(MPI_IN_PLACE, &max_err_phi, 1, MPI_DOUBLE, MPI_MAX, MPIComm::comm());
+            MPI_Allreduce(MPI_IN_PLACE, &tot_da2,     1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+            MPI_Allreduce(MPI_IN_PLACE, &tot_dg2,     1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+            MPI_Allreduce(MPI_IN_PLACE, &max_err_a,   1, MPI_DOUBLE, MPI_MAX, MPIComm::comm());
+            MPI_Allreduce(MPI_IN_PLACE, &max_err_g,   1, MPI_DOUBLE, MPI_MAX, MPIComm::comm());
+        }
+#endif
+        const double rms_err_a = std::sqrt(tot_da2 / N_tot) / (a_rms + 1e-30);
+        const double rms_err_g = std::sqrt(tot_dg2 / N_tot) / (g_rms + 1e-30);
+        const double rel_pe_err = std::abs(let_pe - ref_pe) / (std::abs(ref_pe) + 1e-30);
+        if (my_rank == 0) {
+            std::printf("  [LET-FMM p=12 theta=0.45] max_rel_phi=%.3e  rel_PE=%.3e  rms_acc=%.3e (max=%.3e)  rms_grad=%.3e (max=%.3e)"
+                        "  (rank0 owned=%d imp_cells=%d imp_parts=%d)\n",
+                        max_err_phi, rel_pe_err, rms_err_a, max_err_a, rms_err_g, max_err_g,
+                        dom.N_owned, st_ag.n_imported_cells, st_ag.n_imported_particles);
+        }
+        check("LET-FMM potential & total PE match exact O(N^2) (< 1e-6)", max_err_phi < 1e-6 && rel_pe_err < 1e-7);
+        check("LET-FMM Pass-1 acceleration + Pass-2 FSI gradient match exact O(N^2) (rms < 5e-6 / 1e-5, max < 2e-4)",
+              rms_err_a < 5e-6 && max_err_a < 5e-5 && rms_err_g < 1e-5 && max_err_g < 2e-4);
+        if (n_ranks > 1) {
+            check("LET-FMM prunes remote particles (imported_particles < N_remote)",
+                  st_ag.n_imported_particles < (N_tot - dom.N_owned) && st_ag.n_imported_cells > 0);
+        }
     }
 
 #ifdef USE_HDF5
@@ -323,6 +464,8 @@ int run_suite() {
 #endif
 
     dom.deallocate();
+    fmm_let_release();
+    fmm_release();
     return local_fails ? 1 : 0;
 }
 

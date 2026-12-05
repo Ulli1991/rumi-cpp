@@ -94,15 +94,21 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
             std::fprintf(stderr, "ERROR: unknown FMM_POTENTIAL '%s' (expected off|auto|on)\n", fmm_pot_str.c_str());
         return 1;
     }
+    const bool domain_decomp = cfg.get_bool("DOMAIN_DECOMP");
+    if (domain_decomp && (!use_fmm || cfg.get_str("INTEGRATOR") != "fsi")) {
+        if (MPIComm::rank() == 0)
+            std::fprintf(stderr, "ERROR: DOMAIN_DECOMP = true requires INTEGRATOR = fsi and USE_FMM = true\n");
+        return 1;
+    }
     if (use_fmm) {
         if (use_tree) {
             if (MPIComm::rank() == 0)
                 std::fprintf(stderr, "ERROR: USE_FMM and USE_TREE cannot both be enabled\n");
             return 1;
         }
-        if (MPIComm::is_distributed() && !(cfg.get_str("INTEGRATOR") == "hhs" && fmm_hhs_mode >= 1)) {
+        if (MPIComm::is_distributed() && !domain_decomp && !(cfg.get_str("INTEGRATOR") == "hhs" && fmm_hhs_mode >= 1)) {
             if (MPIComm::rank() == 0)
-                std::fprintf(stderr, "ERROR: USE_FMM under MPI requires INTEGRATOR = hhs and FMM_HHS_MODE = depth0_slow|depth0_all|all_depths\n");
+                std::fprintf(stderr, "ERROR: USE_FMM under MPI requires DOMAIN_DECOMP = true (INTEGRATOR = fsi) or INTEGRATOR = hhs with FMM_HHS_MODE = depth0_slow|depth0_all|all_depths\n");
             return 1;
         }
         if (cfg.get_str("INTEGRATOR") != "fsi" && fmm_hhs_mode == 0) {
@@ -245,9 +251,9 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     const std::string soft_kernel = cfg.get_str("SOFTENING_KERNEL");
     const bool coll_on = cfg.get_bool("COLLISIONAL");
     if (!coll_on && soft_kernel == "spline" && rs.soft_pc > 0.0) {
-        if (use_tree || MPIComm::is_distributed() || cfg.get_str("INTEGRATOR") != "fsi") {
+        if (use_tree || (MPIComm::is_distributed() && !domain_decomp) || cfg.get_str("INTEGRATOR") != "fsi") {
             if (MPIComm::rank() == 0)
-                std::fprintf(stderr, "ERROR: SOFTENING_KERNEL = spline requires single-rank INTEGRATOR = fsi without USE_TREE\n");
+                std::fprintf(stderr, "ERROR: SOFTENING_KERNEL = spline requires INTEGRATOR = fsi without USE_TREE (single-rank or DOMAIN_DECOMP = true)\n");
             return 1;
         }
         g_softening = Softening{1, 0.0, 2.8 * rs.soft_pc};

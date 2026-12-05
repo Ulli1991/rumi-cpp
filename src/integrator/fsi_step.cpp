@@ -7,6 +7,8 @@
 #include "profiling.h"
 #include "tree.h"
 #include "fmm.h"
+#include "fmm_let.h"
+#include "domain_particles.h"
 #ifdef ENABLE_COLLISIONAL
 #include "collisional_config.h"
 #include "post_newtonian_core.h"
@@ -1179,4 +1181,128 @@ void fsi_step_distributed(DistributedParticles& dp, int start, int count,
         kick_velocities(dp.local, start, count, dt * FSI_KICK);
         g_profiler.stop(StepProfiler::DRIFT_KICK);
     }
+}
+
+// =============================================================================
+// Phase 3 Domain-Decomposed 4th-Order Symplectic FSI Step over LET-FMM
+// Memory footprint per rank: strictly O(N_total / R + N_LET) — zero global arrays!
+// Preserves 100% subsystem C.O.M. co-location and Rantala (2023) Algorithm 1 H_S -> T' ordering.
+// =============================================================================
+void fsi_step_domain_let(DomainParticles& dom, double G, double soft2, double dt, bool forces_valid) {
+    Particles& p = dom.local;
+    const int n_owned = dom.N_owned;
+    const FmmParams prm = make_fmm_params(p, G, soft2);
+
+    // 1. Opening U kick (dt / 6) — collective LET-FMM even if a rank temporarily has n_owned == 0
+    if (!forces_valid) {
+        g_profiler.start();
+        fmm_let_accelerations(dom, prm);
+        g_profiler.stop(StepProfiler::SELF_FORCE);
+    }
+    if (n_owned > 0) {
+        g_profiler.start();
+        kick_velocities(p, 0, n_owned, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // 2. First half-drift: local co-located subsystems H_S (dt / 2) + field drift T' (dt / 2)
+    if (n_owned > 0) {
+        g_profiler.start();
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional && !g_subsystem_mgr.active.empty()) {
+            advance_subsystems_in_range(p, 0, n_owned, G, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::SUBSYSTEM_INTEG);
+            g_profiler.start();
+            drift_field_only(p, 0, n_owned, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        } else
+#endif
+        {
+            drift(p, 0, n_owned, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        }
+    }
+    dom.update_rank_boxes();
+
+    // 3. Midpoint modified U' kick (2 dt / 3): Pass-1 LET-FMM acceleration + Pass-2 analytical Rantala FSI gradient
+    g_profiler.start();
+    fmm_let_accelerations_and_gradient(dom, prm, dt * dt * GRAD_COEFF, p.scratch1, p.scratch2, p.scratch3);
+    if (n_owned > 0) {
+        RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+        RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+#ifdef ENABLE_COLLISIONAL
+        RawView gm{p.collisional ? p.grad_mag.data() : nullptr};
+        const double inv_dt2 = 1.0 / (dt * dt);
+        small_for("let_grad_apply", n_owned, KOKKOS_LAMBDA(int i) {
+            const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+            pax(i) += dgx; pay(i) += dgy; paz(i) += dgz;
+            if (gm.ptr) gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz) * inv_dt2;
+        });
+#else
+        small_for("let_grad_apply", n_owned, KOKKOS_LAMBDA(int i) {
+            pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+        });
+#endif
+    }
+    g_profiler.stop(StepProfiler::SELF_GRAD);
+    if (n_owned > 0) {
+        g_profiler.start();
+        kick_velocities(p, 0, n_owned, dt * FSI_MOD_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // 4. Second half-drift: H_S (dt / 2) + T' (dt / 2)
+    if (n_owned > 0) {
+        g_profiler.start();
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional && !g_subsystem_mgr.active.empty()) {
+            advance_subsystems_in_range(p, 0, n_owned, G, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::SUBSYSTEM_INTEG);
+            g_profiler.start();
+            drift_field_only(p, 0, n_owned, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        } else
+#endif
+        {
+            drift(p, 0, n_owned, dt * FSI_DRIFT);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        }
+        p.pack_pos_range(0, n_owned);
+    }
+    dom.update_rank_boxes();
+
+    // 5. Closing U kick (dt / 6) — leaves p.ax..az valid for the next step's `forces_valid = true`!
+    g_profiler.start();
+    fmm_let_accelerations(dom, prm);
+    g_profiler.stop(StepProfiler::SELF_FORCE);
+    if (n_owned > 0) {
+        g_profiler.start();
+        kick_velocities(p, 0, n_owned, dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+}
+
+double compute_domain_let_total_energy(DomainParticles& dom, double G, double soft2, double* ke_out, double* pe_out) {
+    const int n_owned = dom.N_owned;
+    double loc_ke = 0.0;
+    if (n_owned > 0) {
+        auto pm = dom.local.mass;
+        auto pvx = dom.local.vx, pvy = dom.local.vy, pvz = dom.local.vz;
+        Kokkos::parallel_reduce("dom_let_ke", n_owned, KOKKOS_LAMBDA(int i, double& s) {
+            const double vx = pvx(i), vy = pvy(i), vz = pvz(i);
+            s += 0.5 * pm(i) * (vx * vx + vy * vy + vz * vz);
+        }, loc_ke);
+    }
+    double glob_ke = loc_ke;
+#ifdef USE_MPI
+    if (MPIComm::is_distributed()) {
+        MPI_CHECK(MPI_Allreduce(&loc_ke, &glob_ke, 1, MPI_DOUBLE, MPI_SUM, MPIComm::comm()));
+    }
+#endif
+    FmmParams prm = make_fmm_params(dom.local, G, soft2);
+    prm.grid_rotations = 0;
+    const double glob_pe = fmm_let_total_potential_energy(dom, prm);
+    if (ke_out) *ke_out = glob_ke;
+    if (pe_out) *pe_out = glob_pe;
+    return glob_ke + glob_pe;
 }
