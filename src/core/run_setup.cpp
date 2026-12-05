@@ -73,7 +73,16 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     fmm_n_leaf = cfg.get_int("FMM_N_LEAF");
     fmm_grid_rotations = cfg.get_int("FMM_GRID_ROTATIONS");
     const std::string fmm_hhs_str = cfg.get_str("FMM_HHS_MODE");
-    fmm_hhs_mode = (fmm_hhs_str == "depth0_slow") ? 1 : ((fmm_hhs_str == "depth0_all") ? 2 : 0);
+    if (fmm_hhs_str == "off") fmm_hhs_mode = 0;
+    else if (fmm_hhs_str == "depth0_slow") fmm_hhs_mode = 1;
+    else if (fmm_hhs_str == "depth0_all") fmm_hhs_mode = 2;
+    else if (fmm_hhs_str == "all_depths") fmm_hhs_mode = 3;
+    else {
+        if (MPIComm::rank() == 0)
+            std::fprintf(stderr, "ERROR: unknown FMM_HHS_MODE '%s' (expected off|depth0_slow|depth0_all|all_depths)\n",
+                         fmm_hhs_str.c_str());
+        return 1;
+    }
     const double fmm_sep_pc = cfg.get_double("FMM_MIN_FAR_SEP_PC");
     fmm_min_far_sep = fmm_sep_pc >= 0.0 ? (fmm_sep_pc * g_units.pc_in_code) : 0.0;
     if (use_fmm) {
@@ -84,12 +93,12 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
         }
         if (MPIComm::is_distributed() && !(cfg.get_str("INTEGRATOR") == "hhs" && fmm_hhs_mode >= 1)) {
             if (MPIComm::rank() == 0)
-                std::fprintf(stderr, "ERROR: USE_FMM under MPI requires INTEGRATOR = hhs and FMM_HHS_MODE = depth0_slow|depth0_all\n");
+                std::fprintf(stderr, "ERROR: USE_FMM under MPI requires INTEGRATOR = hhs and FMM_HHS_MODE = depth0_slow|depth0_all|all_depths\n");
             return 1;
         }
         if (cfg.get_str("INTEGRATOR") != "fsi" && fmm_hhs_mode == 0) {
             if (MPIComm::rank() == 0)
-                std::fprintf(stderr, "ERROR: USE_FMM requires INTEGRATOR = fsi (or INTEGRATOR = hhs with FMM_HHS_MODE = depth0_slow|depth0_all)\n");
+                std::fprintf(stderr, "ERROR: USE_FMM requires INTEGRATOR = fsi (or INTEGRATOR = hhs with FMM_HHS_MODE = depth0_slow|depth0_all|all_depths)\n");
             return 1;
         }
         if (fmm_order < 1 || fmm_order > 20 || !(fmm_theta > 0.0 && fmm_theta < 1.0) || fmm_n_leaf < 1) {

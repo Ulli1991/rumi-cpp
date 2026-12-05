@@ -685,7 +685,7 @@ int hhs_fsi_recursive_ledger(
             g_ledger.depth_abs[dd] += std::fabs(r.own);
             const int t = std::min(std::max(fr.type, 0), EnergyLedger::NT - 1);
             g_ledger.type_own[t] += r.own; g_ledger.type_abs[t] += std::fabs(r.own); g_ledger.type_calls[t]++;
-            if (use_fmm && fmm_hhs_mode >= 1 && depth == 0 && count >= fmm_threshold) {
+            if (use_fmm && fmm_hhs_mode >= 1 && (depth == 0 || fmm_hhs_mode >= 3) && count >= fmm_threshold) {
                 g_ledger.fmm_d0_own += r.own;
                 g_ledger.fmm_d0_abs += std::fabs(r.own);
                 g_ledger.fmm_d0_calls++;

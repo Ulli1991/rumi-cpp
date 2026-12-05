@@ -834,6 +834,156 @@ int run_unit_suite() {
             const int bad_dt = bit_diff_count(dt_ref, dt_sl, pad, Ns);
             check("0-ulp multi-slice dtt::min_pair_dt (R=3 vs full)", bad_dt == 0, (double)bad_dt, 0.0);
         }
+
+        // 10. cid-excluded inter-component FMM (HHS_CC): spanning components across cells + accumulate_ax + pre_ax gradient + 0-ulp multi-slice
+        {
+            std::mt19937_64 rng(20261205ULL);
+            std::uniform_real_distribution<double> U(0.0, 1.0);
+            const int Nc = 240;
+            const int pad_c = 19, tot_c = pad_c + Nc + 11;
+            Kokkos::View<double*> xc("xc", tot_c), yc("yc", tot_c), zc("zc", tot_c), mc("mc", tot_c);
+            Kokkos::View<int*> sidc("sidc", tot_c), cidc("cidc", tot_c);
+            Kokkos::View<double*> pre_ax("pre_ax", tot_c), pre_ay("pre_ay", tot_c), pre_az("pre_az", tot_c);
+            Kokkos::View<double*> base_ax("base_ax", tot_c), base_ay("base_ay", tot_c), base_az("base_az", tot_c);
+            auto hxc = Kokkos::create_mirror_view(xc), hyc = Kokkos::create_mirror_view(yc),
+                 hzc = Kokkos::create_mirror_view(zc), hmc = Kokkos::create_mirror_view(mc);
+            auto hsidc = Kokkos::create_mirror_view(sidc), hcidc = Kokkos::create_mirror_view(cidc);
+            auto hpax = Kokkos::create_mirror_view(pre_ax), hpay = Kokkos::create_mirror_view(pre_ay), hpaz = Kokkos::create_mirror_view(pre_az);
+            auto hbax = Kokkos::create_mirror_view(base_ax), hbay = Kokkos::create_mirror_view(base_ay), hbaz = Kokkos::create_mirror_view(base_az);
+            for (int q = 0; q < tot_c; q++) {
+                hxc(q) = 1e6; hyc(q) = -1e6; hzc(q) = 1e6; hmc(q) = 1e9;
+                hsidc(q) = -1; hcidc(q) = -1;
+                hpax(q) = 0.0; hpay(q) = 0.0; hpaz(q) = 0.0;
+                hbax(q) = 0.0; hbay(q) = 0.0; hbaz(q) = 0.0;
+            }
+            // Place 6 components (each contiguous of size 40), including component 2 stretched across the whole box so
+            // its [cmin_cid, cmax_cid] overlaps other cells and forces dual-tree MAC refinement down to P2P!
+            const double cx_comp[6] = {-4.0,  4.0,  0.0, -3.5,  3.5,  0.0};
+            const double cy_comp[6] = {-3.0,  3.0,  0.0,  3.5, -3.5,  4.5};
+            const double cz_comp[6] = { 0.0,  0.0,  0.0, -2.5,  2.5, -4.5};
+            for (int c = 0; c < 6; c++) {
+                for (int k = 0; k < 40; k++) {
+                    const int idx = pad_c + c * 40 + k;
+                    const double spread = (c == 2) ? 4.2 : 0.25;
+                    hxc(idx) = cx_comp[c] + spread * (2.0 * U(rng) - 1.0);
+                    hyc(idx) = cy_comp[c] + spread * (2.0 * U(rng) - 1.0);
+                    hzc(idx) = cz_comp[c] + spread * (2.0 * U(rng) - 1.0);
+                    hmc(idx) = 0.2 + U(rng);
+                    hcidc(idx) = c;
+                    if (k < 4 && (k % 2 == 1)) hsidc(idx) = c * 10 + (k / 2);
+                    else if (k < 4 && (k % 2 == 0)) hsidc(idx) = c * 10 + (k / 2);
+                    hpax(idx) = 0.5 * (2.0 * U(rng) - 1.0);
+                    hpay(idx) = 0.5 * (2.0 * U(rng) - 1.0);
+                    hpaz(idx) = 0.5 * (2.0 * U(rng) - 1.0);
+                    hbax(idx) = 1.3 * (2.0 * U(rng) - 1.0);
+                    hbay(idx) = -0.9 * (2.0 * U(rng) - 1.0);
+                    hbaz(idx) = 0.7 * (2.0 * U(rng) - 1.0);
+                }
+            }
+            Kokkos::deep_copy(xc, hxc); Kokkos::deep_copy(yc, hyc); Kokkos::deep_copy(zc, hzc); Kokkos::deep_copy(mc, hmc);
+            Kokkos::deep_copy(sidc, hsidc); Kokkos::deep_copy(cidc, hcidc);
+            Kokkos::deep_copy(pre_ax, hpax); Kokkos::deep_copy(pre_ay, hpay); Kokkos::deep_copy(pre_az, hpaz);
+            Kokkos::deep_copy(base_ax, hbax); Kokkos::deep_copy(base_ay, hbay); Kokkos::deep_copy(base_az, hbaz);
+
+            // Direct exact cid + sid excluded reference acceleration and pre_ax-contracted gradient
+            std::vector<double> dax(Nc, 0.0), day(Nc, 0.0), daz(Nc, 0.0);
+            std::vector<double> dgx(Nc, 0.0), dgy(Nc, 0.0), dgz(Nc, 0.0);
+            const double c_dt2 = 0.15;
+            for (int a = 0; a < Nc; a++) {
+                const int i = pad_c + a;
+                for (int b = 0; b < Nc; b++) {
+                    const int j = pad_c + b;
+                    if (i == j) continue;
+                    if (hcidc(i) >= 0 && hcidc(i) == hcidc(j)) continue;
+                    if (hsidc(i) >= 0 && hsidc(i) == hsidc(j)) continue;
+                    const double dx = hxc(j) - hxc(i), dy = hyc(j) - hyc(i), dz = hzc(j) - hzc(i);
+                    const double r2 = dx * dx + dy * dy + dz * dz;
+                    const double inv_r = 1.0 / std::sqrt(r2), inv_r3 = inv_r / r2, inv_r5 = inv_r3 / r2;
+                    dax[a] += hmc(j) * inv_r3 * dx;
+                    day[a] += hmc(j) * inv_r3 * dy;
+                    daz[a] += hmc(j) * inv_r3 * dz;
+                    const double dvx = hpax(j) - hpax(i), dvy = hpay(j) - hpay(i), dvz = hpaz(j) - hpaz(i);
+                    const double rdot = dx * dvx + dy * dvy + dz * dvz;
+                    dgx[a] += c_dt2 * hmc(j) * (dvx * inv_r3 - 3.0 * rdot * dx * inv_r5);
+                    dgy[a] += c_dt2 * hmc(j) * (dvy * inv_r3 - 3.0 * rdot * dy * inv_r5);
+                    dgz[a] += c_dt2 * hmc(j) * (dvz * inv_r3 - 3.0 * rdot * dz * inv_r5);
+                }
+            }
+
+            FmmParams prmc;
+            prmc.p = 10; prmc.theta = 0.4; prmc.n_leaf = 16; prmc.G = 1.0;
+            prmc.min_far_sep = 0.3;
+            prmc.cid = cidc.data();
+            prmc.accumulate_ax = true;
+            Kokkos::View<double*> fax("fax", tot_c), fay("fay", tot_c), faz("faz", tot_c);
+            Kokkos::deep_copy(fax, base_ax); Kokkos::deep_copy(fay, base_ay); Kokkos::deep_copy(faz, base_az);
+            FmmStats st_c{};
+            fmm_accelerations(xc, yc, zc, mc, sidc, pad_c, Nc, prmc, fax, fay, faz, &st_c);
+
+            auto hfax = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), fax);
+            auto hfay = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), fay);
+            auto hfaz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), faz);
+            double err2_a = 0.0, ref2_a = 0.0, px_c = 0.0, py_c = 0.0, pz_c = 0.0, m_tot_c = 0.0;
+            for (int a = 0; a < Nc; a++) {
+                const int i = pad_c + a;
+                const double got_x = hfax(i) - hbax(i), got_y = hfay(i) - hbay(i), got_z = hfaz(i) - hbaz(i);
+                const double ex = got_x - dax[a], ey = got_y - day[a], ez = got_z - daz[a];
+                err2_a += ex * ex + ey * ey + ez * ez;
+                ref2_a += dax[a] * dax[a] + day[a] * day[a] + daz[a] * daz[a];
+                px_c += hmc(i) * got_x; py_c += hmc(i) * got_y; pz_c += hmc(i) * got_z;
+                m_tot_c += hmc(i);
+            }
+            const double rms_cid_a = std::sqrt(err2_a / ref2_a);
+            const double dP_cid_a = std::sqrt(px_c * px_c + py_c * py_c + pz_c * pz_c) / m_tot_c;
+            check("cid-aware FMM acc + accumulate_ax rms (p=10, theta=0.4)", rms_cid_a < 2e-6 && st_c.n_m2l > 0, rms_cid_a, 2e-6);
+            check("cid-aware FMM acc momentum |sum m_i a_i|/M", dP_cid_a < 1e-14, dP_cid_a, 1e-14);
+
+            // Gradient contracted against pre_ax..az + 0-ulp multi-slice parity for both acc+accumulate_ax and grad
+            FmmParams prmg = prmc;
+            prmg.accumulate_ax = false;
+            Kokkos::View<double*> sc_ax("sc_ax", tot_c), sc_ay("sc_ay", tot_c), sc_az("sc_az", tot_c);
+            Kokkos::View<double*> fgx("fgx", tot_c), fgy("fgy", tot_c), fgz("fgz", tot_c);
+            fmm_accelerations_and_gradient(xc, yc, zc, mc, sidc, pad_c, Nc, prmg, c_dt2,
+                                           sc_ax, sc_ay, sc_az, fgx, fgy, fgz, -1, nullptr,
+                                           pre_ax, pre_ay, pre_az);
+            auto hfgx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), fgx);
+            auto hfgy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), fgy);
+            auto hfgz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), fgz);
+            double err2_g = 0.0, ref2_g = 0.0, gpx = 0.0, gpy = 0.0, gpz = 0.0;
+            for (int a = 0; a < Nc; a++) {
+                const int i = pad_c + a;
+                const double ex = hfgx(i) - dgx[a], ey = hfgy(i) - dgy[a], ez = hfgz(i) - dgz[a];
+                err2_g += ex * ex + ey * ey + ez * ez;
+                ref2_g += dgx[a] * dgx[a] + dgy[a] * dgy[a] + dgz[a] * dgz[a];
+                gpx += hmc(i) * hfgx(i); gpy += hmc(i) * hfgy(i); gpz += hmc(i) * hfgz(i);
+            }
+            const double rms_cid_g = std::sqrt(err2_g / ref2_g);
+            const double dP_cid_g = std::sqrt(gpx * gpx + gpy * gpy + gpz * gpz) / m_tot_c;
+            check("cid-aware FMM pre_ax grad rms (p=10, theta=0.4)", rms_cid_g < 1e-5, rms_cid_g, 1e-5);
+            check("cid-aware FMM pre_ax grad momentum |sum m_i g_i|/M", dP_cid_g < 1e-14, dP_cid_g, 1e-14);
+
+            // 0-ulp multi-slice parity (R = 4 slices) for cid-aware FMM accumulate_ax and pre_ax gradient
+            Kokkos::View<double*> fax_sl("fax_sl", tot_c), fay_sl("fay_sl", tot_c), faz_sl("faz_sl", tot_c);
+            Kokkos::View<double*> fgx_sl("fgx_sl", tot_c), fgy_sl("fgy_sl", tot_c), fgz_sl("fgz_sl", tot_c);
+            Kokkos::deep_copy(fax_sl, base_ax); Kokkos::deep_copy(fay_sl, base_ay); Kokkos::deep_copy(faz_sl, base_az);
+            const int cs0[4] = {pad_c, pad_c + 53, pad_c + 53, pad_c + 167};
+            const int csn[4] = {53,    0,          114,        Nc - 167};
+            for (int r = 0; r < 4; r++) {
+                fmm_accelerations(xc, yc, zc, mc, sidc, pad_c, Nc, prmc,
+                                  fax_sl, fay_sl, faz_sl, nullptr, cs0[r], csn[r]);
+                Kokkos::View<double*> tmp_a1("ta1", tot_c), tmp_a2("ta2", tot_c), tmp_a3("ta3", tot_c);
+                fmm_accelerations_and_gradient(xc, yc, zc, mc, sidc, pad_c, Nc, prmg, c_dt2,
+                                               tmp_a1, tmp_a2, tmp_a3, fgx_sl, fgy_sl, fgz_sl, -1, nullptr,
+                                               pre_ax, pre_ay, pre_az, cs0[r], csn[r]);
+            }
+            const int bad_cid_sl = bit_diff_count(fax, fax_sl, pad_c, Nc) +
+                                   bit_diff_count(fay, fay_sl, pad_c, Nc) +
+                                   bit_diff_count(faz, faz_sl, pad_c, Nc) +
+                                   bit_diff_count(fgx, fgx_sl, pad_c, Nc) +
+                                   bit_diff_count(fgy, fgy_sl, pad_c, Nc) +
+                                   bit_diff_count(fgz, fgz_sl, pad_c, Nc);
+            check("0-ulp multi-slice cid-aware FMM acc+grad", bad_cid_sl == 0, (double)bad_cid_sl, 0.0);
+        }
     }
 
     fmm_release();

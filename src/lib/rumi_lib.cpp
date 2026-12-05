@@ -166,7 +166,7 @@ int configure(const char* config_file, int verbose) {
     auto fail = [](const char* m) { std::fprintf(stderr, "RUMI++ library: %s\n", m); return 1; };
     if (!g_collisional.enabled) return fail("needs COLLISIONAL = true");
     if (use_tree) return fail("USE_TREE is not supported");
-    if (use_fmm && fmm_hhs_mode < 1) return fail("USE_FMM in library mode requires FMM_HHS_MODE = depth0_slow|depth0_all");
+    if (use_fmm && fmm_hhs_mode < 1) return fail("USE_FMM in library mode requires FMM_HHS_MODE = depth0_slow|depth0_all|all_depths");
     if (cfg.get_str("INTEGRATOR") != "hhs") return fail("needs INTEGRATOR = hhs");
     if (g_collisional.eta_restart > 0.0) return fail("ETA_RESTART > 0 (step restarts) is not supported: use PRESET = cluster or ETA_RESTART = 0");
     if (g_collisional.sse_enabled) return fail("SSE_ENABLED: the host evolves the stars");
@@ -242,7 +242,7 @@ int set_particles(int n_in, const long long* id_in, const double* m_in, const do
         g_collisional.ngb_inv_mref = rs.ngb_mref > 0.0 ? 1.0 / rs.ngb_mref : n / s;
     }
     if (distributed) compute_acceleration_and_timestep_distributed(DP, G, soft2, eta);
-    else compute_acceleration_and_timestep(p, G, soft2, eta);
+    else compute_global_acceleration_and_timestep(p, G, soft2, eta);
     g_subsystem_mgr.reset_ngb_count();
     neighbor_search_subset(p, 0, p.N, G, g_collisional.r_ngb, g_collisional.r_ngb_max, dt);
     g_subsystem_mgr.detect_from_pairs(p, G, dt, g_collisional.r_ngb, g_collisional.r_ngb_max, g_collisional.n_orb_secular);

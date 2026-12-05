@@ -217,8 +217,8 @@ struct State {
     Kokkos::View<double*> sax, say, saz, sw, gx, gy, gz;
     Kokkos::View<double*> px, py, pz, pax, pay, paz, pgx, pgy, pgz;
     Kokkos::View<double*> aax, aay, aaz, agx, agy, agz, eax, eay, eaz;
-    Kokkos::View<int*> ssid, sgrp;
-    Kokkos::View<int*> cbeg, cend, cparent, cfirst, cnchild;
+    Kokkos::View<int*> ssid, scid, sgrp;
+    Kokkos::View<int*> cbeg, cend, cparent, cfirst, cnchild, cmin_cid, cmax_cid;
     Kokkos::View<double*[4]> gbox;                  // fixed octant box centre (0..2) and half-width (3)
     Kokkos::View<int*[8]> oct_end;                  // per-level octant split indices
     Kokkos::View<int*> child_off;                   // per-level child prefix offsets
@@ -289,7 +289,7 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     ensure(S.keys, n, "fmm_keys"); ensure(S.perm, n, "fmm_perm");
     ensure(S.sx, n, "fmm_sx"); ensure(S.sy, n, "fmm_sy"); ensure(S.sz, n, "fmm_sz"); ensure(S.sm, n, "fmm_sm");
     ensure(S.ax, n, "fmm_ax"); ensure(S.ay, n, "fmm_ay"); ensure(S.az, n, "fmm_az"); ensure(S.ssid, n, "fmm_ssid");
-    ensure(S.sgrp, n, "fmm_sgrp"); ensure(S.leaf_of, n, "fmm_leaf_of"); ensure(S.sorig, n, "fmm_sorig");
+    ensure(S.scid, n, "fmm_scid"); ensure(S.sgrp, n, "fmm_sgrp"); ensure(S.leaf_of, n, "fmm_leaf_of"); ensure(S.sorig, n, "fmm_sorig");
     double lo[3], hi[3];
     {
         Kokkos::MinMaxScalar<double> rx, ry, rz;
@@ -340,14 +340,17 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     auto perm_n = Kokkos::subview(perm, Kokkos::make_pair(0, n));
     Kokkos::Experimental::sort_by_key(Kokkos::DefaultExecutionSpace(), keys_n, perm_n);
     auto sx = S.sx, sy = S.sy, sz = S.sz, sm = S.sm;
-    auto ssid = S.ssid, sgrp = S.sgrp;
+    auto ssid = S.ssid, scid = S.scid, sgrp = S.sgrp;
     const bool has_sid = sid.extent(0) > 0;
+    const int* cid_ptr = prm.cid;
+    const bool has_cid = (cid_ptr != nullptr);
     const bool cross_mode = prm.cross_split >= 0 && prm.cross_split <= n;
     const int csplit = prm.cross_split;
     Kokkos::parallel_for("fmm_gather", n, KOKKOS_LAMBDA(int k) {
         const int orig = perm(k), i = i0 + orig;
         sx(k) = x(i); sy(k) = y(i); sz(k) = z(i); sm(k) = m(i);
         ssid(k) = has_sid ? sid(i) : -1;
+        scid(k) = has_cid ? cid_ptr[i] : -1;
         sgrp(k) = cross_mode ? (orig < csplit ? 0 : 1) : 0;
     });
 
@@ -452,17 +455,20 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     }
     st.n_cells = nc; st.n_leaves = nl;
     if (S.cz.extent(0) < (size_t)nc) S.cz = Kokkos::View<double*[4]>("fmm_cz", nc);
+    ensure(S.cmin_cid, (size_t)nc, "fmm_cmin_cid");
+    ensure(S.cmax_cid, (size_t)nc, "fmm_cmax_cid");
     if (S.M.extent(0) < (size_t)nc || (int)S.M.extent(1) != NR) {
         S.M = Kokkos::View<double**, Kokkos::LayoutRight>("fmm_M", nc, NR);
         S.L = Kokkos::View<double**, Kokkos::LayoutRight>("fmm_L", nc, NR);
     }
     auto cbeg = S.cbeg, cend = S.cend, cpar = S.cparent, cfirst = S.cfirst, cnch = S.cnchild, leaves = S.leaves;
+    auto cmin_cid = S.cmin_cid, cmax_cid = S.cmax_cid;
     auto gbox = S.gbox;
     auto cz = S.cz;
     auto M = S.M, L = S.L;
     auto leaf_of = S.leaf_of;
 
-    // ---- geometry: fixed octree box centre (or centre of mass) and rmax per cell -------------------------------
+    // ---- geometry: fixed octree box centre (or centre of mass), rmax, and cid interval per cell -----------------
     using team_policy = Kokkos::TeamPolicy<>;
     using member = team_policy::member_type;
     if (prm.geometric_centers) {
@@ -474,8 +480,17 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                 double dx = sx(k) - zx, dy = sy(k) - zy, dz = sz(k) - zz, q = dx * dx + dy * dy + dz * dz;
                 if (q > v) v = q;
             }, Kokkos::Max<double>(r2));
+            int c_lo = 2147483647, c_hi = -1;
+            if (has_cid) {
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, b, e), [&](int k, int& mn, int& mx) {
+                    const int ck = scid(k);
+                    if (ck >= 0) { if (ck < mn) mn = ck; if (ck > mx) mx = ck; }
+                }, Kokkos::Min<int>(c_lo), Kokkos::Max<int>(c_hi));
+            }
             Kokkos::single(Kokkos::PerTeam(t), [&]() {
                 cz(c, 0) = zx; cz(c, 1) = zy; cz(c, 2) = zz; cz(c, 3) = Kokkos::sqrt(r2);
+                cmin_cid(c) = c_hi >= 0 ? c_lo : -1;
+                cmax_cid(c) = c_hi;
             });
         });
     } else {
@@ -491,7 +506,18 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                 double dx = sx(k) - zx, dy = sy(k) - zy, dz = sz(k) - zz, q = dx * dx + dy * dy + dz * dz;
                 if (q > v) v = q;
             }, Kokkos::Max<double>(r2));
-            Kokkos::single(Kokkos::PerTeam(t), [&]() { cz(c, 0) = zx; cz(c, 1) = zy; cz(c, 2) = zz; cz(c, 3) = Kokkos::sqrt(r2); });
+            int c_lo = 2147483647, c_hi = -1;
+            if (has_cid) {
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, b, e), [&](int k, int& mn, int& mx) {
+                    const int ck = scid(k);
+                    if (ck >= 0) { if (ck < mn) mn = ck; if (ck > mx) mx = ck; }
+                }, Kokkos::Min<int>(c_lo), Kokkos::Max<int>(c_hi));
+            }
+            Kokkos::single(Kokkos::PerTeam(t), [&]() {
+                cz(c, 0) = zx; cz(c, 1) = zy; cz(c, 2) = zz; cz(c, 3) = Kokkos::sqrt(r2);
+                cmin_cid(c) = c_hi >= 0 ? c_lo : -1;
+                cmax_cid(c) = c_hi;
+            });
         });
     }
     Kokkos::parallel_for("fmm_leaf_of", nl, KOKKOS_LAMBDA(int q) {
@@ -594,7 +620,9 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             const int v = my_first ? other  : my_anc;
             const double dx = cz(u, 0) - cz(v, 0), dy = cz(u, 1) - cz(v, 1), dz = cz(u, 2) - cz(v, 2);
             const double dist = Kokkos::sqrt(dx * dx + dy * dy + dz * dz), ru = cz(u, 3), rv = cz(v, 3);
-            if (ru + rv < theta_mac * dist && dist - ru - rv > min_sep) {
+            const bool cid_disjoint = !(cmax_cid(u) >= 0 && cmax_cid(v) >= 0 &&
+                                        cmin_cid(u) <= cmax_cid(v) && cmin_cid(v) <= cmax_cid(u));
+            if (cid_disjoint && ru + rv < theta_mac * dist && dist - ru - rv > min_sep) {
                 if (my_anc == a) nf++;
                 continue;
             }
@@ -682,7 +710,9 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
             const int v = my_first ? other  : my_anc;
             const double dx = cz(u, 0) - cz(v, 0), dy = cz(u, 1) - cz(v, 1), dz = cz(u, 2) - cz(v, 2);
             const double dist = Kokkos::sqrt(dx * dx + dy * dy + dz * dz), ru = cz(u, 3), rv = cz(v, 3);
-            if (ru + rv < theta_mac * dist && dist - ru - rv > min_sep) {
+            const bool cid_disjoint = !(cmax_cid(u) >= 0 && cmax_cid(v) >= 0 &&
+                                        cmin_cid(u) <= cmax_cid(v) && cmin_cid(v) <= cmax_cid(u));
+            if (cid_disjoint && ru + rv < theta_mac * dist && dist - ru - rv > min_sep) {
                 if (my_anc == a) {
                     far_idx(wf++) = other;
                     if (my_first) loc_m2l++;
@@ -935,7 +965,7 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                 }
                 if (!any_active) return;
                 constexpr int LC = 128;
-                if (ib1 - ib0 <= LC && !is_spline && !cross_mode && !has_sid) {
+                if (ib1 - ib0 <= LC && !is_spline && !cross_mode && !has_sid && !has_cid) {
                     double sxa[LC], sya[LC], sza[LC], cx[LC], cy[LC], cz2[LC];
                     const int ni = ib1 - ib0;
                     for (int u = 0; u < ni; u++) sxa[u] = sya[u] = sza[u] = cx[u] = cy[u] = cz2[u] = 0.0;
@@ -980,12 +1010,13 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                     if (sorig(i) < s_i0 || sorig(i) >= s_i1) continue;
                     double sxa = 0, sya = 0, sza = 0, cx = 0, cy = 0, cz2 = 0;
                     const double xi = sx(i), yi = sy(i), zi = sz(i);
-                    const int si = ssid(i), gi = sgrp(i);
+                    const int si = ssid(i), ci = scid(i), gi = sgrp(i);
                     for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
                         const int sc = near_idx(q);
                         double bx = 0, by = 0, bz = 0;
                         for (int j = cbeg(sc); j < cend(sc); j++) {
-                            const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) && !((si >= 0) && (ssid(j) == si));
+                            const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) &&
+                                           !((si >= 0) && (ssid(j) == si)) && !((ci >= 0) && (scid(j) == ci));
                             const double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
                             const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
                             double g = 0.0;
@@ -1013,12 +1044,13 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                     if (orig_i < s_i0 || orig_i >= s_i1) return;
                     double sxa = 0, sya = 0, sza = 0, cx = 0, cy = 0, cz2 = 0;
                     const double xi = sx(i), yi = sy(i), zi = sz(i);
-                    const int si = ssid(i), gi = sgrp(i);
+                    const int si = ssid(i), ci = scid(i), gi = sgrp(i);
                     for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
                         const int sc = near_idx(q);
                         double bx = 0, by = 0, bz = 0;
                         for (int j = cbeg(sc); j < cend(sc); j++) {
-                            const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) && !((si >= 0) && (ssid(j) == si));
+                            const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) &&
+                                           !((si >= 0) && (ssid(j) == si)) && !((ci >= 0) && (scid(j) == ci));
                             double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
                             double r2 = w ? dx * dx + dy * dy + dz * dz : 1.0;
                             double g = (w ? sm(j) : 0.0) * ((!is_spline || r2 >= h2) ? (1.0 / (r2 * Kokkos::sqrt(r2))) : kernel_g(r2, ktype, h));
@@ -1041,6 +1073,7 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
         run_l2l();
         if (s_n > 0) {
             const double G = prm.G;
+            const bool acc_ax = prm.accumulate_ax;
             Kokkos::parallel_for("fmm_l2p", n, KOKKOS_LAMBDA(int k) {
                 const int i = i0 + perm(k);
                 if (i < s_i0 || i >= s_i1) return;
@@ -1057,7 +1090,9 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                         grad_conjY(Y, kk, l, dxY, dyY, dzY);
                         fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
                     }
-                oax(i) = ax(k) + G * fx.real(); oay(i) = ay(k) + G * fy.real(); oaz(i) = az(k) + G * fz.real();
+                const double vx = ax(k) + G * fx.real(), vy = ay(k) + G * fy.real(), vz = az(k) + G * fz.real();
+                if (acc_ax) { oax(i) += vx; oay(i) += vy; oaz(i) += vz; }
+                else        { oax(i) = vx;  oay(i) = vy;  oaz(i) = vz; }
             });
         }
     } else {
@@ -1200,11 +1235,11 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                         double sxa = 0.0, sya = 0.0, sza = 0.0, cx = 0.0, cy = 0.0, cz2 = 0.0;
                         const double xi = sx(i), yi = sy(i), zi = sz(i);
                         const double wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
-                        const int si = ssid(i), gi = sgrp(i);
+                        const int si = ssid(i), ci = scid(i), gi = sgrp(i);
                         for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
                             const int sc = near_idx(q);
                             double bx = 0.0, by = 0.0, bz = 0.0;
-                            if (sc != c && !is_spline && !cross_mode && !has_sid) {
+                            if (sc != c && !is_spline && !cross_mode && !has_sid && !has_cid) {
                                 #pragma omp simd reduction(+:bx,by,bz)
                                 for (int j = cbeg(sc); j < cend(sc); j++) {
                                     const double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
@@ -1219,7 +1254,8 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                                 }
                             } else {
                                 for (int j = cbeg(sc); j < cend(sc); j++) {
-                                    const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) && !((si >= 0) && (ssid(j) == si));
+                                    const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) &&
+                                                   !((si >= 0) && (ssid(j) == si)) && !((ci >= 0) && (scid(j) == ci));
                                     const double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
                                     const double wj = sw(j);
                                     const double dax = w ? (wj * sax(j) - axi) : 0.0;
@@ -1256,12 +1292,13 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
                         double sxa = 0.0, sya = 0.0, sza = 0.0, cx = 0.0, cy = 0.0, cz2 = 0.0;
                         const double xi = sx(i), yi = sy(i), zi = sz(i);
                         const double wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
-                        const int si = ssid(i), gi = sgrp(i);
+                        const int si = ssid(i), ci = scid(i), gi = sgrp(i);
                         for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
                             const int sc = near_idx(q);
                             double bx = 0.0, by = 0.0, bz = 0.0;
                             for (int j = cbeg(sc); j < cend(sc); j++) {
-                                const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) && !((si >= 0) && (ssid(j) == si));
+                                const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi)) &&
+                                               !((si >= 0) && (ssid(j) == si)) && !((ci >= 0) && (scid(j) == ci));
                                 const double dx = sx(j) - xi, dy = sy(j) - yi, dz = sz(j) - zi;
                                 const double wj = sw(j);
                                 const double dax = w ? (wj * sax(j) - axi) : 0.0;
@@ -1458,6 +1495,9 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
         const double q00 = f.Q[0][0], q01 = f.Q[0][1], q02 = f.Q[0][2];
         const double q10 = f.Q[1][0], q11 = f.Q[1][1], q12 = f.Q[1][2];
         const double q20 = f.Q[2][0], q21 = f.Q[2][1], q22 = f.Q[2][2];
+        const bool acc_ax = prm.accumulate_ax;
+        FmmParams prm_inner = prm;
+        prm_inner.accumulate_ax = false;
         std::function<void()> sync_m1;
         if (want_grad) {
             sync_m1 = [&]() {
@@ -1465,9 +1505,11 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
                     Kokkos::parallel_for("fmm_rot_bwd1_a", s_n, KOKKOS_LAMBDA(int k) {
                         const int i = s_i0 + k;
                         const double axr = pax(i), ayr = pay(i), azr = paz(i);
-                        oax(i) = q00 * axr + q10 * ayr + q20 * azr;
-                        oay(i) = q01 * axr + q11 * ayr + q21 * azr;
-                        oaz(i) = q02 * axr + q12 * ayr + q22 * azr;
+                        const double vx = q00 * axr + q10 * ayr + q20 * azr;
+                        const double vy = q01 * axr + q11 * ayr + q21 * azr;
+                        const double vz = q02 * axr + q12 * ayr + q22 * azr;
+                        if (acc_ax) { oax(i) += vx; oay(i) += vy; oaz(i) += vz; }
+                        else        { oax(i) = vx;  oay(i) = vy;  oaz(i) = vz; }
                     });
                     Kokkos::fence();
                 }
@@ -1478,7 +1520,7 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
                 }
             };
         }
-        fmm_run_impl(px, py, pz, m, sid, i0, n, s_i0, s_n, prm, want_grad, coeff_dt2, slow_count, f.box_scale, f.box_shift,
+        fmm_run_impl(px, py, pz, m, sid, i0, n, s_i0, s_n, prm_inner, want_grad, coeff_dt2, slow_count, f.box_scale, f.box_shift,
                      (want_grad && has_pre) ? S.eax : empty_v,
                      (want_grad && has_pre) ? S.eay : empty_v,
                      (want_grad && has_pre) ? S.eaz : empty_v,
@@ -1489,9 +1531,11 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
                 const int i = s_i0 + k;
                 if (!a_already_synced) {
                     const double axr = pax(i), ayr = pay(i), azr = paz(i);
-                    oax(i) = q00 * axr + q10 * ayr + q20 * azr;
-                    oay(i) = q01 * axr + q11 * ayr + q21 * azr;
-                    oaz(i) = q02 * axr + q12 * ayr + q22 * azr;
+                    const double vx = q00 * axr + q10 * ayr + q20 * azr;
+                    const double vy = q01 * axr + q11 * ayr + q21 * azr;
+                    const double vz = q02 * axr + q12 * ayr + q22 * azr;
+                    if (acc_ax) { oax(i) += vx; oay(i) += vy; oaz(i) += vz; }
+                    else        { oax(i) = vx;  oay(i) = vy;  oaz(i) = vz; }
                 }
                 if (want_grad) {
                     const double gxr = pgx(i), gyr = pgy(i), gzr = pgz(i);
@@ -1514,11 +1558,14 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
     }
     FmmStats agg{};
     const double invM = 1.0 / (double)M;
+    const bool acc_ax = prm.accumulate_ax;
+    FmmParams prm_inner = prm;
+    prm_inner.accumulate_ax = false;
     for (int r = 0; r < M; r++) {
         const RotatedFrame& f = frames[r];
         rot_fwd(f, x, y, z, px, py, pz);
         FmmStats st_r{};
-        fmm_run_impl(px, py, pz, m, sid, i0, n, s_i0, s_n, prm, false, 0.0, -1, f.box_scale, f.box_shift,
+        fmm_run_impl(px, py, pz, m, sid, i0, n, s_i0, s_n, prm_inner, false, 0.0, -1, f.box_scale, f.box_shift,
                      empty_v, empty_v, empty_v, pax, pay, paz, empty_v, empty_v, empty_v, &st_r);
         agg.n_cells = st_r.n_cells; agg.n_leaves = st_r.n_leaves;
         agg.n_m2l += st_r.n_m2l; agg.n_p2p_pairs += st_r.n_p2p_pairs;
@@ -1540,7 +1587,8 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
     if (s_n > 0) {
         Kokkos::parallel_for("fmm_plural_scatter_a", s_n, KOKKOS_LAMBDA(int k) {
             const int i = s_i0 + k;
-            oax(i) = aax(k); oay(i) = aay(k); oaz(i) = aaz(k);
+            if (acc_ax) { oax(i) += aax(k); oay(i) += aay(k); oaz(i) += aaz(k); }
+            else        { oax(i) = aax(k);  oay(i) = aay(k);  oaz(i) = aaz(k); }
         });
     }
 
@@ -1563,7 +1611,7 @@ static void fmm_dispatch(const Kokkos::View<double*>& x, const Kokkos::View<doub
             rot_fwd(f, x, y, z, px, py, pz);
             rot_fwd(f, src_ax, src_ay, src_az, eax, eay, eaz);
             FmmStats st_r{};
-            fmm_run_impl(px, py, pz, m, sid, i0, n, s_i0, s_n, prm, true, coeff_dt2, slow_count, f.box_scale, f.box_shift,
+            fmm_run_impl(px, py, pz, m, sid, i0, n, s_i0, s_n, prm_inner, true, coeff_dt2, slow_count, f.box_scale, f.box_shift,
                          eax, eay, eaz, pax, pay, paz, pgx, pgy, pgz, &st_r);
             agg.t_grad += st_r.t_grad;
             if (s_n > 0) {

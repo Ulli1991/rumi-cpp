@@ -88,6 +88,9 @@ void drift_field_only(Particles& p, int start, int count, double dt);
 // Advance subsystems whose members are all in [start, start+count) via LogH
 void advance_subsystems_in_range(Particles& p, int start, int count, double G, double dt);
 
+// Full-set force + timestep computation for startup and between-step diagnostics (uses FMM + PointTree when USE_FMM && N >= FMM_THRESHOLD)
+void compute_global_acceleration_and_timestep(Particles& p, double G, double soft2, double eta);
+
 // Distributed force + timestep computation for between-step updates
 // Each rank computes for its slice, then allgather accelerations and timesteps
 void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,

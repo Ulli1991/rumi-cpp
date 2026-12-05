@@ -27,6 +27,8 @@ struct FmmParams {
     int grid_rotations = 0;          // randomized domain rotations + octave box shifts (0 = fixed lab octree;
                                      // M >= 1 = average over M random Haar-SO(3) rotated, octave-scaled, shifted trees)
     uint64_t seed = 0x9e3779b97f4a7c15ULL;   // deterministic PRNG seed for grid_rotations >= 1
+    const int* cid = nullptr;        // optional HHS_CC component IDs per particle slot i: excludes cid[i] == cid[j] >= 0
+    bool accumulate_ax = false;      // when true, Pass 1 ADDS onto ax..az instead of overwriting (for cc_inter after S<->F)
 };
 
 struct FmmStats {

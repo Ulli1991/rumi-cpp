@@ -26,12 +26,50 @@
 // Then allgather both accelerations and timestep values
 // Uses tiled GPU kernel with shared memory for efficiency
 // =============================================================================
+namespace {
+void apply_va_timestep_clamp(Particles& p, int i0, int ni, double eta) {
+    if (ni <= 0) return;
+    double eta_va = eta;
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) eta_va = g_collisional.eta_va;
+#endif
+    if (!(eta_va > 0.0)) return;
+    const bool coll = p.collisional;
+    RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+    RawView pvx{p.vx.data()}, pvy{p.vy.data()}, pvz{p.vz.data()};
+    RawView pdt{p.dt_adapt.data()};
+    small_for("acc_dt_va_clamp", ni, KOKKOS_LAMBDA(int ii) {
+        const int i = i0 + ii;
+        const double a2 = pax(i) * pax(i) + pay(i) * pay(i) + paz(i) * paz(i);
+        const double v2 = pvx(i) * pvx(i) + pvy(i) * pvy(i) + pvz(i) * pvz(i);
+        if (coll) {
+            const double a_mag = Kokkos::sqrt(a2), v_mag = Kokkos::sqrt(v2);
+            if (a_mag > EPS && v_mag > EPS) pdt(i) = Kokkos::fmin(pdt(i), eta_va * v_mag / a_mag);
+        } else if (a2 > 0.0) {
+            pdt(i) = Kokkos::fmin(pdt(i), eta_va * Kokkos::sqrt((v2 + EPS) / a2));
+        }
+    });
+}
+}  // namespace
+
+void compute_global_acceleration_and_timestep(Particles& p, double G, double soft2, double eta) {
+    const int N = p.N;
+    if (N <= 0) return;
+    if (use_fmm && N >= fmm_threshold) {
+        if (compute_timestep_min_only(p, 0, N, G, soft2, eta)) {
+            fmm_self_acceleration_range(p, 0, N, G, soft2);
+            apply_va_timestep_clamp(p, 0, N, eta);
+            return;
+        }
+    }
+    compute_acceleration_and_timestep(p, G, soft2, eta);
+}
+
 void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
                                                  double G, double soft2, double eta) {
 #ifdef USE_MPI
     if (MPIComm::size() == 1) {
-        // Single rank: use optimized single-GPU version
-        compute_acceleration_and_timestep(dp.local, G, soft2, eta);
+        compute_global_acceleration_and_timestep(dp.local, G, soft2, eta);
         return;
     }
 
@@ -39,12 +77,19 @@ void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
     const int my_start = dp.my_start;
     const int my_count = dp.my_count;
 
+    if (use_fmm && N >= fmm_threshold) {
+        if (compute_timestep_min_only_distributed(dp, 0, N, G, soft2, eta)) {
+            fmm_self_acceleration_distributed(dp, 0, N, G, soft2);
+            apply_va_timestep_clamp(dp.local, 0, N, eta);
+            Kokkos::fence();
+            return;
+        }
+    }
+
     if (my_count == 0) {
         dp.allgather_dt_acc_subset(0, N);
         return;
     }
-
-
 
     n2_detail::SinkSetScope n2_set(N);
     acceleration_and_timestep_range(dp.local, my_start, my_count, 0, N, G, soft2, eta);
@@ -53,7 +98,7 @@ void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
     // Accelerations and time steps in one collective
     dp.allgather_dt_acc_subset(0, N);
 #else
-    compute_acceleration_and_timestep(dp.local, G, soft2, eta);
+    compute_global_acceleration_and_timestep(dp.local, G, soft2, eta);
 #endif
 }
 
@@ -417,6 +462,82 @@ void fmm_cross_gradient_from_snapshot_distributed(DistributedParticles& dp, int 
     }
 #endif
     dp.allgather_accelerations_subset(slow_start, tot);
+}
+
+void fmm_cc_inter_acceleration(Particles& p, int fast_start, int fast_count, const int* cid, double G, double soft2) {
+    if (fast_count <= 0) return;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cid = cid;
+    prm.accumulate_ax = true;
+    fmm_accelerations(p.x, p.y, p.z, p.mass, fmm_sid_view(p), fast_start, fast_count,
+                      prm, p.ax, p.ay, p.az);
+}
+
+void fmm_cc_inter_acceleration_distributed(DistributedParticles& dp, int fast_start, int fast_count, const int* cid,
+                                           double G, double soft2) {
+    if (fast_count <= 0) return;
+    Particles& p = dp.local;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cid = cid;
+    prm.accumulate_ax = true;
+    int slice_start = fast_start, slice_count = fast_count;
+    dp.get_force_slice(fast_start, fast_count, slice_start, slice_count);
+    fmm_accelerations(p.x, p.y, p.z, p.mass, fmm_sid_view(p), fast_start, fast_count,
+                      prm, p.ax, p.ay, p.az, nullptr, slice_start, slice_count);
+    Kokkos::fence();
+    if (use_nonblocking_mpi) {
+        dp.iallgather_accelerations_subset(fast_start, fast_count, 0);
+        dp.wait_and_unpack_accelerations(fast_start, fast_count, 0);
+    } else {
+        dp.allgather_accelerations_subset(fast_start, fast_count);
+    }
+}
+
+void fmm_cc_inter_gradient_from_snapshot(Particles& p, int fast_start, int fast_count, const int* cid,
+                                         const Kokkos::View<double*>& snap_ax, const Kokkos::View<double*>& snap_ay,
+                                         const Kokkos::View<double*>& snap_az, double G, double soft2, double dt) {
+    if (fast_count <= 0) return;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cid = cid;
+    // Pass 1 writes inter-component accelerations into scratch4..6 (leaving p.ax..az untouched), while Pass 2
+    // contracts the cid-excluded Jacobian against snap_ax..az into scratch1..3 (matching GradCidK).
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), fast_start, fast_count,
+                                   prm, dt * dt * GRAD_COEFF, p.scratch4, p.scratch5, p.scratch6,
+                                   p.scratch1, p.scratch2, p.scratch3, -1, nullptr,
+                                   snap_ax, snap_ay, snap_az);
+    RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+    RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+    small_for("fmm_cc_inter_snap_apply", fast_count, KOKKOS_LAMBDA(int ii) {
+        const int i = fast_start + ii;
+        pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+    });
+}
+
+void fmm_cc_inter_gradient_from_snapshot_distributed(DistributedParticles& dp, int fast_start, int fast_count,
+                                                     const int* cid, const Kokkos::View<double*>& snap_ax,
+                                                     const Kokkos::View<double*>& snap_ay,
+                                                     const Kokkos::View<double*>& snap_az,
+                                                     double G, double soft2, double dt) {
+    if (fast_count <= 0) return;
+    Particles& p = dp.local;
+    FmmParams prm = make_fmm_params(p, G, soft2);
+    prm.cid = cid;
+    int slice_start = fast_start, slice_count = fast_count;
+    dp.get_force_slice(fast_start, fast_count, slice_start, slice_count);
+    fmm_accelerations_and_gradient(p.x, p.y, p.z, p.mass, fmm_sid_view(p), fast_start, fast_count,
+                                   prm, dt * dt * GRAD_COEFF, p.scratch4, p.scratch5, p.scratch6,
+                                   p.scratch1, p.scratch2, p.scratch3, -1, nullptr,
+                                   snap_ax, snap_ay, snap_az, slice_start, slice_count);
+    if (slice_count > 0) {
+        RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+        RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+        small_for("fmm_cc_inter_snap_apply_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+            const int i = slice_start + ii;
+            pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+        });
+        Kokkos::fence();
+    }
+    dp.allgather_accelerations_subset(fast_start, fast_count);
 }
 
 void fsi_step(Particles& p, int start, int count,

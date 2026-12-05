@@ -901,7 +901,8 @@ int main(int argc, char** argv) {
                             fmm_order, fmm_theta, fmm_n_leaf, fmm_threshold,
                             (g_softening.spline && soft_pc > 0.0) ? "spline" : "none",
                             (integrator == "hhs" && fmm_hhs_mode > 0)
-                                ? (fmm_hhs_mode == 1 ? ", hhs_mode=depth0_slow" : ", hhs_mode=depth0_all")
+                                ? (fmm_hhs_mode == 1 ? ", hhs_mode=depth0_slow"
+                                                     : (fmm_hhs_mode == 2 ? ", hhs_mode=depth0_all" : ", hhs_mode=all_depths"))
                                 : "");
             }
 #ifdef ENABLE_COLLISIONAL
@@ -993,7 +994,7 @@ int main(int argc, char** argv) {
             if (use_distributed) {
                 compute_acceleration_and_timestep_distributed(dp, G, soft2, eta);
             } else {
-                compute_acceleration_and_timestep(work_p, G, soft2, eta);
+                compute_global_acceleration_and_timestep(work_p, G, soft2, eta);
             }
 
             auto t1 = std::chrono::high_resolution_clock::now();
@@ -1313,7 +1314,7 @@ int main(int argc, char** argv) {
             if (use_distributed) {
                 compute_acceleration_and_timestep_distributed(dp, G, soft2, eta);
             } else {
-                compute_acceleration_and_timestep(work_p, G, soft2, eta);
+                compute_global_acceleration_and_timestep(work_p, G, soft2, eta);
             }
             assign_levels(work_p, levels);
         };
@@ -1332,8 +1333,10 @@ int main(int argc, char** argv) {
             diag_save.n = -1;
         };
 
+        DiagnosticState last_print_diag{};
         auto print_progress = [&](double t_now, int step_now, const double* pe_known = nullptr) {
             auto diag = compute_diagnostics(work_p, G, soft2, pe_known);
+            last_print_diag = diag;
             double dE, dP, dL;
             compute_errors(diag, diag0, work_p, is_cluster, dE, dP, dL);
             if (my_rank == 0) {
@@ -1780,7 +1783,7 @@ int main(int argc, char** argv) {
             if (use_distributed) {
                 compute_acceleration_and_timestep_distributed(dp, G, soft2, eta);
             } else {
-                compute_acceleration_and_timestep(work_p, G, soft2, eta);
+                compute_global_acceleration_and_timestep(work_p, G, soft2, eta);
             }
             assign_levels(work_p, levels);
             work_p.partition_by_level();
@@ -1791,7 +1794,7 @@ int main(int argc, char** argv) {
         g_profiler.reset();
         g_subset_hist.reset();
 
-        auto diag_final = compute_diagnostics(work_p, G, soft2);
+        auto diag_final = last_print_diag;
 #ifdef ENABLE_COLLISIONAL
         g_gw_log.flush();
 #endif

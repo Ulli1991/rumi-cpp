@@ -97,6 +97,17 @@ void fmm_cross_gradient_from_snapshot_distributed(DistributedParticles& dp, int 
                                                   const Kokkos::View<double*>& snap_ay,
                                                   const Kokkos::View<double*>& snap_az,
                                                   double G, double soft2, double dt);
+void fmm_cc_inter_acceleration(Particles& p, int fast_start, int fast_count, const int* cid, double G, double soft2);
+void fmm_cc_inter_acceleration_distributed(DistributedParticles& dp, int fast_start, int fast_count, const int* cid,
+                                           double G, double soft2);
+void fmm_cc_inter_gradient_from_snapshot(Particles& p, int fast_start, int fast_count, const int* cid,
+                                         const Kokkos::View<double*>& snap_ax, const Kokkos::View<double*>& snap_ay,
+                                         const Kokkos::View<double*>& snap_az, double G, double soft2, double dt);
+void fmm_cc_inter_gradient_from_snapshot_distributed(DistributedParticles& dp, int fast_start, int fast_count,
+                                                     const int* cid, const Kokkos::View<double*>& snap_ax,
+                                                     const Kokkos::View<double*>& snap_ay,
+                                                     const Kokkos::View<double*>& snap_az,
+                                                     double G, double soft2, double dt);
 
 // =============================================================================
 // Host-resident subtrees (src/integrator/host_subtree.cpp)

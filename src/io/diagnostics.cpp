@@ -76,6 +76,36 @@ void pe_tiled_launch(const Exec& ex, const Particles& p, double G, double soft2,
     auto px = p.x; auto py = p.y; auto pz = p.z;
     auto pm = p.mass;
 
+    if constexpr (std::is_same_v<Exec, Kokkos::DefaultHostExecutionSpace>) {
+        // Host / OpenMP fast path: TILE_SIZE == 1 on host backends, so team_barrier() inside an inner j-loop
+        // serialized SIMD and added 2N barriers per row. Stream contiguous SoA pointers directly per row i,
+        // keeping Kokkos's deterministic static RangePolicy reduction over [0, i_count) for 0-ulp rank parity.
+        const double* __restrict__ xp = px.data();
+        const double* __restrict__ yp = py.data();
+        const double* __restrict__ zp = pz.data();
+        const double* __restrict__ mp = pm.data();
+        Kokkos::parallel_reduce("pe_host", Kokkos::RangePolicy<Exec>(ex, 0, i_count),
+            KOKKOS_LAMBDA(int ii, double& lPE) {
+                const int i = i_start + ii;
+                const double xi = xp[i], yi = yp[i], zi = zp[i], gmi = -G * mp[i];
+                double row_sum = 0.0;
+                if constexpr (SPLINE) {
+                    for (int j = i + 1; j < N; j++) {
+                        const double dx = xp[j] - xi, dy = yp[j] - yi, dz = zp[j] - zi;
+                        row_sum += mp[j] * soft.spline_w(dx * dx + dy * dy + dz * dz);
+                    }
+                } else {
+                    #pragma omp simd reduction(+:row_sum)
+                    for (int j = i + 1; j < N; j++) {
+                        const double dx = xp[j] - xi, dy = yp[j] - yi, dz = zp[j] - zi;
+                        row_sum += mp[j] / std::sqrt(dx * dx + dy * dy + dz * dz + soft2);
+                    }
+                }
+                lPE += gmi * row_sum;
+            }, result);
+        return;
+    }
+
     using team_policy = Kokkos::TeamPolicy<Exec>;
     using member_type = typename team_policy::member_type;
     using scratch_space = typename Exec::scratch_memory_space;
@@ -258,33 +288,31 @@ DiagnosticState compute_diagnostics(const Particles& p, double G, double soft2, 
     auto pvx = p.vx; auto pvy = p.vy; auto pvz = p.vz;
     auto pm = p.mass;
 
-    // Kinetic energy + momentum + angular momentum (O(N), fast)
-    double KE = 0, Px = 0, Py = 0, Pz = 0, Lx = 0, Ly = 0, Lz = 0;
-    Kokkos::parallel_reduce("diag_ke", N,
-        KOKKOS_LAMBDA(int i, double& lKE) {
-            double v2 = pvx(i)*pvx(i) + pvy(i)*pvy(i) + pvz(i)*pvz(i);
-            lKE += 0.5 * pm(i) * v2;
-        }, KE);
-
-    Kokkos::parallel_reduce("diag_px", N,
-        KOKKOS_LAMBDA(int i, double& lPx) { lPx += pm(i) * pvx(i); }, Px);
-    Kokkos::parallel_reduce("diag_py", N,
-        KOKKOS_LAMBDA(int i, double& lPy) { lPy += pm(i) * pvy(i); }, Py);
-    Kokkos::parallel_reduce("diag_pz", N,
-        KOKKOS_LAMBDA(int i, double& lPz) { lPz += pm(i) * pvz(i); }, Pz);
-
-    Kokkos::parallel_reduce("diag_lx", N,
-        KOKKOS_LAMBDA(int i, double& lLx) {
-            lLx += pm(i) * (py(i)*pvz(i) - pz(i)*pvy(i));
-        }, Lx);
-    Kokkos::parallel_reduce("diag_ly", N,
-        KOKKOS_LAMBDA(int i, double& lLy) {
-            lLy += pm(i) * (pz(i)*pvx(i) - px(i)*pvz(i));
-        }, Ly);
-    Kokkos::parallel_reduce("diag_lz", N,
-        KOKKOS_LAMBDA(int i, double& lLz) {
-            lLz += pm(i) * (px(i)*pvy(i) - py(i)*pvx(i));
-        }, Lz);
+    // Kinetic energy + momentum + angular momentum (fused single O(N) pass instead of 7 separate sweeps)
+    struct KPLSum {
+        double ke = 0, px = 0, py = 0, pz = 0, lx = 0, ly = 0, lz = 0;
+        KOKKOS_INLINE_FUNCTION KPLSum& operator+=(const KPLSum& o) {
+            ke += o.ke; px += o.px; py += o.py; pz += o.pz;
+            lx += o.lx; ly += o.ly; lz += o.lz;
+            return *this;
+        }
+    };
+    KPLSum kpl{};
+    Kokkos::parallel_reduce("diag_kpl", N,
+        KOKKOS_LAMBDA(int i, KPLSum& s) {
+            const double m = pm(i);
+            const double x = px(i), y = py(i), z = pz(i);
+            const double vx = pvx(i), vy = pvy(i), vz = pvz(i);
+            s.ke += 0.5 * m * (vx * vx + vy * vy + vz * vz);
+            s.px += m * vx;
+            s.py += m * vy;
+            s.pz += m * vz;
+            s.lx += m * (y * vz - z * vy);
+            s.ly += m * (z * vx - x * vz);
+            s.lz += m * (x * vy - y * vx);
+        }, kpl);
+    const double KE = kpl.ke, Px = kpl.px, Py = kpl.py, Pz = kpl.pz;
+    const double Lx = kpl.lx, Ly = kpl.ly, Lz = kpl.lz;
 
     // Potential energy: tiled GPU kernel + MPI-distributed
     double PE = pe_known ? *pe_known : compute_potential_energy_distributed(p, G, soft2);
@@ -328,9 +356,9 @@ void compute_errors(const DiagnosticState& cur, const DiagnosticState& ini,
     // For systems initialized in the COM frame (binary/triple tests), P0 ≈ 0
     // and |dP/P0| is meaningless. Use |dP|/M (absolute drift per unit mass) instead.
     {
-        auto h_mass = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.mass);
-        double M_total = 0;
-        for (int i = 0; i < p.N; i++) M_total += h_mass(i);
+        double M_total = 0.0;
+        auto pm = p.mass;
+        Kokkos::parallel_reduce("diag_mtot", p.N, KOKKOS_LAMBDA(int i, double& s) { s += pm(i); }, M_total);
         double dpx = cur.Px - ini.Px, dpy = cur.Py - ini.Py, dpz = cur.Pz - ini.Pz;
 #ifdef ENABLE_COLLISIONAL
         if (g_collisional.enabled) {

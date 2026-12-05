@@ -1710,6 +1710,27 @@ def fmm_hhs_collisional(exe, label, cfg):
     ok &= check(f"{label} Mode B p=10 max|dP|/M [km/s]", max(r[1] for r in diag_b), 1e-13)
     dx_b = math.sqrt(sum((a[2 + k] - b[2 + k]) ** 2 for a, b in zip(rows_b, ref_rows) for k in range(3)) / len(ref_rows))
     ok &= check(f"{label} Mode B p=10 rms |x_fmm - x_n2|", dx_b, 5e-8)
+    # Mode C (`all_depths` + `HHS_CC` + `ETA_JERK=0` PointTree+FMM startup/print): FMM at depth >= 0 on slow bulk, S<->F cross, and cid-aware HHS_CC
+    os.environ["NBODY_ELEDGER"] = "1"
+    out_c, rows_c = run_output(exe, dict(cfg, ETA_JERK="0", TREE_DT_MIN_N="2", USE_FMM="true", FMM_HHS_MODE="all_depths",
+                                         HHS_CC="true", HHS_CC_MIN="4", FMM_THRESHOLD="8", FMM_N_LEAF="16",
+                                         FMM_THETA="0.4", FMM_ORDER="10", FMM_MIN_FAR_SEP_PC="0.2"), dump=True)
+    del os.environ["NBODY_ELEDGER"]
+    out_ref_c, ref_c = run_output(exe, dict(cfg, ETA_JERK="0", TREE_DT_MIN_N="2", HHS_CC="true", HHS_CC_MIN="4", USE_FMM="false"), dump=True)
+    ok &= check(f"{label} Mode C hybrid FMM banner", out_c.count("hhs_mode=all_depths"), 1, lower=True)
+    ok &= check(f"{label} Mode C ELEDGER fmm_d0 row", out_c.count("ELEDGER fmm_d0"), 1, lower=True)
+    m_l0 = re.search(r"^\s*L0\s+\S+\s+(\d+)\s*$", out_c, re.M)
+    ok &= check(f"{label} Mode C step-0 L0 populated", int(m_l0.group(1)) if m_l0 else 0, 100, lower=True)
+    m_tdt_c = re.search(r"TREE_DT: dt calls=(\d+)", out_c)
+    m_tdt_r = re.search(r"TREE_DT: dt calls=(\d+)", out_ref_c)
+    tdt_diff = (int(m_tdt_c.group(1)) if m_tdt_c else 0) - (int(m_tdt_r.group(1)) if m_tdt_r else 0)
+    ok &= check(f"{label} Mode C startup+diag PointTree+FMM calls", tdt_diff, 3, lower=True)
+    diag_c = diagnostics(out_c)
+    ok &= check(f"{label} Mode C p=10 max|dE/E|", max(r[0] for r in diag_c), max(3.0 * de_ref, 5e-9))
+    ok &= check(f"{label} Mode C p=10 max|dP|/M [km/s]", max(r[1] for r in diag_c), 1e-13)
+    dx_c = math.sqrt(sum((a[2 + k] - b[2 + k]) ** 2 for a, b in zip(rows_c, ref_c) for k in range(3)) / len(ref_c))
+    print(f"   Hybrid FMM Mode C (all_depths + HHS_CC) p=10: rms |x_fmm - x_n2| = {dx_c:.3e}  max|dE/E| = {max(r[0] for r in diag_c):.3e}")
+    ok &= check(f"{label} Mode C p=10 rms |x_fmm - x_n2|", dx_c, 1e-7)
     return ok
 
 
@@ -3019,6 +3040,15 @@ CASES = {
                                                                   USE_FMM="true", FMM_HHS_MODE="depth0_all",
                                                                   FMM_THRESHOLD="16", FMM_N_LEAF="16", FMM_THETA="0.4",
                                                                   FMM_ORDER="8", FMM_MIN_FAR_SEP_PC="0.2")),
+    "rankcount_fmm_hhs_all_depths": lambda exe: rank_count_identical(exe, "hybrid FMM Mode C (all_depths + HHS_CC), split sets",
+                                                                    dict(BINARIES, PLUMMER_N="512", PLUMMER_M_TOTAL="300",
+                                                                         PLUMMER_R_HALF="1.0", BINARY_FRAC="0.2", PN_ORDER="31",
+                                                                         TOTAL_TIME_MYR="2e-3", DT_MAX_MYR="1e-3",
+                                                                         SERIAL_N2_GPU="16", TREE_DT_MIN_N="2",
+                                                                         HHS_CC="true", HHS_CC_MIN="4",
+                                                                         USE_FMM="true", FMM_HHS_MODE="all_depths",
+                                                                         FMM_THRESHOLD="8", FMM_N_LEAF="16", FMM_THETA="0.4",
+                                                                         FMM_ORDER="8", FMM_MIN_FAR_SEP_PC="0.2")),
     "rankcount_hhs_cc": lambda exe: rank_count_identical(exe, "distributed HHS_CC, split sets",
                                                         dict(BINARIES, PLUMMER_N="512", PLUMMER_M_TOTAL="300",
                                                              PLUMMER_R_HALF="1.0", BINARY_FRAC="0.2",
