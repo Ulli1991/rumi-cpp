@@ -1013,8 +1013,7 @@ int hhs_fsi_recursive_impl(
     const int cc_fast_cap = hhs_cc_max >= 0 ? hhs_cc_max : std::max(serial_n2_gpu, 65536);
     if (cc_set && !tree_eligible && fast_count >= 2 && fast_count <= cc_fast_cap) {
         g_profiler.start();
-        std::vector<int> comps = cc_components(p, fast_start, fast_count, pivot_dt, G, soft2, eta,
-                                               host_exec() ? 0 : hhs_cc_min);
+        std::vector<int> comps = cc_components(p, fast_start, fast_count, pivot_dt, G, soft2, eta, hhs_cc_min);
         g_profiler.stop(StepProfiler::PARTITION);
         if (!host_exec() && depth < HHSCounters::MAX_DEPTH) {
             g_hhs_counters.cc_calls[depth]++;
@@ -1527,8 +1526,13 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
     }
     if (tot_sub <= 0) return 0;
 
-    std::vector<DomSubPod> all_pod(my_rank == 0 ? tot_sub : 0);
-    if (my_rank == 0) {
+    const bool dist_subset = (R > 1) && (serial_n2_gpu == 0 || tot_sub > serial_n2_gpu);
+
+    std::vector<DomSubPod> all_pod((dist_subset || my_rank == 0) ? tot_sub : 0);
+    if (dist_subset) {
+        MPI_CHECK(MPI_Allgatherv(send_pod.data(), byte_cnts[my_rank], MPI_BYTE,
+                                 all_pod.data(), byte_cnts.data(), byte_disp.data(), MPI_BYTE, MPIComm::comm()));
+    } else if (my_rank == 0) {
         if (count_loc > 0) std::memcpy(all_pod.data(), send_pod.data(), (size_t)count_loc * sizeof(DomSubPod));
         std::vector<MPI_Request> g_reqs;
         for (int r = 1; r < R; r++) {
@@ -1543,62 +1547,75 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
         MPI_CHECK(MPI_Send(send_pod.data(), count_loc * (int)sizeof(DomSubPod), MPI_BYTE, 0, 610, MPIComm::comm()));
     }
 
-    std::vector<std::vector<DomSubPod>> ret_by_rank(R);
-    if (my_rank == 0) {
-        Particles p_sub;
+    auto populate_p_sub = [&](Particles& p_sub) {
         p_sub.allocate(tot_sub, coll);
         p_sub.N = tot_sub;
-        {
-            auto hx = Kokkos::create_mirror_view(p_sub.x), hy = Kokkos::create_mirror_view(p_sub.y), hz = Kokkos::create_mirror_view(p_sub.z);
-            auto hix = Kokkos::create_mirror_view(p_sub.ix), hiy = Kokkos::create_mirror_view(p_sub.iy), hiz = Kokkos::create_mirror_view(p_sub.iz);
-            auto hvx = Kokkos::create_mirror_view(p_sub.vx), hvy = Kokkos::create_mirror_view(p_sub.vy), hvz = Kokkos::create_mirror_view(p_sub.vz);
-            auto hcvx = Kokkos::create_mirror_view(p_sub.cvx), hcvy = Kokkos::create_mirror_view(p_sub.cvy), hcvz = Kokkos::create_mirror_view(p_sub.cvz);
-            auto hax = Kokkos::create_mirror_view(p_sub.ax), hay = Kokkos::create_mirror_view(p_sub.ay), haz = Kokkos::create_mirror_view(p_sub.az);
-            auto hm = Kokkos::create_mirror_view(p_sub.mass), hdt = Kokkos::create_mirror_view(p_sub.dt_adapt);
-            auto hlev = Kokkos::create_mirror_view(p_sub.level), horig = Kokkos::create_mirror_view(p_sub.orig_index);
-            // Encode original owner_rank inside level's high bits? Better: map permanent particle_id (or orig_index) -> owner_rank!
+        auto hx = Kokkos::create_mirror_view(p_sub.x), hy = Kokkos::create_mirror_view(p_sub.y), hz = Kokkos::create_mirror_view(p_sub.z);
+        auto hix = Kokkos::create_mirror_view(p_sub.ix), hiy = Kokkos::create_mirror_view(p_sub.iy), hiz = Kokkos::create_mirror_view(p_sub.iz);
+        auto hvx = Kokkos::create_mirror_view(p_sub.vx), hvy = Kokkos::create_mirror_view(p_sub.vy), hvz = Kokkos::create_mirror_view(p_sub.vz);
+        auto hcvx = Kokkos::create_mirror_view(p_sub.cvx), hcvy = Kokkos::create_mirror_view(p_sub.cvy), hcvz = Kokkos::create_mirror_view(p_sub.cvz);
+        auto hax = Kokkos::create_mirror_view(p_sub.ax), hay = Kokkos::create_mirror_view(p_sub.ay), haz = Kokkos::create_mirror_view(p_sub.az);
+        auto hm = Kokkos::create_mirror_view(p_sub.mass), hdt = Kokkos::create_mirror_view(p_sub.dt_adapt);
+        auto hlev = Kokkos::create_mirror_view(p_sub.level), horig = Kokkos::create_mirror_view(p_sub.orig_index);
+        for (int i = 0; i < tot_sub; i++) {
+            const auto& q = all_pod[i];
+            hx(i) = q.x; hy(i) = q.y; hz(i) = q.z;
+            hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz;
+            hvx(i) = q.vx; hvy(i) = q.vy; hvz(i) = q.vz;
+            hcvx(i) = q.cvx; hcvy(i) = q.cvy; hcvz(i) = q.cvz;
+            hax(i) = q.ax; hay(i) = q.ay; haz(i) = q.az;
+            hm(i) = q.mass; hdt(i) = q.dt_adapt;
+            hlev(i) = q.level; horig(i) = q.orig_index;
+        }
+        Kokkos::deep_copy(p_sub.x, hx); Kokkos::deep_copy(p_sub.y, hy); Kokkos::deep_copy(p_sub.z, hz);
+        Kokkos::deep_copy(p_sub.ix, hix); Kokkos::deep_copy(p_sub.iy, hiy); Kokkos::deep_copy(p_sub.iz, hiz);
+        Kokkos::deep_copy(p_sub.vx, hvx); Kokkos::deep_copy(p_sub.vy, hvy); Kokkos::deep_copy(p_sub.vz, hvz);
+        Kokkos::deep_copy(p_sub.cvx, hcvx); Kokkos::deep_copy(p_sub.cvy, hcvy); Kokkos::deep_copy(p_sub.cvz, hcvz);
+        Kokkos::deep_copy(p_sub.ax, hax); Kokkos::deep_copy(p_sub.ay, hay); Kokkos::deep_copy(p_sub.az, haz);
+        Kokkos::deep_copy(p_sub.mass, hm); Kokkos::deep_copy(p_sub.dt_adapt, hdt);
+        Kokkos::deep_copy(p_sub.level, hlev); Kokkos::deep_copy(p_sub.orig_index, horig);
+#ifdef ENABLE_COLLISIONAL
+        if (coll) {
+            auto hpid = Kokkos::create_mirror_view(p_sub.particle_id), hsid = Kokkos::create_mirror_view(p_sub.subsystem_id), hkw = Kokkos::create_mirror_view(p_sub.stellar_type);
+            auto hmz = Kokkos::create_mirror_view(p_sub.m_zams), hage = Kokkos::create_mirror_view(p_sub.stellar_age), hrad = Kokkos::create_mirror_view(p_sub.stellar_radius);
+            auto hlum = Kokkos::create_mirror_view(p_sub.luminosity), hcore = Kokkos::create_mirror_view(p_sub.core_mass);
+            auto hsm = Kokkos::create_mirror_view(p_sub.spin_mag), hdt0 = Kokkos::create_mirror_view(p_sub.dt_level0), hgm = Kokkos::create_mirror_view(p_sub.grad_mag);
+            auto hsp = Kokkos::create_mirror_view(p_sub.spin_vec);
             for (int i = 0; i < tot_sub; i++) {
                 const auto& q = all_pod[i];
-                hx(i) = q.x; hy(i) = q.y; hz(i) = q.z;
-                hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz;
-                hvx(i) = q.vx; hvy(i) = q.vy; hvz(i) = q.vz;
-                hcvx(i) = q.cvx; hcvy(i) = q.cvy; hcvz(i) = q.cvz;
-                hax(i) = q.ax; hay(i) = q.ay; haz(i) = q.az;
-                hm(i) = q.mass; hdt(i) = q.dt_adapt;
-                hlev(i) = q.level; horig(i) = q.orig_index;
+                hpid(i) = q.particle_id; hsid(i) = -1; hkw(i) = q.stellar_type;
+                hmz(i) = q.m_zams; hage(i) = q.stellar_age; hrad(i) = q.stellar_radius;
+                hlum(i) = q.luminosity; hcore(i) = q.core_mass;
+                hsp(i, 0) = q.spin[0]; hsp(i, 1) = q.spin[1]; hsp(i, 2) = q.spin[2];
+                hsm(i) = q.spin_mag; hdt0(i) = q.dt_level0; hgm(i) = q.grad_mag;
             }
-            Kokkos::deep_copy(p_sub.x, hx); Kokkos::deep_copy(p_sub.y, hy); Kokkos::deep_copy(p_sub.z, hz);
-            Kokkos::deep_copy(p_sub.ix, hix); Kokkos::deep_copy(p_sub.iy, hiy); Kokkos::deep_copy(p_sub.iz, hiz);
-            Kokkos::deep_copy(p_sub.vx, hvx); Kokkos::deep_copy(p_sub.vy, hvy); Kokkos::deep_copy(p_sub.vz, hvz);
-            Kokkos::deep_copy(p_sub.cvx, hcvx); Kokkos::deep_copy(p_sub.cvy, hcvy); Kokkos::deep_copy(p_sub.cvz, hcvz);
-            Kokkos::deep_copy(p_sub.ax, hax); Kokkos::deep_copy(p_sub.ay, hay); Kokkos::deep_copy(p_sub.az, haz);
-            Kokkos::deep_copy(p_sub.mass, hm); Kokkos::deep_copy(p_sub.dt_adapt, hdt);
-            Kokkos::deep_copy(p_sub.level, hlev); Kokkos::deep_copy(p_sub.orig_index, horig);
-#ifdef ENABLE_COLLISIONAL
-            if (coll) {
-                auto hpid = Kokkos::create_mirror_view(p_sub.particle_id), hsid = Kokkos::create_mirror_view(p_sub.subsystem_id), hkw = Kokkos::create_mirror_view(p_sub.stellar_type);
-                auto hmz = Kokkos::create_mirror_view(p_sub.m_zams), hage = Kokkos::create_mirror_view(p_sub.stellar_age), hrad = Kokkos::create_mirror_view(p_sub.stellar_radius);
-                auto hlum = Kokkos::create_mirror_view(p_sub.luminosity), hcore = Kokkos::create_mirror_view(p_sub.core_mass);
-                auto hsm = Kokkos::create_mirror_view(p_sub.spin_mag), hdt0 = Kokkos::create_mirror_view(p_sub.dt_level0), hgm = Kokkos::create_mirror_view(p_sub.grad_mag);
-                auto hsp = Kokkos::create_mirror_view(p_sub.spin_vec);
-                for (int i = 0; i < tot_sub; i++) {
-                    const auto& q = all_pod[i];
-                    hpid(i) = q.particle_id; hsid(i) = -1; hkw(i) = q.stellar_type;
-                    hmz(i) = q.m_zams; hage(i) = q.stellar_age; hrad(i) = q.stellar_radius;
-                    hlum(i) = q.luminosity; hcore(i) = q.core_mass;
-                    hsp(i, 0) = q.spin[0]; hsp(i, 1) = q.spin[1]; hsp(i, 2) = q.spin[2];
-                    hsm(i) = q.spin_mag; hdt0(i) = q.dt_level0; hgm(i) = q.grad_mag;
-                }
-                Kokkos::deep_copy(p_sub.particle_id, hpid); Kokkos::deep_copy(p_sub.subsystem_id, hsid); Kokkos::deep_copy(p_sub.stellar_type, hkw);
-                Kokkos::deep_copy(p_sub.m_zams, hmz); Kokkos::deep_copy(p_sub.stellar_age, hage); Kokkos::deep_copy(p_sub.stellar_radius, hrad);
-                Kokkos::deep_copy(p_sub.luminosity, hlum); Kokkos::deep_copy(p_sub.core_mass, hcore);
-                Kokkos::deep_copy(p_sub.spin_vec, hsp); Kokkos::deep_copy(p_sub.spin_mag, hsm);
-                Kokkos::deep_copy(p_sub.dt_level0, hdt0); Kokkos::deep_copy(p_sub.grad_mag, hgm);
-            }
-#endif
-            p_sub.pack_pos_range(0, tot_sub);
-            p_sub.pack_vel_range(0, tot_sub);
+            Kokkos::deep_copy(p_sub.particle_id, hpid); Kokkos::deep_copy(p_sub.subsystem_id, hsid); Kokkos::deep_copy(p_sub.stellar_type, hkw);
+            Kokkos::deep_copy(p_sub.m_zams, hmz); Kokkos::deep_copy(p_sub.stellar_age, hage); Kokkos::deep_copy(p_sub.stellar_radius, hrad);
+            Kokkos::deep_copy(p_sub.luminosity, hlum); Kokkos::deep_copy(p_sub.core_mass, hcore);
+            Kokkos::deep_copy(p_sub.spin_vec, hsp); Kokkos::deep_copy(p_sub.spin_mag, hsm);
+            Kokkos::deep_copy(p_sub.dt_level0, hdt0); Kokkos::deep_copy(p_sub.grad_mag, hgm);
         }
+#endif
+        p_sub.pack_pos_range(0, tot_sub);
+        p_sub.pack_vel_range(0, tot_sub);
+    };
+
+    std::vector<DomSubPod> my_ret;
+    int new_count_loc = 0;
+
+    if (dist_subset) {
+        // Large fast subset (`tot_sub > serial_n2_gpu`, e.g. `depth0_slow` depth>=1 at N=1M): run replicated
+        // multi-GPU `DistributedParticles` across all R ranks/APUs in parallel instead of serializing onto Rank 0!
+        DistributedParticles dp_sub;
+        populate_p_sub(dp_sub.local);
+        dp_sub.sync_count();
+        const int max_per_rank = (tot_sub + R - 1) / R;
+        dp_sub.mpi_acc_send_buf = Kokkos::View<double*>("sub_mpi_acc_send", 3 * max_per_rank);
+        dp_sub.mpi_acc_recv_buf = Kokkos::View<double*>("sub_mpi_acc_recv", 3 * tot_sub);
+        dp_sub.mpi_counts.resize(R);
+        dp_sub.mpi_displs.resize(R);
+        dp_sub.host_send_dt.resize(max_per_rank + 1);
+        dp_sub.host_recv_dt.resize(tot_sub);
 
         std::unordered_map<int, int> uid_to_owner;
         uid_to_owner.reserve(tot_sub * 2);
@@ -1608,100 +1625,198 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
         }
 
 #ifdef ENABLE_COLLISIONAL
-        std::vector<Subsystem> saved_r0_subs;
+        std::vector<Subsystem> saved_loc_subs;
+        EnergyBookkeeping saved_books;
         if (coll) {
-            saved_r0_subs = g_subsystem_mgr.active;
+            saved_loc_subs = g_subsystem_mgr.active;
+            saved_books = g_energy_books;
             StellarPropsCache::get().invalidate();
             g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, tot_sub));
-            g_subsystem_mgr.rebuild_pid_to_idx(p_sub);
+            g_subsystem_mgr.rebuild_pid_to_idx(dp_sub.local);
         }
 #endif
-        // Run exact single-rank HHS recursion on `p_sub` (`dt_valid = false` recomputes fresh subsystems + exact dt on `p_sub`!)
-        const int n_rem_sub = hhs_fsi_recursive(p_sub, nullptr, 0, tot_sub, pivot_dt, G, soft2, dt_min, eta, false, false, depth);
+        struct ScopedReplMode {
+            bool prev;
+            ScopedReplMode() : prev(MPIComm::domain_local_mode()) { MPIComm::set_domain_local_mode(false); }
+            ~ScopedReplMode() { MPIComm::set_domain_local_mode(prev); }
+        } repl_mode_guard_;
+
+        const int n_rem_sub = hhs_fsi_recursive(dp_sub.local, &dp_sub, 0, tot_sub, pivot_dt, G, soft2, dt_min, eta, false, false, depth);
         int n_after = tot_sub - n_rem_sub;
 #ifdef ENABLE_COLLISIONAL
-        if (coll && range_has_ghost(p_sub, 0, n_after)) {
-            const int kg = compact_zero_mass_range(p_sub, 0, n_after);
+        if (coll && range_has_ghost(dp_sub.local, 0, n_after)) {
+            const int kg = compact_zero_mass_range(dp_sub.local, 0, n_after);
+            dp_sub.sync_count();
             n_after -= kg;
         }
         if (coll) {
+            // Replicated `dp_sub` booked identical energy/P/L deltas on all R ranks; keep the delta on Rank 0 only
+            // because `DOMAIN_DECOMP` diagnostics sum `g_energy_books` across all ranks (`MPI_Allreduce(MPI_SUM)`).
+            if (my_rank != 0) g_energy_books = saved_books;
             StellarPropsCache::get().invalidate();
-            g_subsystem_mgr.restore_active(saved_r0_subs);
+            g_subsystem_mgr.restore_active(saved_loc_subs);
         }
 #endif
-        // Unpack `p_sub[0..n_after)` back into `ret_by_rank[owner]`, keeping any newly bound pair co-located on one owner!
-        {
-            auto sub = [&](auto v) {
-                return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(0, n_after)));
-            };
-            auto hx = sub(p_sub.x), hy = sub(p_sub.y), hz = sub(p_sub.z);
-            auto hix = sub(p_sub.ix), hiy = sub(p_sub.iy), hiz = sub(p_sub.iz);
-            auto hvx = sub(p_sub.vx), hvy = sub(p_sub.vy), hvz = sub(p_sub.vz);
-            auto hcvx = sub(p_sub.cvx), hcvy = sub(p_sub.cvy), hcvz = sub(p_sub.cvz);
-            auto hax = sub(p_sub.ax), hay = sub(p_sub.ay), haz = sub(p_sub.az);
-            auto hm = sub(p_sub.mass), hdt = sub(p_sub.dt_adapt);
-            auto hlev = sub(p_sub.level), horig = sub(p_sub.orig_index);
+        Particles& p_sub = dp_sub.local;
+        auto sub = [&](auto v) {
+            return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(0, n_after)));
+        };
+        auto hx = sub(p_sub.x), hy = sub(p_sub.y), hz = sub(p_sub.z);
+        auto hix = sub(p_sub.ix), hiy = sub(p_sub.iy), hiz = sub(p_sub.iz);
+        auto hvx = sub(p_sub.vx), hvy = sub(p_sub.vy), hvz = sub(p_sub.vz);
+        auto hcvx = sub(p_sub.cvx), hcvy = sub(p_sub.cvy), hcvz = sub(p_sub.cvz);
+        auto hax = sub(p_sub.ax), hay = sub(p_sub.ay), haz = sub(p_sub.az);
+        auto hm = sub(p_sub.mass), hdt = sub(p_sub.dt_adapt);
+        auto hlev = sub(p_sub.level), horig = sub(p_sub.orig_index);
 #ifdef ENABLE_COLLISIONAL
-            Kokkos::View<int*, Kokkos::HostSpace> hpid, hsid, hkw;
-            Kokkos::View<double*, Kokkos::HostSpace> hmz, hage, hrad, hlum, hcore, hsm, hdt0, hgm;
-            Kokkos::View<double*[3], Kokkos::LayoutRight, Kokkos::HostSpace> hsp;
+        Kokkos::View<int*, Kokkos::HostSpace> hpid, hsid, hkw;
+        Kokkos::View<double*, Kokkos::HostSpace> hmz, hage, hrad, hlum, hcore, hsm, hdt0, hgm;
+        Kokkos::View<double*[3], Kokkos::LayoutRight, Kokkos::HostSpace> hsp;
+        if (coll) {
+            hpid = sub(p_sub.particle_id); hsid = sub(p_sub.subsystem_id); hkw = sub(p_sub.stellar_type);
+            hmz = sub(p_sub.m_zams); hage = sub(p_sub.stellar_age); hrad = sub(p_sub.stellar_radius);
+            hlum = sub(p_sub.luminosity); hcore = sub(p_sub.core_mass);
+            hsm = sub(p_sub.spin_mag); hdt0 = sub(p_sub.dt_level0); hgm = sub(p_sub.grad_mag);
+            hsp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(p_sub.spin_vec, Kokkos::make_pair(0, n_after), Kokkos::ALL));
+        }
+#endif
+        for (int i = 0; i < n_after; i++) {
+            const int uid = coll ? hpid(i) : horig(i);
+            auto it = uid_to_owner.find(uid);
+            const int dst_r = (it != uid_to_owner.end()) ? it->second : 0;
+            if (dst_r != my_rank) continue;
+            DomSubPod q{};
+            q.x = hx(i); q.y = hy(i); q.z = hz(i);
+            q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
+            q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
+            q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
+            q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
+            q.mass = hm(i); q.dt_adapt = hdt(i);
+            q.level = hlev(i); q.orig_index = horig(i);
+#ifdef ENABLE_COLLISIONAL
             if (coll) {
-                hpid = sub(p_sub.particle_id); hsid = sub(p_sub.subsystem_id); hkw = sub(p_sub.stellar_type);
-                hmz = sub(p_sub.m_zams); hage = sub(p_sub.stellar_age); hrad = sub(p_sub.stellar_radius);
-                hlum = sub(p_sub.luminosity); hcore = sub(p_sub.core_mass);
-                hsm = sub(p_sub.spin_mag); hdt0 = sub(p_sub.dt_level0); hgm = sub(p_sub.grad_mag);
-                hsp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(p_sub.spin_vec, Kokkos::make_pair(0, n_after), Kokkos::ALL));
+                q.particle_id = hpid(i); q.subsystem_id = hsid(i); q.stellar_type = hkw(i);
+                q.m_zams = hmz(i); q.stellar_age = hage(i); q.stellar_radius = hrad(i);
+                q.luminosity = hlum(i); q.core_mass = hcore(i);
+                q.spin[0] = hsp(i, 0); q.spin[1] = hsp(i, 1); q.spin[2] = hsp(i, 2);
+                q.spin_mag = hsm(i); q.dt_level0 = hdt0(i); q.grad_mag = hgm(i);
             }
 #endif
-            for (int i = 0; i < n_after; i++) {
-                DomSubPod q{};
-                q.x = hx(i); q.y = hy(i); q.z = hz(i);
-                q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
-                q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
-                q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
-                q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
-                q.mass = hm(i); q.dt_adapt = hdt(i);
-                q.level = hlev(i); q.orig_index = horig(i);
+            q.owner_rank = dst_r;
+            my_ret.push_back(q);
+        }
+        new_count_loc = (int)my_ret.size();
+        dp_sub.free_shm_gather();
+        dp_sub.local.deallocate();
+    } else {
+        std::vector<std::vector<DomSubPod>> ret_by_rank(R);
+        if (my_rank == 0) {
+            Particles p_sub;
+            populate_p_sub(p_sub);
+
+            std::unordered_map<int, int> uid_to_owner;
+            uid_to_owner.reserve(tot_sub * 2);
+            for (const auto& q : all_pod) {
+                const int uid = coll ? q.particle_id : q.orig_index;
+                uid_to_owner[uid] = q.owner_rank;
+            }
+
 #ifdef ENABLE_COLLISIONAL
+            std::vector<Subsystem> saved_r0_subs;
+            if (coll) {
+                saved_r0_subs = g_subsystem_mgr.active;
+                StellarPropsCache::get().invalidate();
+                g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, tot_sub));
+                g_subsystem_mgr.rebuild_pid_to_idx(p_sub);
+            }
+#endif
+            // Run exact single-rank HHS recursion on `p_sub` (`dt_valid = false` recomputes fresh subsystems + exact dt on `p_sub`!)
+            const int n_rem_sub = hhs_fsi_recursive(p_sub, nullptr, 0, tot_sub, pivot_dt, G, soft2, dt_min, eta, false, false, depth);
+            int n_after = tot_sub - n_rem_sub;
+#ifdef ENABLE_COLLISIONAL
+            if (coll && range_has_ghost(p_sub, 0, n_after)) {
+                const int kg = compact_zero_mass_range(p_sub, 0, n_after);
+                n_after -= kg;
+            }
+            if (coll) {
+                StellarPropsCache::get().invalidate();
+                g_subsystem_mgr.restore_active(saved_r0_subs);
+            }
+#endif
+            // Unpack `p_sub[0..n_after)` back into `ret_by_rank[owner]`
+            {
+                auto sub = [&](auto v) {
+                    return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(0, n_after)));
+                };
+                auto hx = sub(p_sub.x), hy = sub(p_sub.y), hz = sub(p_sub.z);
+                auto hix = sub(p_sub.ix), hiy = sub(p_sub.iy), hiz = sub(p_sub.iz);
+                auto hvx = sub(p_sub.vx), hvy = sub(p_sub.vy), hvz = sub(p_sub.vz);
+                auto hcvx = sub(p_sub.cvx), hcvy = sub(p_sub.cvy), hcvz = sub(p_sub.cvz);
+                auto hax = sub(p_sub.ax), hay = sub(p_sub.ay), haz = sub(p_sub.az);
+                auto hm = sub(p_sub.mass), hdt = sub(p_sub.dt_adapt);
+                auto hlev = sub(p_sub.level), horig = sub(p_sub.orig_index);
+#ifdef ENABLE_COLLISIONAL
+                Kokkos::View<int*, Kokkos::HostSpace> hpid, hsid, hkw;
+                Kokkos::View<double*, Kokkos::HostSpace> hmz, hage, hrad, hlum, hcore, hsm, hdt0, hgm;
+                Kokkos::View<double*[3], Kokkos::LayoutRight, Kokkos::HostSpace> hsp;
                 if (coll) {
-                    q.particle_id = hpid(i); q.subsystem_id = hsid(i); q.stellar_type = hkw(i);
-                    q.m_zams = hmz(i); q.stellar_age = hage(i); q.stellar_radius = hrad(i);
-                    q.luminosity = hlum(i); q.core_mass = hcore(i);
-                    q.spin[0] = hsp(i, 0); q.spin[1] = hsp(i, 1); q.spin[2] = hsp(i, 2);
-                    q.spin_mag = hsm(i); q.dt_level0 = hdt0(i); q.grad_mag = hgm(i);
+                    hpid = sub(p_sub.particle_id); hsid = sub(p_sub.subsystem_id); hkw = sub(p_sub.stellar_type);
+                    hmz = sub(p_sub.m_zams); hage = sub(p_sub.stellar_age); hrad = sub(p_sub.stellar_radius);
+                    hlum = sub(p_sub.luminosity); hcore = sub(p_sub.core_mass);
+                    hsm = sub(p_sub.spin_mag); hdt0 = sub(p_sub.dt_level0); hgm = sub(p_sub.grad_mag);
+                    hsp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(p_sub.spin_vec, Kokkos::make_pair(0, n_after), Kokkos::ALL));
                 }
 #endif
-                const int uid = coll ? q.particle_id : q.orig_index;
-                auto it = uid_to_owner.find(uid);
-                const int dst_r = (it != uid_to_owner.end()) ? it->second : 0;
-                q.owner_rank = dst_r;
-                ret_by_rank[dst_r].push_back(q);
+                for (int i = 0; i < n_after; i++) {
+                    DomSubPod q{};
+                    q.x = hx(i); q.y = hy(i); q.z = hz(i);
+                    q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
+                    q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
+                    q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
+                    q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
+                    q.mass = hm(i); q.dt_adapt = hdt(i);
+                    q.level = hlev(i); q.orig_index = horig(i);
+#ifdef ENABLE_COLLISIONAL
+                    if (coll) {
+                        q.particle_id = hpid(i); q.subsystem_id = hsid(i); q.stellar_type = hkw(i);
+                        q.m_zams = hmz(i); q.stellar_age = hage(i); q.stellar_radius = hrad(i);
+                        q.luminosity = hlum(i); q.core_mass = hcore(i);
+                        q.spin[0] = hsp(i, 0); q.spin[1] = hsp(i, 1); q.spin[2] = hsp(i, 2);
+                        q.spin_mag = hsm(i); q.dt_level0 = hdt0(i); q.grad_mag = hgm(i);
+                    }
+#endif
+                    const int uid = coll ? q.particle_id : q.orig_index;
+                    auto it = uid_to_owner.find(uid);
+                    const int dst_r = (it != uid_to_owner.end()) ? it->second : 0;
+                    q.owner_rank = dst_r;
+                    ret_by_rank[dst_r].push_back(q);
+                }
             }
+            p_sub.deallocate();
         }
-        p_sub.deallocate();
-    }
 
-    std::vector<int> ret_cnts(R, 0);
-    if (my_rank == 0) {
-        for (int r = 0; r < R; r++) ret_cnts[r] = (int)ret_by_rank[r].size();
-    }
-    MPI_CHECK(MPI_Bcast(ret_cnts.data(), R, MPI_INT, 0, MPIComm::comm()));
-    const int new_count_loc = ret_cnts[my_rank];
+        std::vector<int> ret_cnts(R, 0);
+        if (my_rank == 0) {
+            for (int r = 0; r < R; r++) ret_cnts[r] = (int)ret_by_rank[r].size();
+        }
+        MPI_CHECK(MPI_Bcast(ret_cnts.data(), R, MPI_INT, 0, MPIComm::comm()));
+        new_count_loc = ret_cnts[my_rank];
 
-    std::vector<DomSubPod> my_ret(new_count_loc);
-    if (my_rank == 0) {
-        my_ret = std::move(ret_by_rank[0]);
-        std::vector<MPI_Request> s_reqs;
-        for (int r = 1; r < R; r++) {
-            if (ret_cnts[r] > 0) {
-                MPI_Request sq;
-                MPI_CHECK(MPI_Isend(ret_by_rank[r].data(), ret_cnts[r] * (int)sizeof(DomSubPod), MPI_BYTE, r, 611, MPIComm::comm(), &sq));
-                s_reqs.push_back(sq);
+        my_ret.resize(new_count_loc);
+        if (my_rank == 0) {
+            my_ret = std::move(ret_by_rank[0]);
+            std::vector<MPI_Request> s_reqs;
+            for (int r = 1; r < R; r++) {
+                if (ret_cnts[r] > 0) {
+                    MPI_Request sq;
+                    MPI_CHECK(MPI_Isend(ret_by_rank[r].data(), ret_cnts[r] * (int)sizeof(DomSubPod), MPI_BYTE, r, 611, MPIComm::comm(), &sq));
+                    s_reqs.push_back(sq);
+                }
             }
+            if (!s_reqs.empty()) MPI_CHECK(MPI_Waitall((int)s_reqs.size(), s_reqs.data(), MPI_STATUSES_IGNORE));
+        } else if (new_count_loc > 0) {
+            MPI_CHECK(MPI_Recv(my_ret.data(), new_count_loc * (int)sizeof(DomSubPod), MPI_BYTE, 0, 611, MPIComm::comm(), MPI_STATUS_IGNORE));
         }
-        if (!s_reqs.empty()) MPI_CHECK(MPI_Waitall((int)s_reqs.size(), s_reqs.data(), MPI_STATUSES_IGNORE));
-    } else if (new_count_loc > 0) {
-        MPI_CHECK(MPI_Recv(my_ret.data(), new_count_loc * (int)sizeof(DomSubPod), MPI_BYTE, 0, 611, MPIComm::comm(), MPI_STATUS_IGNORE));
     }
 
     // Write returned active subset `[start_loc, start_loc + new_count_loc)` back into `dom.local`!
@@ -1825,13 +1940,13 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
 #endif
     if (glob_cnt <= 0) return 0;
 
-    // Small active fast subset fallback: in DOMAIN_DECOMP, particles live spatially distributed (O(N/R) per rank),
-    // so gathering `glob_cnt` onto Rank 0 is only advantageous once the global fast subset is genuinely small
-    // (`glob_cnt < min(fmm_threshold, 4096)`), where Rank 0 dispatches it via HHS_CC + HOST_SUBTREE_MAX in <1 ms.
-    // Above 4096, keep all R ranks/GPUs working in parallel via distributed LET-FMM (which automatically uses exact
-    // P2P inside r_ngb_max / leaf cells) instead of serializing 10k-250k depth>=1 fast sets onto Rank 0!
+    // Respect `FMM_HHS_MODE` (`depth0_slow` = 2 uses FMM strictly at `depth == 0` and exact N^2 at `depth >= 1`,
+    // whereas `all_depths` = 3 allows LET-FMM at `depth >= 1` while `glob_cnt >= exact_gather_max`).
+    // Inside `run_small_active_subset_exact`, subsets with `glob_cnt > serial_n2_gpu` run across ALL R ranks/GPUs
+    // in parallel via `DistributedParticles`, while tiny subsets (`<= serial_n2_gpu`) run on Rank 0 + HostSubtree.
+    const bool fmm_depth_ok = use_fmm && (fmm_hhs_mode >= 1 || depth == 0) && (depth == 0 || fmm_hhs_mode >= 3);
     const int64_t exact_gather_max = std::min<int64_t>(std::max<int64_t>(1, fmm_threshold), 4096);
-    if (!use_fmm || glob_cnt < exact_gather_max) {
+    if (!fmm_depth_ok || glob_cnt < exact_gather_max) {
         return run_small_active_subset_exact(dom, start_loc, count_loc, pivot_dt, G, soft2, dt_min, eta, dt_valid, depth);
     }
 

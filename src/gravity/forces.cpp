@@ -546,7 +546,7 @@ static void neighbor_search_kernel(Particles& p, int start, int count, double G,
         const double *X = p.x.data(), *Y = p.y.data(), *Z = p.z.data(), *VX = p.vx.data(), *VY = p.vy.data(),
                      *VZ = p.vz.data(), *M = p.mass.data();
         if (mode == TreeMode::Host) {
-            Kokkos::fence("forces.cpp:353");
+            if (!host_exec()) Kokkos::fence("forces.cpp:353");
             auto& T = trees<HostExec>();
             T.ngb_hcl.build(start, count, r_ngb_max, X, Y, Z, VX, VY, VZ, M,
                             r_ngb, pivot_dt, g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
@@ -559,7 +559,7 @@ static void neighbor_search_kernel(Particles& p, int start, int count, double G,
             dtt::ngb_pairs_hash_cell_list(T.ngb_hcl, G, r_ngb, r_ngb_max * r_ngb_max, pivot_dt, o,
                                           g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
         }
-        Kokkos::fence("forces.cpp:362");
+        if (!host_exec()) Kokkos::fence("forces.cpp:362");
         return;
     }
     NgbK k{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, {p.vx.data()}, {p.vy.data()}, {p.vz.data()},
@@ -809,32 +809,26 @@ std::vector<int> cc_components(Particles& p, int start, int count, double pivot,
         sizes[comp_of_root[root[k]]]++;
     }
     if (sizes.size() == 1) return sizes;
-    // HHS_CC_MIN: batch tiny components (`< min_size`) into bounded buckets of at most `bucket_cap = max(min_size, 64)`
-    // particles instead of one unbounded mega-group. At N=1M with hundreds of fast binaries, an unbounded group grew
-    // to thousands of particles (> HOST_SUBTREE_MAX) and stayed on the GPU down to L18; capping each bucket at <=64
-    // hands ~30 binaries per copy into HostSubtree, where `host_exec()` (`min_size = 0`) splits them in L1 cache!
-    if (min_size > 0 && !host_exec()) {
+    // HHS_CC_MIN: batch all small components (`< min_size`) into one merged group so a cluster with hundreds of fast
+    // binaries (`N=1M`, `HHS_CC_MIN=32`) stays a single set (~300 total calls/step) instead of inflating per-set
+    // kernel/sync overhead 100x across tens of thousands of tiny components; when `HHS_CC_MIN=0` or the merged group
+    // itself shrinks to `<= HOST_SUBTREE_MAX`, `HostSubtree` advances it directly on the CPU.
+    if (min_size > 0) {
         const int nc = (int)sizes.size();
         int n_small = 0;
         for (int c = 0; c < nc; c++) if (sizes[c] < min_size) n_small++;
         if (n_small >= 2) {
-            const int bucket_cap = std::max(min_size, host_subtree_max > 0 ? host_subtree_max : 64);
             std::vector<int> remap(nc), merged;
+            int small_slot = -1;
             for (int c = 0; c < nc; c++) {
                 if (sizes[c] >= min_size) {
                     remap[c] = (int)merged.size();
                     merged.push_back(sizes[c]);
+                } else {
+                    if (small_slot < 0) { small_slot = (int)merged.size(); merged.push_back(0); }
+                    remap[c] = small_slot;
+                    merged[small_slot] += sizes[c];
                 }
-            }
-            int cur_bucket = -1;
-            for (int c = 0; c < nc; c++) {
-                if (sizes[c] >= min_size) continue;
-                if (cur_bucket < 0 || merged[cur_bucket] + sizes[c] > bucket_cap) {
-                    cur_bucket = (int)merged.size();
-                    merged.push_back(0);
-                }
-                remap[c] = cur_bucket;
-                merged[cur_bucket] += sizes[c];
             }
             for (int r = 0; r < count; r++) if (comp_of_root[r] >= 0) comp_of_root[r] = remap[comp_of_root[r]];
             sizes = std::move(merged);

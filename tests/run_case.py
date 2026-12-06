@@ -2519,6 +2519,16 @@ def domain_let_hhs_collisional(exe):
     ok &= check("DOMAIN_DECOMP + LET-FMM collisional HHS max|dE/E0|", de, 5e-5)
     ok &= check("DOMAIN_DECOMP + LET-FMM collisional HHS max|dP|/M", dp, 1e-8)
     ok &= check("DOMAIN_DECOMP + LET-FMM collisional HHS max|dL/L0|", dl, 1e-4)
+
+    # Also exercise multi-rank DistributedParticles fast-subset path (`SERIAL_N2_GPU = 4`, `FMM_HHS_MODE = depth0_slow`)
+    cfg_d0 = dict(cfg, FMM_HHS_MODE="depth0_slow", SERIAL_N2_GPU="4")
+    out_d0 = run_output(exe, cfg_d0)
+    m0 = re.findall(r"max \|dE/E0\| = (\S+)", out_d0)
+    mp0 = re.findall(r"max \|dP\|/M\s+= (\S+)", out_d0)
+    ml0 = re.findall(r"max \|dL/L0\| = (\S+)", out_d0)
+    ok &= check("DOMAIN_DECOMP depth0_slow dist-subset max|dE/E0|", float(m0[-1]) if m0 else float("inf"), 5e-5)
+    ok &= check("DOMAIN_DECOMP depth0_slow dist-subset max|dP|/M", float(mp0[-1]) if mp0 else float("inf"), 1e-8)
+    ok &= check("DOMAIN_DECOMP depth0_slow dist-subset max|dL/L0|", float(ml0[-1]) if ml0 else float("inf"), 1e-6)
     return ok
 
 

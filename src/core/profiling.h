@@ -338,7 +338,7 @@ struct StepProfiler {
 
     void pop_frame(Timer t, long long n_pairs) {
         if (n_frames == 0) { n_unbalanced++; return; }
-        if (fence && !lean_sync()) Kokkos::fence("profiling.h:stop");  // GPU work complete before timing
+        if (fence && !lean_sync() && !host_exec()) Kokkos::fence("profiling.h:stop");  // GPU work complete before timing
         Frame f = frames[--n_frames];
         double dt = std::chrono::duration<double>(clock::now() - f.t0).count();
         double excl = dt - f.child;
