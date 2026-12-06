@@ -213,7 +213,7 @@ Levels:
 | `FMM_POTENTIAL` | string | `auto` | **experiment** | off\|auto\|on | Potential energy & snapshot potential via O(N) conservative FMM when USE_FMM is enabled: off = always exact O(N^2); auto = FMM for N >= 100000, exact O(N^2) below; on = FMM whenever N >= FMM_THRESHOLD |
 | `DOMAIN_DECOMP` | bool | `false` | **experiment** |  | Spatial 3D Morton domain decomposition + Locally Essential Tree (LET-FMM) with O(N_total / R) RAM per MPI rank (INTEGRATOR = fsi or hhs with USE_FMM = true) |
 | `TREE_DT_MIN_N` | int | `-1` | internal |  | Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, 300000 with FLYBY_CM_VELOCITY) |
-| `TREE_NGB_MIN_N` | int | `-1` | internal |  | The same for the neighbour search (-1: host builds 2048, GPU 32768) |
+| `TREE_NGB_MIN_N` | int | `-1` | internal |  | The same for the 27-cell hash neighbour search (-1: host builds 2048, GPU/APU 4096) |
 | `TREE_DT_CPU_MAX` | int | `0` | internal |  | Host-thread tree search for sets up to this size (host builds / APUs; 0: off) |
 | `TREE_DT_VC_FAC` | double | `30.0` | internal |  | Low-speed split of the tree time-step search (multiple of V_c) |
 | `HHS_CC` | bool | `false` | **experiment** |  | Fast HHS sets split into connected components (Janes et al. 2014) |
@@ -276,6 +276,8 @@ Levels:
 | `NBODY_CHECK_TREE_DT` | =1: check every tree time-step / neighbour search against O(N^2) |
 | `NBODY_DEEP_LOG` | =d: log the particles and pairs that keep HHS sets at depth >= d |
 | `NBODY_FENCE_STATS` | =1/2: count device fences and copies per call site (fence_stats.h; NVTX ranges for nsys) |
+| `NBODY_KERNEL_PROFILE` | =1: fence and time every Kokkos kernel launch per step, printing sorted per-kernel wall time, calls, mean us, max ms, and % share |
+| `NBODY_FMM_STATS` | =1: print per-call FMM cell, leaf, M2L, P2P-pair counts and sub-phase wall times (tree, up, lists, m2l, p2p, down, grad) |
 | `NBODY_FORCE_ERR` | =eps: synthetic relative force error before every field kick of HHS sets >= NBODY_FORCE_ERR_MIN (FMM accuracy study; not bit-identical) |
 | `NBODY_FORCE_ERR_MIN` | =n: smallest HHS set that gets NBODY_FORCE_ERR (default 16384) |
 | `NBODY_FORCE_ERR_MODEL` | =random (default; eps \|a_i\| times an isotropic unit vector per particle and call) / frozen (the same vector per particle at every call) / smooth (eps a_rms times a random linear field in position over the set, per call) / cell (eps \|a_i\| times hashed unit vectors of NBODY_FORCE_ERR_LEVELS nested grid cells, frozen in space: FMM-like) |

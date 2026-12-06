@@ -894,6 +894,7 @@ int main(int argc, char** argv) {
             bool fsi_valid = false;
             auto t_loop0 = std::chrono::high_resolution_clock::now();
             while (t < t_final) {
+                fence_stats::report(step, false);   // reset: count only this step
                 auto st0 = std::chrono::high_resolution_clock::now();
                 g_step_in_progress = step + 1;
                 g_profiler.start();
@@ -944,6 +945,7 @@ int main(int argc, char** argv) {
                 g_profiler.step_wall_total += sw;
                 g_profiler.step_count++;
                 g_profiler.count(StepProfiler::C_STEPS, 1);
+                fence_stats::report(step, my_rank == 0);
                 if (my_rank == 0 && step <= 5) {
                     std::printf("Step %d: %.3fs, dt=%.2e Myr\n", step, sw, dt_max * g_units.time_unit_myr);
                     std::fflush(stdout);

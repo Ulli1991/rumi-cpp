@@ -12,8 +12,11 @@
 #include "fmm.h"
 #include "fmm_harmonics.h"
 #include "fmm_p2p.h"
+#include "mpi_comm.h"
 #include <Kokkos_Sort.hpp>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -1033,6 +1036,21 @@ static void fmm_run_impl(const Kokkos::View<double*>& x, const Kokkos::View<doub
     }
 
     st.t_tree = t1 - t0; st.t_up = t2 - t1; st.t_lists = t3 - t2; st.t_m2l = t4 - t3; st.t_p2p = t5 - t4; st.t_down = t6 - t5;
+    static const bool log_fmm_stats = []() {
+        const char* e = std::getenv("NBODY_FMM_STATS");
+        return e && e[0] && e[0] != '0';
+    }();
+    if (log_fmm_stats && MPIComm::rank() == 0) {
+        const double tot = st.t_tree + st.t_up + st.t_lists + st.t_m2l + st.t_p2p + st.t_down + st.t_grad;
+        const char* mode = want_pot && !want_acc ? "pot"
+                         : (prm.cross_split >= 0 ? (want_grad ? "cross+grad" : "cross")
+                                                 : (want_grad ? "self+grad"  : "self"));
+        std::printf("FMM_CALL %-10s n=%7d s_n=%7d p=%2d leaf=%3d cells=%6d leaves=%6d m2l=%9lld p2p=%11lld | "
+                    "tot=%.4fs [tree=%.4f up=%.4f lists=%.4f m2l=%.4f p2p=%.4f down=%.4f grad=%.4f]\n",
+                    mode, n, s_n, p, prm.n_leaf, st.n_cells, st.n_leaves, st.n_m2l, st.n_p2p_pairs,
+                    tot, st.t_tree, st.t_up, st.t_lists, st.t_m2l, st.t_p2p, st.t_down, st.t_grad);
+        std::fflush(stdout);
+    }
     if (stats) *stats = st;
 }
 
