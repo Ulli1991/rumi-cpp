@@ -1095,10 +1095,12 @@ def tree_exact(exe, label, cfg, need_dt=False):
     """Exact tree time-step and neighbour searches (gravity/dt_tree.h), forced on at every set size: with
     NBODY_CHECK_TREE_DT=1 every tree search is compared bitwise with the O(N^2) kernel (the run aborts on a
     difference), and the diagnostics must equal those of the run without the tree to the last printed digit."""
+    if "TREE_DT_MIN_N" in cfg and "TREE_NGB_MIN_N" not in cfg:
+        cfg = dict(cfg, TREE_NGB_MIN_N=cfg["TREE_DT_MIN_N"])
     os.environ["NBODY_CHECK_TREE_DT"] = "1"
     out = run_output(exe, cfg)
     del os.environ["NBODY_CHECK_TREE_DT"]
-    m = re.search(r"TREE_DT: dt calls=(\d+) sinks=\d+ pairs=(\d+) \(N\^2 (\d+)\) ngb calls=(\d+) pairs=\d+ checked=(\d+)", out)
+    m = re.search(r"TREE_DT: dt calls=(\d+) sinks=\d+ pairs=(\d+) \(N\^2 (\d+)\) ngb calls=(\d+) pairs=\d+ (?:regrows=\d+ )?checked=(\d+)", out)
     if not m:
         raise SystemExit("FAIL: no tree searches ran")
     dt_calls, pairs, n2_pairs, ngb_calls, checked = (int(g) for g in m.groups())
@@ -2509,8 +2511,14 @@ def domain_let_hhs_collisional(exe):
     ok = "DOMAIN_DECOMP + LET-FMM (hhs, collisional)" in out
     print(f"{'ok  ' if ok else 'FAIL'} DOMAIN_DECOMP + LET-FMM collisional HHS banner present")
     m = re.findall(r"max \|dE/E0\| = (\S+)", out)
+    mp = re.findall(r"max \|dP\|/M\s+= (\S+)", out)
+    ml = re.findall(r"max \|dL/L0\| = (\S+)", out)
     de = float(m[-1]) if m else float("inf")
+    dp = float(mp[-1]) if mp else float("inf")
+    dl = float(ml[-1]) if ml else float("inf")
     ok &= check("DOMAIN_DECOMP + LET-FMM collisional HHS max|dE/E0|", de, 5e-5)
+    ok &= check("DOMAIN_DECOMP + LET-FMM collisional HHS max|dP|/M", dp, 1e-8)
+    ok &= check("DOMAIN_DECOMP + LET-FMM collisional HHS max|dL/L0|", dl, 1e-4)
     return ok
 
 

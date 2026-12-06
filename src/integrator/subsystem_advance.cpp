@@ -530,14 +530,87 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
             h_x(idx1 - start) = p2[0]; h_y(idx1 - start) = p2[1]; h_z(idx1 - start) = p2[2];
             h_vx(idx1 - start) = v2[0]; h_vy(idx1 - start) = v2[1]; h_vz(idx1 - start) = v2[2];
         };
-        // A few binaries (deep levels, thousands of calls per step) cost less than starting the host threads
-        if (n_sec < 32) {
-            for (int k = 0; k < n_sec; k++) evolve(k);
-        } else {
+        // With replicated MPI (`!MPIComm::domain_local_mode()`), partition large secular batches (`>= 64`)
+        // across all `n_ranks` MPI processes so each rank's OpenMP threads evolve only `1 / n_ranks` of the
+        // binaries, then `MPI_Allgatherv` the trivially copyable per-binary results (0-ulp identical to 1 rank!).
+        // Within each rank, batches `< 8` run serially on 1 core to avoid OpenMP fork/join overhead at deep levels.
+        struct SecMpiPod {
+            double p1[3], v1[3], p2[3], v2[3];
+            double dE_gw, sec_res;
+            double P_sink[3], L_sink[3];
+            int substeps;
+            char evolved, sec_pn;
+        };
+        int k_beg = 0, k_end = n_sec;
+#ifdef USE_MPI
+        const int sec_nr = (MPIComm::is_distributed() && !MPIComm::domain_local_mode() && !host_exec() &&
+                            n_sec >= 64 && g_collisional.subsys_err_tol <= 0.0) ? MPIComm::size() : 1;
+        const int sec_rk = sec_nr > 1 ? MPIComm::rank() : 0;
+        auto sec_slice = [&](int r) { return (int)((long long)r * n_sec / sec_nr); };
+        if (sec_nr > 1) { k_beg = sec_slice(sec_rk); k_end = sec_slice(sec_rk + 1); }
+#endif
+        const int k_cnt = k_end - k_beg;
+        if (k_cnt > 0 && k_cnt < 8) {
+            for (int k = k_beg; k < k_end; k++) evolve(k);
+        } else if (k_cnt >= 8) {
             Kokkos::parallel_for("secular_binaries",
-                Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace, Kokkos::Schedule<Kokkos::Dynamic>>(0, n_sec),
+                Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace, Kokkos::Schedule<Kokkos::Dynamic>>(k_beg, k_end),
                 evolve);
+            Kokkos::DefaultHostExecutionSpace().fence();
         }
+#ifdef USE_MPI
+        if (sec_nr > 1) {
+            std::vector<SecMpiPod> sec_pod(n_sec);
+            for (int k = k_beg; k < k_end; k++) {
+                SecMpiPod& q = sec_pod[k];
+                const auto& sub = g_subsystem_mgr.active[secular_idx[k]];
+                const int idx0 = g_subsystem_mgr.safe_pid_to_idx(sub.particle_ids[0]);
+                const int idx1 = g_subsystem_mgr.safe_pid_to_idx(sub.particle_ids[1]);
+                if (idx0 >= 0 && idx1 >= 0 && evolved[k]) {
+                    q.p1[0] = h_x(idx0 - start);  q.p1[1] = h_y(idx0 - start);  q.p1[2] = h_z(idx0 - start);
+                    q.v1[0] = h_vx(idx0 - start); q.v1[1] = h_vy(idx0 - start); q.v1[2] = h_vz(idx0 - start);
+                    q.p2[0] = h_x(idx1 - start);  q.p2[1] = h_y(idx1 - start);  q.p2[2] = h_z(idx1 - start);
+                    q.v2[0] = h_vx(idx1 - start); q.v2[1] = h_vy(idx1 - start); q.v2[2] = h_vz(idx1 - start);
+                }
+                q.dE_gw = dE_gw[k];
+                q.sec_res = sec_res[k];
+                for (int c = 0; c < 3; c++) { q.P_sink[c] = sec_books[k].P_sink[c]; q.L_sink[c] = sec_books[k].L_sink[c]; }
+                q.substeps = substeps[k];
+                q.evolved = evolved[k];
+                q.sec_pn = sec_pn[k];
+            }
+            std::vector<int> cnt(sec_nr), dsp(sec_nr);
+            for (int r = 0; r < sec_nr; r++) {
+                dsp[r] = sec_slice(r) * (int)sizeof(SecMpiPod);
+                cnt[r] = (sec_slice(r + 1) - sec_slice(r)) * (int)sizeof(SecMpiPod);
+            }
+            g_profiler.mpi_start();
+            MPI_CHECK(MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL, sec_pod.data(), cnt.data(), dsp.data(),
+                                     MPI_BYTE, MPIComm::comm()));
+            g_profiler.mpi_stop(8.0 * n_sec * 16);
+            for (int k = 0; k < n_sec; k++) {
+                if (k >= k_beg && k < k_end) continue;
+                const SecMpiPod& q = sec_pod[k];
+                evolved[k] = q.evolved;
+                sec_pn[k] = q.sec_pn;
+                substeps[k] = q.substeps;
+                dE_gw[k] = q.dE_gw;
+                sec_res[k] = q.sec_res;
+                for (int c = 0; c < 3; c++) { sec_books[k].P_sink[c] = q.P_sink[c]; sec_books[k].L_sink[c] = q.L_sink[c]; }
+                if (q.evolved) {
+                    const auto& sub = g_subsystem_mgr.active[secular_idx[k]];
+                    const int idx0 = g_subsystem_mgr.safe_pid_to_idx(sub.particle_ids[0]);
+                    const int idx1 = g_subsystem_mgr.safe_pid_to_idx(sub.particle_ids[1]);
+                    if (idx0 >= 0 && idx1 >= 0) {
+                        h_x(idx0 - start) = q.p1[0];  h_y(idx0 - start) = q.p1[1];  h_z(idx0 - start) = q.p1[2];
+                        h_vx(idx0 - start) = q.v1[0]; h_vy(idx0 - start) = q.v1[1]; h_vz(idx0 - start) = q.v1[2];
+                        h_x(idx1 - start) = q.p2[0];  h_y(idx1 - start) = q.p2[1];  h_z(idx1 - start) = q.p2[2];
+                        h_vx(idx1 - start) = q.v2[0]; h_vy(idx1 - start) = q.v2[1]; h_vz(idx1 - start) = q.v2[2];
+                    }
+                }
+            }
+        }
+#endif
         if (g_collisional.subsys_err_tol > 0.0 && g_collisional.e_ref > 0.0 && MPIComm::rank() == 0)
             for (int k = 0; k < n_sec; k++)
                 if (evolved[k] && std::fabs(sec_res[k]) > g_collisional.subsys_err_tol * g_collisional.e_ref &&

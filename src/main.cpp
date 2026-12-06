@@ -784,8 +784,67 @@ int main(int argc, char** argv) {
             g_profiler.stop(StepProfiler::SETUP_IC);
 
             g_profiler.start();
-            double ke0 = 0.0, pe0 = 0.0;
+            auto compute_domain_global_mom_angmom = [&](double& Mtot, double P[3], double L[3]) {
+                double loc[7] = {0, 0, 0, 0, 0, 0, 0};
+                if (dom.N_owned > 0) {
+                    auto hm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(dom.local.mass, Kokkos::make_pair(0, dom.N_owned)));
+                    auto hx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(dom.local.x, Kokkos::make_pair(0, dom.N_owned)));
+                    auto hy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(dom.local.y, Kokkos::make_pair(0, dom.N_owned)));
+                    auto hz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(dom.local.z, Kokkos::make_pair(0, dom.N_owned)));
+                    auto hvx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(dom.local.vx, Kokkos::make_pair(0, dom.N_owned)));
+                    auto hvy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(dom.local.vy, Kokkos::make_pair(0, dom.N_owned)));
+                    auto hvz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                        Kokkos::subview(dom.local.vz, Kokkos::make_pair(0, dom.N_owned)));
+                    for (int i = 0; i < dom.N_owned; i++) {
+                        const double m = hm(i);
+                        if (!(m > 0.0)) continue;
+                        loc[0] += m;
+                        loc[1] += m * hvx(i);
+                        loc[2] += m * hvy(i);
+                        loc[3] += m * hvz(i);
+                        loc[4] += m * (hy(i) * hvz(i) - hz(i) * hvy(i));
+                        loc[5] += m * (hz(i) * hvx(i) - hx(i) * hvz(i));
+                        loc[6] += m * (hx(i) * hvy(i) - hy(i) * hvx(i));
+                    }
+                }
+                double glob[7] = {loc[0], loc[1], loc[2], loc[3], loc[4], loc[5], loc[6]};
+#ifdef USE_MPI
+                if (MPIComm::is_distributed()) {
+                    MPI_CHECK(MPI_Allreduce(loc, glob, 7, MPI_DOUBLE, MPI_SUM, MPIComm::comm()));
+                }
+#endif
+#ifdef ENABLE_COLLISIONAL
+                if (coll_dom) {
+                    double sink_loc[6] = {
+                        g_energy_books.P_sink[0], g_energy_books.P_sink[1], g_energy_books.P_sink[2],
+                        g_energy_books.L_sink[0], g_energy_books.L_sink[1], g_energy_books.L_sink[2]
+                    };
+                    double sink_glob[6] = {sink_loc[0], sink_loc[1], sink_loc[2], sink_loc[3], sink_loc[4], sink_loc[5]};
+#ifdef USE_MPI
+                    if (MPIComm::is_distributed()) {
+                        MPI_CHECK(MPI_Allreduce(sink_loc, sink_glob, 6, MPI_DOUBLE, MPI_SUM, MPIComm::comm()));
+                    }
+#endif
+                    for (int c = 0; c < 3; c++) {
+                        glob[1 + c] += sink_glob[c];
+                        glob[4 + c] += sink_glob[3 + c];
+                    }
+                }
+#endif
+                Mtot = glob[0];
+                for (int c = 0; c < 3; c++) { P[c] = glob[1 + c]; L[c] = glob[4 + c]; }
+            };
+            double ke0 = 0.0, pe0 = 0.0, M0_dom = 0.0, P0_dom[3] = {0, 0, 0}, L0_dom[3] = {0, 0, 0};
             const double E0 = compute_domain_let_total_energy(dom, G, soft2, &ke0, &pe0);
+            compute_domain_global_mom_angmom(M0_dom, P0_dom, L0_dom);
+            const double L0_mag_dom = std::sqrt(L0_dom[0]*L0_dom[0] + L0_dom[1]*L0_dom[1] + L0_dom[2]*L0_dom[2]);
+            double max_dPM_kms_dom = 0.0, max_dL_rel_dom = 0.0;
 #ifdef ENABLE_COLLISIONAL
             if (coll_dom) {
                 g_collisional.e_ref = e_ref_set > 0.0 ? e_ref_set : std::fabs(E0);
@@ -825,7 +884,10 @@ int main(int argc, char** argv) {
                             std::chrono::duration<double>(t_d1 - t_d0).count(), ke0, pe0, E0);
                 std::fflush(stdout);
             }
-            if (profiling_enabled) g_profiler.print_setup();
+            if (profiling_enabled) {
+                g_profiler.print_setup();
+                g_profiler.print_memory_report(dom.N_owned, n_ranks);
+            }
 
             double t = 0.0;
             int step = 0;
@@ -889,13 +951,20 @@ int main(int argc, char** argv) {
                 if (print_interval > 0 && step % print_interval == 0) {
                     {
                         StepProfiler::Region r_diag_(g_profiler, StepProfiler::DIAG);
-                        double ke = 0.0, pe = 0.0;
+                        double ke = 0.0, pe = 0.0, M_now = 0.0, P_now[3] = {0, 0, 0}, L_now[3] = {0, 0, 0};
                         const double E = compute_domain_let_total_energy(dom, G, soft2, &ke, &pe);
+                        compute_domain_global_mom_angmom(M_now, P_now, L_now);
                         const double rel_dE = std::fabs((E - E0) / (std::fabs(E0) + 1e-30));
+                        const double dPx = P_now[0] - P0_dom[0], dPy = P_now[1] - P0_dom[1], dPz = P_now[2] - P0_dom[2];
+                        const double dPM_kms = std::sqrt(dPx*dPx + dPy*dPy + dPz*dPz) / std::max(1e-30, M0_dom);
+                        const double L_mag_now = std::sqrt(L_now[0]*L_now[0] + L_now[1]*L_now[1] + L_now[2]*L_now[2]);
+                        const double rel_dL = L0_mag_dom > 1e-30 ? std::fabs(L_mag_now - L0_mag_dom) / L0_mag_dom : 0.0;
                         note_dE_rel(rel_dE);
+                        max_dPM_kms_dom = std::max(max_dPM_kms_dom, dPM_kms);
+                        max_dL_rel_dom = std::max(max_dL_rel_dom, rel_dL);
                         if (my_rank == 0) {
-                            std::printf("  [LET diag] step=%d  t=%.4e Myr  N=%lld  |dE/E0|=%.3e\n",
-                                        step, t * g_units.time_unit_myr, (long long)dom.N_total, rel_dE);
+                            std::printf("  [LET diag] step=%d  t=%.4e Myr  N=%lld  |dE/E0|=%.3e  |dP|/M=%.3e km/s  |dL/L0|=%.3e\n",
+                                        step, t * g_units.time_unit_myr, (long long)dom.N_total, rel_dE, dPM_kms, rel_dL);
                             std::fflush(stdout);
                         }
                     }
@@ -914,15 +983,24 @@ int main(int argc, char** argv) {
 #endif
             }
             auto t_loop1 = std::chrono::high_resolution_clock::now();
-            double keF = 0.0, peF = 0.0;
+            double keF = 0.0, peF = 0.0, MF_dom = 0.0, PF_dom[3] = {0, 0, 0}, LF_dom[3] = {0, 0, 0};
             const double EF = compute_domain_let_total_energy(dom, G, soft2, &keF, &peF);
+            compute_domain_global_mom_angmom(MF_dom, PF_dom, LF_dom);
             const double final_dE = std::fabs((EF - E0) / (std::fabs(E0) + 1e-30));
+            const double dPxF = PF_dom[0] - P0_dom[0], dPyF = PF_dom[1] - P0_dom[1], dPzF = PF_dom[2] - P0_dom[2];
+            const double final_dPM_kms = std::sqrt(dPxF*dPxF + dPyF*dPyF + dPzF*dPzF) / std::max(1e-30, M0_dom);
+            const double LF_mag_dom = std::sqrt(LF_dom[0]*LF_dom[0] + LF_dom[1]*LF_dom[1] + LF_dom[2]*LF_dom[2]);
+            const double final_dL_rel = L0_mag_dom > 1e-30 ? std::fabs(LF_mag_dom - L0_mag_dom) / L0_mag_dom : 0.0;
             note_dE_rel(final_dE);
+            max_dPM_kms_dom = std::max(max_dPM_kms_dom, final_dPM_kms);
+            max_dL_rel_dom = std::max(max_dL_rel_dom, final_dL_rel);
             if (my_rank == 0) {
                 std::printf("Step wall  %.3f s (%d steps, %.3f ms/step)\n",
                             std::chrono::duration<double>(t_loop1 - t_loop0).count(), step,
                             step > 0 ? 1e3 * std::chrono::duration<double>(t_loop1 - t_loop0).count() / step : 0.0);
                 std::printf("max |dE/E0| = %.15e\n", dE_rel_max());
+                std::printf("max |dP|/M  = %.15e km/s\n", max_dPM_kms_dom);
+                std::printf("max |dL/L0| = %.15e\n", max_dL_rel_dom);
                 std::fflush(stdout);
             }
             dom.deallocate();

@@ -341,14 +341,22 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
     static bool hook = (Kokkos::push_finalize_hook([] { cid = Kokkos::View<int*>(); snx = sny = snz = Kokkos::View<double*>(); }), true);
     (void)hook;
     int n_removed = 0;
+    std::vector<int> h_cid_loc;
+    std::vector<double> h_snx_loc, h_sny_loc, h_snz_loc;
     auto fast_count = [&]() { int n = 0; for (int c : comps) n += c; return n; };
-    auto set_cid = [&]() {   // component index per particle of F (nested levels reuse the array)
-        if ((int)cid.extent(0) < p.N) Kokkos::realloc(cid, p.N);
+    auto set_cid = [&]() -> const int* {   // component index per particle of F (host vector when host_exec(), device View otherwise)
         std::vector<int> h;
         for (size_t c = 0; c < comps.size(); c++) h.insert(h.end(), comps[c], (int)c);
-        if (h.empty()) return;
+        if (host_exec()) {
+            if ((int)h_cid_loc.size() < p.N) h_cid_loc.assign(p.N, 0);
+            for (size_t k = 0; k < h.size(); k++) h_cid_loc[fast_start + (int)k] = h[k];
+            return h_cid_loc.data();
+        }
+        if ((int)cid.extent(0) < p.N) Kokkos::realloc(cid, p.N);
+        if (h.empty()) return cid.data();
         Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged> hv(h.data(), h.size());
         dcopy(Kokkos::subview(cid, Kokkos::make_pair(fast_start, fast_start + (int)h.size())), hv);
+        return cid.data();
     };
     const bool fmm_here = use_fmm && (depth == 0 || fmm_hhs_mode >= 3);
     const bool fmm_slow_ok = fmm_here && fmm_hhs_mode >= 1 && slow_count >= fmm_threshold;
@@ -373,19 +381,19 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
         } else {
             cross_acceleration(p, slow_start, slow_count, fast_start, nf, G, soft2);   // nf = 0 or slow = 0: zero
         }
-        set_cid();
+        const int* cid_ptr = set_cid();
         if (do_fmm_cc) {
-            if (use_mpi_cc) fmm_cc_inter_acceleration_distributed(*dp, fast_start, nf, cid.data(), G, soft2);
-            else fmm_cc_inter_acceleration(p, fast_start, nf, cid.data(), G, soft2);
+            if (use_mpi_cc) fmm_cc_inter_acceleration_distributed(*dp, fast_start, nf, cid_ptr, G, soft2);
+            else fmm_cc_inter_acceleration(p, fast_start, nf, cid_ptr, G, soft2);
         } else if (use_mpi_cc && nf > 0) {
             int sf0 = fast_start, sfc = nf;
             dp->get_force_slice(fast_start, nf, sf0, sfc);
             n2_detail::SinkSetScope sc_cc(nf);
-            cc_inter_acceleration_range(p, sf0, sfc, fast_start, nf, cid.data(), G, soft2);
+            cc_inter_acceleration_range(p, sf0, sfc, fast_start, nf, cid_ptr, G, soft2);
             Kokkos::fence();
             dp->allgather_accelerations_subset(fast_start, nf);
         } else {
-            cc_inter_acceleration(p, fast_start, nf, cid.data(), G, soft2);
+            cc_inter_acceleration(p, fast_start, nf, cid_ptr, G, soft2);
         }
         if (with_grad) {
             if (do_fmm_cross) {
@@ -488,15 +496,22 @@ static int hhs_cc_step(Particles& p, DistributedParticles* dp, int slow_start, i
                     cross_gradient_correction(p, slow_start, slow_count, fast_start, nf, G, soft2, pivot_dt);
                 fmm_cc_inter_gradient_from_snapshot(p, fast_start, nf, cid.data(), snx, sny, snz, G, soft2, pivot_dt);
             } else {
-                if ((int)snx.extent(0) < nf) { Kokkos::realloc(snx, nf); Kokkos::realloc(sny, nf); Kokkos::realloc(snz, nf); }
-                RawView ax{p.ax.data()}, ay{p.ay.data()}, az{p.az.data()}, ox{snx.data()}, oy{sny.data()}, oz{snz.data()};
+                double *sx_p = nullptr, *sy_p = nullptr, *sz_p = nullptr;
+                if (host_exec()) {
+                    h_snx_loc.resize(nf); h_sny_loc.resize(nf); h_snz_loc.resize(nf);
+                    sx_p = h_snx_loc.data(); sy_p = h_sny_loc.data(); sz_p = h_snz_loc.data();
+                } else {
+                    if ((int)snx.extent(0) < nf) { Kokkos::realloc(snx, nf); Kokkos::realloc(sny, nf); Kokkos::realloc(snz, nf); }
+                    sx_p = snx.data(); sy_p = sny.data(); sz_p = snz.data();
+                }
+                RawView ax{p.ax.data()}, ay{p.ay.data()}, az{p.az.data()}, ox{sx_p}, oy{sy_p}, oz{sz_p};
                 const int f0 = fast_start;
                 small_for("cc_snap", nf, KOKKOS_LAMBDA(int ii) {
                     ox(ii) = ax(f0 + ii); oy(ii) = ay(f0 + ii); oz(ii) = az(f0 + ii);
                 });
                 if (slow_count > 0)
                     cross_gradient_correction(p, slow_start, slow_count, fast_start, nf, G, soft2, pivot_dt);
-                cc_inter_gradient(p, fast_start, nf, cid.data(), GradSnapshot{snx.data(), sny.data(), snz.data(), fast_start},
+                cc_inter_gradient(p, fast_start, nf, cid_ptr, GradSnapshot{sx_p, sy_p, sz_p, fast_start},
                                   G, soft2, pivot_dt);
             }
         }
@@ -641,8 +656,8 @@ int hhs_fsi_recursive_impl(
         ~DepthScope() { NBODY_NVTX_POP(); g_profiler.cur_depth = saved; }
     } depth_scope(depth);
 
-    // HHS_CC splits fast sets into connected components (both single-rank and MPI-distributed); when hhs_cc_max < 0
-    // (default), any fast set up to max(serial_n2_gpu, 65536) is eligible even at depth 0 when count = N > 65536.
+    // HHS_CC splits fast sets into connected components across all execution tiers (MPI-distributed, single-GPU, and
+    // host-resident `<= HOST_SUBTREE_MAX` L1 subtrees via `host_exec()` host buffers in `cc_components`/`hhs_cc_step`).
     const bool cc_set = hhs_cc && (hhs_cc_max < 0 || count <= hhs_cc_max);
     // Dispatch flags: MPI for large subsets when distributed
     bool use_mpi = dp && (serial_n2_gpu == 0 || count > serial_n2_gpu);
@@ -998,9 +1013,10 @@ int hhs_fsi_recursive_impl(
     const int cc_fast_cap = hhs_cc_max >= 0 ? hhs_cc_max : std::max(serial_n2_gpu, 65536);
     if (cc_set && !tree_eligible && fast_count >= 2 && fast_count <= cc_fast_cap) {
         g_profiler.start();
-        std::vector<int> comps = cc_components(p, fast_start, fast_count, pivot_dt, G, soft2, eta, hhs_cc_min);
+        std::vector<int> comps = cc_components(p, fast_start, fast_count, pivot_dt, G, soft2, eta,
+                                               host_exec() ? 0 : hhs_cc_min);
         g_profiler.stop(StepProfiler::PARTITION);
-        if (depth < HHSCounters::MAX_DEPTH) {
+        if (!host_exec() && depth < HHSCounters::MAX_DEPTH) {
             g_hhs_counters.cc_calls[depth]++;
             g_hhs_counters.cc_comps[depth] += (long long)comps.size();
             g_hhs_counters.cc_largest[depth] += *std::max_element(comps.begin(), comps.end());
@@ -1809,11 +1825,13 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
 #endif
     if (glob_cnt <= 0) return 0;
 
-    // Small active fast subset fallback: when global active set is below `max(fmm_threshold, 256)` (e.g. binaries &
-    // close encounters at depth >= 1!), run exact fp64 N^2 + HHS_CC + LogH/SDAR/MSTAR with O(glob_cnt) tiny gather!
-    const int64_t let_thresh = std::max<int64_t>(1, fmm_threshold);
-    const bool fmm_depth_ok = use_fmm && (fmm_hhs_mode >= 1 || depth == 0) && (depth == 0 || fmm_hhs_mode >= 3);
-    if (!fmm_depth_ok || glob_cnt < let_thresh) {
+    // Small active fast subset fallback: in DOMAIN_DECOMP, particles live spatially distributed (O(N/R) per rank),
+    // so gathering `glob_cnt` onto Rank 0 is only advantageous once the global fast subset is genuinely small
+    // (`glob_cnt < min(fmm_threshold, 4096)`), where Rank 0 dispatches it via HHS_CC + HOST_SUBTREE_MAX in <1 ms.
+    // Above 4096, keep all R ranks/GPUs working in parallel via distributed LET-FMM (which automatically uses exact
+    // P2P inside r_ngb_max / leaf cells) instead of serializing 10k-250k depth>=1 fast sets onto Rank 0!
+    const int64_t exact_gather_max = std::min<int64_t>(std::max<int64_t>(1, fmm_threshold), 4096);
+    if (!use_fmm || glob_cnt < exact_gather_max) {
         return run_small_active_subset_exact(dom, start_loc, count_loc, pivot_dt, G, soft2, dt_min, eta, dt_valid, depth);
     }
 

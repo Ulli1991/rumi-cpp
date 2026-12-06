@@ -559,14 +559,15 @@ struct HashCellList {
     Kokkos::View<double*, Mem> px, py, pz, vx, vy, vz, m;
     int j0 = 0, n = 0, H = 64, reach = 1;
     uint32_t side_max = 1;
-    double lo[3] = {0, 0, 0}, w = 1.0, inv_w = 1.0;
+    double lo[3] = {0, 0, 0}, w = 1.0, inv_w = 1.0, r_eff_sq = 0.0;
 
     void build(int start, int count, double r_max, const double* X, const double* Y, const double* Z,
-               const double* VX, const double* VY, const double* VZ, const double* M) {
+               const double* VX, const double* VY, const double* VZ, const double* M,
+               double r_ngb = 0.0, double pivot_dt = 0.0, double inv_mref = 0.0, double r_wide = 0.0) {
         j0 = start; n = count;
         if (n <= 0) return;
         int h_pow = 64;
-        while (h_pow < 2 * n && h_pow < (1 << 24)) h_pow <<= 1;
+        while (h_pow < 4 * n && h_pow < (1 << 24)) h_pow <<= 1;
         H = h_pow;
         if ((int)idx.extent(0) < n) {
             const int cap = std::max(256, n * 2);
@@ -584,18 +585,42 @@ struct HashCellList {
         if ((int)b_cnt.extent(0) < H) b_cnt = Kokkos::View<int*, Mem>("hcl_bcnt", H);
         if ((int)b_ptr.extent(0) < H + 1) b_ptr = Kokkos::View<int*, Mem>("hcl_bptr", H + 1);
 
-        double bx0, bx1, bx2, hx0, hx1, hx2;
+        double bx0, bx1, bx2, hx0, hx1, hx2, mvx, mvy, mvz, hvx, hvy, hvz, mmax;
         Kokkos::parallel_reduce("hcl_bbox", Kokkos::RangePolicy<Exec>(0, n),
-            KOKKOS_LAMBDA(int k, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2) {
+            KOKKOS_LAMBDA(int k, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2,
+                          double& va0, double& va1, double& va2, double& vb0, double& vb1, double& vb2, double& mm) {
                 const int j = start + k;
                 a0 = Kokkos::fmin(a0, X[j]); a1 = Kokkos::fmin(a1, Y[j]); a2 = Kokkos::fmin(a2, Z[j]);
                 b0 = Kokkos::fmax(b0, X[j]); b1 = Kokkos::fmax(b1, Y[j]); b2 = Kokkos::fmax(Z[j], b2);
+                va0 = Kokkos::fmin(va0, VX[j]); va1 = Kokkos::fmin(va1, VY[j]); va2 = Kokkos::fmin(va2, VZ[j]);
+                vb0 = Kokkos::fmax(vb0, VX[j]); vb1 = Kokkos::fmax(vb1, VY[j]); vb2 = Kokkos::fmax(VZ[j], vb2);
+                mm = Kokkos::fmax(mm, M[j]);
             }, Kokkos::Min<double>(bx0), Kokkos::Min<double>(bx1), Kokkos::Min<double>(bx2),
-               Kokkos::Max<double>(hx0), Kokkos::Max<double>(hx1), Kokkos::Max<double>(hx2));
+               Kokkos::Max<double>(hx0), Kokkos::Max<double>(hx1), Kokkos::Max<double>(hx2),
+               Kokkos::Min<double>(mvx), Kokkos::Min<double>(mvy), Kokkos::Min<double>(mvz),
+               Kokkos::Max<double>(hvx), Kokkos::Max<double>(hvy), Kokkos::Max<double>(hvz),
+               Kokkos::Max<double>(mmax));
         lo[0] = bx0; lo[1] = bx1; lo[2] = bx2;
         const double span = std::max({hx0 - bx0, hx1 - bx1, hx2 - bx2});
-        const double r_pad = std::max(r_max * 1.005, 1e-30);
-        // Ensure 21-bit cell coordinates never overflow even if r_max is tiny relative to span:
+
+        // Exact conservative spatial cutoff `r_eff <= r_max` (0-ulp identical to testing all r < r_max!):
+        //   - Bound pair with `a < max(r_ngb_max_m, r_wide)` requires `r <= 2 a < 2 max(r_ngb_max_m, r_wide)`!
+        //   - Unbound pair with `r < r_ngb_max_m` or `0.5 r / |dv| < pivot_dt` requires `r < 2 v_rel_max * pivot_dt`,
+        //     where `v_rel_max <= sqrt((hvx - mvx)^2 + (hvy - mvy)^2 + (hvz - mvz)^2)` across all pairs in [start, start+n)!
+        double r_eff = r_max;
+        if (r_ngb > 0.0 && pivot_dt > 0.0) {
+            const double r_ngb_m = r_ngb * std::max(1.0, std::cbrt(std::max(0.0, mmax) * std::max(0.0, inv_mref)));
+            const double r_bound_max = 2.0 * std::max(r_ngb_m, r_wide);
+            const double dvx = std::max(0.0, hvx - mvx), dvy = std::max(0.0, hvy - mvy), dvz = std::max(0.0, hvz - mvz);
+            const double v_rel_max = std::sqrt(dvx * dvx + dvy * dvy + dvz * dvz);
+            const double r_flyby_max = 2.0 * v_rel_max * pivot_dt;
+            const double r_tight = 1.001 * std::max(r_bound_max, r_flyby_max) + 1e-15;
+            if (r_tight < r_eff) r_eff = r_tight;
+        }
+        r_eff_sq = std::min(r_max * r_max, r_eff * r_eff);
+
+        const double r_pad = std::max(r_eff * 1.005, 1e-30);
+        // Ensure 21-bit cell coordinates never overflow even if r_eff is tiny relative to span:
         w = std::max(r_pad, span / 2097140.0 + 1e-300);
         inv_w = 1.0 / w;
         reach = std::max(1, (int)std::ceil(r_pad * inv_w));
@@ -659,6 +684,9 @@ void ngb_pairs_hash_cell_list(const HashCellList<Exec>& G_hcl, double G, double 
     auto gvx = G_hcl.vx, gvy = G_hcl.vy, gvz = G_hcl.vz, gm = G_hcl.m;
     const uint32_t hmask = (uint32_t)(G_hcl.H - 1), smax = G_hcl.side_max;
     const int reach = G_hcl.reach, nn = G_hcl.n;
+    const double r_cut2 = G_hcl.r_eff_sq > 0.0 ? std::min(r_ngb_max_sq, G_hcl.r_eff_sq) : r_ngb_max_sq;
+    const double r_ngb_hi_base = std::max(r_ngb, r_wide);
+    const double two_dt = 2.0 * pivot_dt;
 
     Kokkos::parallel_for("hcl_ngb_particle", Kokkos::RangePolicy<Exec>(0, nn), KOKKOS_LAMBDA(int a) {
         const uint64_t cid_c = scid(a);
@@ -688,11 +716,24 @@ void ngb_pairs_hash_cell_list(const HashCellList<Exec>& G_hcl, double G, double 
                         if (jb <= ia) continue;   // exact upper-triangle `ia < jb` (0-ulp identical operand order to NgbK!)
                         const double rx = gpx(b) - xa, ry = gpy(b) - ya, rz = gpz(b) - za;
                         const double r2 = rx * rx + ry * ry + rz * rz;
-                        if (r2 >= r_ngb_max_sq) continue;
+                        if (r2 >= r_cut2) continue;
                         const double mb = gm(b);
+                        const double dvx = gvx(b) - vxa, dvy = gvy(b) - vya, dvz = gvz(b) - vza;
+                        const double v2 = dvx * dvx + dvy * dvy + dvz * dvz;
+                        // Exact multiplication-only pre-reject before sqrt & divisions:
+                        // If pair is outside `2 * max(r_ngb_ij, r_wide)` AND `r^2 > (2 * pivot_dt)^2 * v^2 * 1.0001`
+                        // AND unbound (`0.5 * v^2 * r >= G * (ma + mb)`, i.e. `0.25 * v^4 * r^2 >= (G * (ma + mb))^2`),
+                        // it CANNOT pass `ngb_pair_test`!
+                        if (inv_mref <= 0.0) {
+                            const double r_b2 = 4.0004 * r_ngb_hi_base * r_ngb_hi_base;
+                            if (r2 > r_b2 && r2 > (two_dt * two_dt * 1.0004) * v2) {
+                                const double mu = G * (ma + mb);
+                                if (0.25 * v2 * v2 * r2 > (1.0004 * mu) * mu) continue;
+                            }
+                        }
                         double a_val, e_val, E_orb;
                         bool is_bound;
-                        if (ngb_pair_test(rx, ry, rz, r2, gvx(b) - vxa, gvy(b) - vya, gvz(b) - vza,
+                        if (ngb_pair_test(rx, ry, rz, r2, dvx, dvy, dvz,
                                           G * (ma + mb), ngb_radius(r_ngb, ma, mb, inv_mref), pivot_dt,
                                           a_val, e_val, E_orb, is_bound, r_wide)) {
                             const int q = Kokkos::atomic_fetch_add(o.cnt, 1);

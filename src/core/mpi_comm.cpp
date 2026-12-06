@@ -707,6 +707,7 @@ void DistributedParticles::allgather_fields(const int* seg_start, const int* seg
                 const int ii = s == 0 ? k : k - c0;
                 int r, off;
                 slice_owner(s == 0 ? c0 : c1, nr, ii, r, off);
+                if (r == me) return;  // own slice is already in place on this rank's HBM/memory
                 int pos = nf * (slice_begin(c0, nr, r) + slice_begin(c1, nr, r));
                 if (s == 1) pos += nf * slice_len(c0, nr, r);
                 pos += nf * off;
@@ -750,6 +751,7 @@ void DistributedParticles::allgather_fields(const int* seg_start, const int* seg
                 const int ii = s == 0 ? k : k - c0;
                 int r, off;
                 slice_owner(s == 0 ? c0 : c1, nr, ii, r, off);
+                if (r == me) return;  // own slice is already in place on this rank's HBM/memory
                 int pos = nf * (slice_begin(c0, nr, r) + slice_begin(c1, nr, r));
                 if (s == 1) pos += nf * slice_len(c0, nr, r);
                 pos += nf * off;

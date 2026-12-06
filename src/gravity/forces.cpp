@@ -548,12 +548,14 @@ static void neighbor_search_kernel(Particles& p, int start, int count, double G,
         if (mode == TreeMode::Host) {
             Kokkos::fence("forces.cpp:353");
             auto& T = trees<HostExec>();
-            T.ngb_hcl.build(start, count, r_ngb_max, X, Y, Z, VX, VY, VZ, M);
+            T.ngb_hcl.build(start, count, r_ngb_max, X, Y, Z, VX, VY, VZ, M,
+                            r_ngb, pivot_dt, g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
             dtt::ngb_pairs_hash_cell_list(T.ngb_hcl, G, r_ngb, r_ngb_max * r_ngb_max, pivot_dt, o,
                                           g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
         } else {
             auto& T = trees<DevExec>();
-            T.ngb_hcl.build(start, count, r_ngb_max, X, Y, Z, VX, VY, VZ, M);
+            T.ngb_hcl.build(start, count, r_ngb_max, X, Y, Z, VX, VY, VZ, M,
+                            r_ngb, pivot_dt, g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
             dtt::ngb_pairs_hash_cell_list(T.ngb_hcl, G, r_ngb, r_ngb_max * r_ngb_max, pivot_dt, o,
                                           g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
         }
@@ -664,16 +666,43 @@ static bool collect_fast_pair_edges(Particles& p, int start, int count, double p
     edges_out.clear();
     if (count < 2) return true;
     const int cap = max_edges > 0 ? max_edges : (16 * count + 1024);
+    Etas e = etas(eta);
+    PairVel cv = pair_vel(p, p.collisional, start, start + count);
+    const int* sid = sid_ptr(p, p.collisional);
+    if (host_exec()) {
+        std::vector<double> h_dmin(count);
+        std::vector<int> h_ei(cap), h_ej(cap);
+        int h_cnt = 0;
+        PairMinK pm{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, cv.x, cv.y, cv.z, cv.k, cv.kf,
+                    {h_dmin.data()}, start, sid, G, soft2, e.ff, e.fb};
+        run_n2("cc_pair_min_host", start, count, start, count, pm);
+        auto launch_h = [&](auto coll_tag) {
+            constexpr bool COLL = decltype(coll_tag)::value;
+            EdgeK<COLL> k{{p.x.data()}, {p.y.data()}, {p.z.data()}, {p.mass.data()}, cv.x, cv.y, cv.z, cv.k, cv.kf,
+                          sid_ptr(p, COLL), h_ei.data(), h_ej.data(), &h_cnt, cap,
+                          G, soft2, e.ff, e.fb, pivot, {h_dmin.data()}, start};
+            run_n2("cc_edges_host", start, count, start, count, k);
+        };
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional) launch_h(std::true_type{}); else
+#endif
+        launch_h(std::false_type{});
+        if (h_cnt > cap) return false;
+        edges_out.reserve((size_t)h_cnt + 16);
+        for (int k = 0; k < h_cnt; k++) {
+            int a = h_ei[k] - start, b = h_ej[k] - start;
+            if (a > b) std::swap(a, b);
+            if (a >= 0 && b < count && a != b) edges_out.push_back({a, b});
+        }
+        return true;
+    }
     if ((int)cc_buf(0).extent(0) < cap) { Kokkos::realloc(cc_buf(0), cap); Kokkos::realloc(cc_buf(1), cap); }
     if (cc_buf(2).extent(0) < 1) Kokkos::realloc(cc_buf(2), 1);
     dcopy(cc_buf(2), 0);
-    Etas e = etas(eta);
     static Kokkos::View<double*> dmin("cc_dmin", 0);
     static bool hook = (Kokkos::push_finalize_hook([] { dmin = Kokkos::View<double*>(); }), true);
     (void)hook;
     if ((int)dmin.extent(0) < count) Kokkos::realloc(dmin, count);
-    PairVel cv = pair_vel(p, p.collisional, start, start + count);
-    const int* sid = sid_ptr(p, p.collisional);
     const TreeMode mode = tree_mode(count);
     if ( mode != TreeMode::None ) {
         auto run_tree_edges = [&](auto exec_tag) {
@@ -780,19 +809,33 @@ std::vector<int> cc_components(Particles& p, int start, int count, double pivot,
         sizes[comp_of_root[root[k]]]++;
     }
     if (sizes.size() == 1) return sizes;
-    // HHS_CC_MIN: the small components (on the GPU each a chain of launch-bound calls) become one group after the
-    // large ones; a union of components is still a valid split (its internal pairs move from this level's kicks
-    // into its own recursion), and the same rule keeps it whole further down
-    if (min_size > 0) {
+    // HHS_CC_MIN: batch tiny components (`< min_size`) into bounded buckets of at most `bucket_cap = max(min_size, 64)`
+    // particles instead of one unbounded mega-group. At N=1M with hundreds of fast binaries, an unbounded group grew
+    // to thousands of particles (> HOST_SUBTREE_MAX) and stayed on the GPU down to L18; capping each bucket at <=64
+    // hands ~30 binaries per copy into HostSubtree, where `host_exec()` (`min_size = 0`) splits them in L1 cache!
+    if (min_size > 0 && !host_exec()) {
         const int nc = (int)sizes.size();
-        int n_small = 0, group = -1;
+        int n_small = 0;
         for (int c = 0; c < nc; c++) if (sizes[c] < min_size) n_small++;
         if (n_small >= 2) {
+            const int bucket_cap = std::max(min_size, host_subtree_max > 0 ? host_subtree_max : 64);
             std::vector<int> remap(nc), merged;
-            for (int c = 0; c < nc; c++) if (sizes[c] >= min_size) { remap[c] = (int)merged.size(); merged.push_back(sizes[c]); }
-            group = (int)merged.size();
-            merged.push_back(0);
-            for (int c = 0; c < nc; c++) if (sizes[c] < min_size) { remap[c] = group; merged[group] += sizes[c]; }
+            for (int c = 0; c < nc; c++) {
+                if (sizes[c] >= min_size) {
+                    remap[c] = (int)merged.size();
+                    merged.push_back(sizes[c]);
+                }
+            }
+            int cur_bucket = -1;
+            for (int c = 0; c < nc; c++) {
+                if (sizes[c] >= min_size) continue;
+                if (cur_bucket < 0 || merged[cur_bucket] + sizes[c] > bucket_cap) {
+                    cur_bucket = (int)merged.size();
+                    merged.push_back(0);
+                }
+                remap[c] = cur_bucket;
+                merged[cur_bucket] += sizes[c];
+            }
             for (int r = 0; r < count; r++) if (comp_of_root[r] >= 0) comp_of_root[r] = remap[comp_of_root[r]];
             sizes = std::move(merged);
             if (sizes.size() == 1) return sizes;
@@ -802,9 +845,14 @@ std::vector<int> cc_components(Particles& p, int start, int count, double pivot,
     for (size_t c = 1; c < sizes.size(); c++) offs[c] = offs[c - 1] + sizes[c - 1];
     order.resize(count);
     for (int k = 0; k < count; k++) order[offs[comp_of_root[root[k]]]++] = start + k;
-    auto hs = host_copy(p.scratch_i);
-    for (int k = 0; k < count; k++) hs(k) = order[k];
-    dcopy(p.scratch_i, hs.v);
+    if (host_exec()) {
+        int* si = p.scratch_i.data();
+        for (int k = 0; k < count; k++) si[k] = order[k];
+    } else {
+        auto hs = host_copy(p.scratch_i);
+        for (int k = 0; k < count; k++) hs(k) = order[k];
+        dcopy(p.scratch_i, hs.v);
+    }
     p.apply_permutation(start, count);
     return sizes;
 }

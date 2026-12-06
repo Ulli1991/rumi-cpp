@@ -238,10 +238,11 @@ HostSubtree& host_subtree() {
 }  // namespace
 
 // Whether a set of `count` particles runs as a host subtree here: local path (no MPI distribution, no tree), and
-// none of the experiments the host copy does not carry (integer positions, HHS_CC buffers)
+// no integer positions (the host copy runs direct O(c^2) recursion for c <= HOST_SUBTREE_MAX with host_exec() == true,
+// bypassing device HHS_CC buffers cleanly while outer levels still split fast sets via HHS_CC!)
 bool host_subtree_eligible(const Particles& p, int count, bool use_mpi, bool tree_eligible, int depth) {
     if (host_subtree_max <= 0 || count > host_subtree_max || host_exec() || use_mpi || tree_eligible) return false;
-    if (use_integer_positions || hhs_cc) return false;
+    if (use_integer_positions) return false;
     if (use_fmm && fmm_hhs_mode >= 1 && (depth == 0 || fmm_hhs_mode >= 3) && count >= fmm_threshold) return false;
 #ifdef ENABLE_COLLISIONAL
 #endif

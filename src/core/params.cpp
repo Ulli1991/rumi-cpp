@@ -281,7 +281,7 @@ const std::vector<ParamSpec> kParams = {
      "Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, "
      "300000 with FLYBY_CM_VELOCITY)"},
     {"TREE_NGB_MIN_N", I, "-1", "Performance and parallelism", INTERNAL, "",
-     "The same for the neighbour search (-1: host builds 2048, GPU 32768)"},
+     "The same for the 27-cell hash neighbour search (-1: host builds 2048, GPU/APU 4096)"},
     {"TREE_DT_CPU_MAX", I, "0", "Performance and parallelism", INTERNAL, "",
      "Host-thread tree search for sets up to this size (host builds / APUs; 0: off)"},
     {"TREE_DT_VC_FAC", D, "30.0", "Performance and parallelism", INTERNAL, "",

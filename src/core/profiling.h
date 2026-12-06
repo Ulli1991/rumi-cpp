@@ -704,6 +704,15 @@ struct StepProfiler {
         double pct = 100.0 * (total_mem - free_mem) / (double)total_mem;
         std::printf("  CUDA device: %.0f MB used / %.0f MB total (%.1f%%)\n",
                     used_mb, total_mb, pct);
+#elif defined(KOKKOS_ENABLE_HIP)
+        size_t free_mem = 0, total_mem = 0;
+        if (hipMemGetInfo(&free_mem, &total_mem) == hipSuccess && total_mem > 0) {
+            double used_mb = (total_mem - free_mem) / (1024.0 * 1024.0);
+            double total_mb = total_mem / (1024.0 * 1024.0);
+            double pct = 100.0 * (total_mem - free_mem) / (double)total_mem;
+            std::printf("  HIP device (rank 0): %.0f MB used / %.0f MB total (%.1f%%)\n",
+                        used_mb, total_mb, pct);
+        }
 #endif
 
         std::printf("\n");

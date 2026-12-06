@@ -137,7 +137,7 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     tree_dt_min_n = cfg.get_int("TREE_DT_MIN_N");        // -1: the build's default
     if (tree_dt_min_n < 0) tree_dt_min_n = dt_default;
     tree_ngb_min_n = cfg.get_int("TREE_NGB_MIN_N");
-    if (tree_ngb_min_n < 0) tree_ngb_min_n = host_build ? 2048 : 32768;
+    if (tree_ngb_min_n < 0) tree_ngb_min_n = host_build ? 2048 : 4096;
     tree_dt_cpu_max = cfg.get_int("TREE_DT_CPU_MAX");
     tree_dt_vc_fac = cfg.get_double("TREE_DT_VC_FAC");
 
