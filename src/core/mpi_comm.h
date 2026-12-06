@@ -95,6 +95,11 @@ void reduce_min_max_sum(const double* in, double* mn, double* mx, double* sum, i
 // Check if MPI is active (compiled with MPI and size > 1)
 bool is_distributed();
 
+// Scoped / global toggle for rank-local disjoint particle subsets (DOMAIN_DECOMP),
+// disabling replicated-particle intra-node shared-memory subsystem work-stealing collectives.
+bool domain_local_mode();
+void set_domain_local_mode(bool v);
+
 } // namespace MPIComm
 
 // =============================================================================

@@ -41,6 +41,24 @@ void fmm_let_accelerations_and_gradient(DomainParticles& dom, const FmmParams& p
                                         Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
                                         FmmLetStats* stats = nullptr);
 
+// Collective subset & bipartite S <-> F cross LET-FMM operators for multi-depth HHS-FSI over DomainParticles:
+//   Each rank passes its local active slice [i0_loc, i0_loc + n_loc) inside [0, dom.N_owned).
+//   - Self-force / self-gradient: pass cross_split_loc = -1 (default via prm.cross_split < 0).
+//   - Bipartite cross S <-> F: S_loc = [i0_loc, i0_loc + slow_count_loc), F_loc = [i0_loc + slow_count_loc, i0_loc + n_loc).
+//     Slow sinks receive forces/gradients exclusively from global F, and fast sinks exclusively from global S!
+void fmm_let_subset_accelerations(DomainParticles& dom, int i0_loc, int n_loc, const FmmParams& prm,
+                                  FmmLetStats* stats = nullptr);
+void fmm_let_subset_accelerations_and_gradient(DomainParticles& dom, int i0_loc, int n_loc, const FmmParams& prm,
+                                               double coeff_dt2,
+                                               Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
+                                               FmmLetStats* stats = nullptr);
+void fmm_let_cross_accelerations(DomainParticles& dom, int slow_start_loc, int slow_count_loc, int fast_count_loc,
+                                 const FmmParams& prm, FmmLetStats* stats = nullptr);
+void fmm_let_cross_accelerations_and_gradient(DomainParticles& dom, int slow_start_loc, int slow_count_loc, int fast_count_loc,
+                                              const FmmParams& prm, double coeff_dt2,
+                                              Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
+                                              FmmLetStats* stats = nullptr);
+
 // Distributed LET-FMM scalar gravitational potential phi[0..dom.N_owned)
 void fmm_let_potential(DomainParticles& dom, const FmmParams& prm, Kokkos::View<double*> phi,
                        FmmLetStats* stats = nullptr);

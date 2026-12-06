@@ -181,6 +181,10 @@ bool is_distributed() {
 #endif
 }
 
+static bool s_domain_local_mode = false;
+bool domain_local_mode() { return s_domain_local_mode; }
+void set_domain_local_mode(bool v) { s_domain_local_mode = v; }
+
 } // namespace MPIComm
 
 // =============================================================================
@@ -551,18 +555,33 @@ MpiTransport parse_mpi_transport(const std::string& s) {
 }
 
 #if defined(USE_MPI) && defined(USE_NCCL)
-// One NCCL communicator over MPI_COMM_WORLD, created at the first gather (after Kokkos chose the device)
+// One NCCL/RCCL communicator over MPI_COMM_WORLD, created at the first gather (after Kokkos chose the device).
+// Returns nullptr if initialization fails (e.g. isolated ROCR_VISIBLE_DEVICES on single-node Slurm), allowing
+// graceful fallback to MPI-3 shared-memory / host transport without aborting the run!
 static ncclComm_t nccl_comm() {
     static ncclComm_t comm = nullptr;
-    if (!comm) {
-        ncclUniqueId id;
-        if (MPIComm::rank() == 0) ncclGetUniqueId(&id);
-        MPI_CHECK(MPI_Bcast(&id, sizeof id, MPI_BYTE, 0, MPIComm::comm()));
-        if (ncclCommInitRank(&comm, MPIComm::size(), id, MPIComm::rank()) != ncclSuccess) {
-            std::fprintf(stderr, "ncclCommInitRank failed\n");
-            MPI_Abort(MPI_COMM_WORLD, 1);
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        ncclUniqueId id{};
+        ncclResult_t rc = ncclSuccess;
+        if (MPIComm::rank() == 0) rc = ncclGetUniqueId(&id);
+        int ok_loc = (rc == ncclSuccess) ? 1 : 0, ok_all = 0;
+        MPI_CHECK(MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_MIN, MPIComm::comm()));
+        if (ok_all) {
+            MPI_CHECK(MPI_Bcast(&id, sizeof id, MPI_BYTE, 0, MPIComm::comm()));
+            rc = ncclCommInitRank(&comm, MPIComm::size(), id, MPIComm::rank());
+            ok_loc = (rc == ncclSuccess && comm != nullptr) ? 1 : 0;
+            MPI_CHECK(MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_MIN, MPIComm::comm()));
         }
-        Kokkos::push_finalize_hook([] { ncclCommDestroy(comm); comm = nullptr; });
+        if (!ok_all) {
+            if (comm) { ncclCommDestroy(comm); comm = nullptr; }
+            if (MPIComm::rank() == 0)
+                std::fprintf(stderr, "WARNING: ncclCommInitRank unavailable; falling back to MPI_TRANSPORT = host/shm\n");
+            mpi_transport = MpiTransport::Host;
+            return nullptr;
+        }
+        Kokkos::push_finalize_hook([] { if (comm) { ncclCommDestroy(comm); comm = nullptr; } });
     }
     return comm;
 }
@@ -641,7 +660,15 @@ void DistributedParticles::allgather_fields(const int* seg_start, const int* seg
         mpi_displs[r] = r == 0 ? 0 : mpi_displs[r - 1] + mpi_counts[r - 1];
     }
     const int n_send = mpi_counts[me], n_recv = nf * total;
-    const bool nccl = mpi_transport == MpiTransport::Nccl;
+    bool nccl = mpi_transport == MpiTransport::Nccl;
+#if defined(USE_MPI) && defined(USE_NCCL)
+    if (nccl && (!MPIComm::all_same_node() || !MPIComm::shm_enabled() || !kHostAccessibleDevice)) {
+        if (!nccl_comm()) nccl = false;
+    } else if (nccl && MPIComm::all_same_node() && MPIComm::shm_enabled() && kHostAccessibleDevice) {
+        // On unified-memory APU nodes (MI300A), intra-node MPI-3 shared memory is direct zero-copy HBM!
+        nccl = false;
+    }
+#endif
     const bool use_shm = !nccl && MPIComm::all_same_node() && MPIComm::shm_enabled();
 
     // fields: 0 = dt_adapt, 1 = ax, 2 = ay, 3 = az, 4 = grad_mag

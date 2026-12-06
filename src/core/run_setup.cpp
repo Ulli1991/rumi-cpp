@@ -95,10 +95,13 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
         return 1;
     }
     const bool domain_decomp = cfg.get_bool("DOMAIN_DECOMP");
-    if (domain_decomp && (!use_fmm || cfg.get_str("INTEGRATOR") != "fsi")) {
+    if (domain_decomp && !use_fmm) {
         if (MPIComm::rank() == 0)
-            std::fprintf(stderr, "ERROR: DOMAIN_DECOMP = true requires INTEGRATOR = fsi and USE_FMM = true\n");
+            std::fprintf(stderr, "ERROR: DOMAIN_DECOMP = true requires USE_FMM = true (INTEGRATOR = fsi or hhs)\n");
         return 1;
+    }
+    if (domain_decomp && cfg.get_str("INTEGRATOR") == "hhs" && fmm_hhs_mode == 0) {
+        fmm_hhs_mode = 3;  // default DOMAIN_DECOMP + hhs to all_depths LET-FMM
     }
     if (use_fmm) {
         if (use_tree) {

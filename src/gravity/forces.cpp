@@ -58,10 +58,11 @@ PairVelocities pair_velocities(Particles& p, int lo, int hi) {
         static DualBuf<double> bx("cm_vx"), by("cm_vy"), bz("cm_vz"), bk("cm_k"), bf("cm_kf");
         static bool hook = (Kokkos::push_finalize_hook([] { for (auto* b : {&bx, &by, &bz, &bk, &bf}) b->release(); }), true);
         (void)hook;
+        const int cap = std::max(p.N, hi);
         Kokkos::View<double*> cx, cy, cz;
-        if (flyby_cm_velocity) { cx = bx.get(p.N); cy = by.get(p.N); cz = bz.get(p.N); }
-        Kokkos::View<double*> ck = bk.get(p.N), cf = bf.get(p.N);
-        g_subsystem_mgr.fill_cm_velocity(p, std::max(lo, 0), std::min(hi, p.N), cx, cy, cz, ck, cf, tol,
+        if (flyby_cm_velocity) { cx = bx.get(cap); cy = by.get(cap); cz = bz.get(cap); }
+        Kokkos::View<double*> ck = bk.get(cap), cf = bf.get(cap);
+        g_subsystem_mgr.fill_cm_velocity(p, std::max(lo, 0), std::max(p.N, hi), cx, cy, cz, ck, cf, tol,
                                          g_collisional.tidal_step_res, flyby_cm_velocity);
         double* k = tol > 0.0 ? ck.data() : nullptr;
         double* kf = tol > 0.0 ? cf.data() : nullptr;
@@ -116,11 +117,11 @@ bool check_tree() {
 }
 
 struct TreeStats {
-    long long dt_calls = 0, dt_sinks = 0, dt_pairs = 0, dt_n2_pairs = 0, ngb_calls = 0, ngb_pairs = 0, checked = 0;
+    long long dt_calls = 0, dt_sinks = 0, dt_pairs = 0, dt_n2_pairs = 0, ngb_calls = 0, ngb_pairs = 0, ngb_regrows = 0, checked = 0;
     ~TreeStats() {
         if (dt_calls + ngb_calls == 0) return;
-        std::printf("TREE_DT: dt calls=%lld sinks=%lld pairs=%lld (N^2 %lld) ngb calls=%lld pairs=%lld checked=%lld\n",
-                    dt_calls, dt_sinks, dt_pairs, dt_n2_pairs, ngb_calls, ngb_pairs, checked);
+        std::printf("TREE_DT: dt calls=%lld sinks=%lld pairs=%lld (N^2 %lld) ngb calls=%lld pairs=%lld regrows=%lld checked=%lld\n",
+                    dt_calls, dt_sinks, dt_pairs, dt_n2_pairs, ngb_calls, ngb_pairs, ngb_regrows, checked);
         std::fflush(stdout);
     }
 } g_tree_stats;
@@ -618,6 +619,11 @@ void neighbor_search_subset(Particles& p, int start, int count,
                             double G, double r_ngb, double r_ngb_max,
                             double pivot_dt) {
     if (count <= 1) return;
+    // Pre-size ngb pair capacity to avoid initial overflow + full re-run at N >= 1e5..1e6!
+    if (g_subsystem_mgr.max_ngb_pairs < count + 1024) {
+        g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, count * 3 / 2 + 1024));
+        g_subsystem_mgr.reset_ngb_count();
+    }
     if (tree_mode(count, tree_ngb_min_n) != TreeMode::None) g_tree_stats.ngb_calls++;   // once per search (a buffer overflow repeats it)
     neighbor_search_kernel(p, start, count, G, r_ngb, r_ngb_max, pivot_dt);
     // The kernel counts every pair but stores only max_ngb_pairs: an overflow would silently drop pairs
@@ -625,6 +631,8 @@ void neighbor_search_subset(Particles& p, int start, int count,
     int n_found = 0;
     dcopy(n_found, Kokkos::subview(g_subsystem_mgr.ngb_count, 0));
     if (n_found > g_subsystem_mgr.max_ngb_pairs) {
+        g_tree_stats.ngb_regrows++;
+        g_subsystem_mgr.step_ngb_regrows++;
         g_subsystem_mgr.allocate_ngb_buffers(2 * n_found);
         g_subsystem_mgr.reset_ngb_count();
         neighbor_search_kernel(p, start, count, G, r_ngb, r_ngb_max, pivot_dt);

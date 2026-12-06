@@ -106,8 +106,12 @@ void compute_global_acceleration_and_timestep(Particles& p, double G, double sof
 void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
                                                  double G, double soft2, double eta);
 
-// Phase 3 DomainParticles + LET-FMM 4th-order symplectic FSI step and diagnostics (O(N_total / R) RAM per rank)
+// Phase 3 DomainParticles + LET-FMM 4th-order symplectic FSI & multi-depth collisional HHS-FSI steps (O(N_total / R) RAM per rank)
 void fsi_step_domain_let(DomainParticles& dom, double G, double soft2, double dt, bool forces_valid = false);
+void fsi_step_domain_let_subset(DomainParticles& dom, int start_loc, int count_loc,
+                                double G, double soft2, double dt, bool forces_valid = false);
+void hhs_fsi_step_domain_let(DomainParticles& dom, double pivot_dt,
+                             double G, double soft2, double dt_min, double eta);
 double compute_domain_let_total_energy(DomainParticles& dom, double G, double soft2, double* ke_out = nullptr, double* pe_out = nullptr);
 
 // Release global Kokkos Views held by the integrator (call before Kokkos::finalize)

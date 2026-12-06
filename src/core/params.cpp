@@ -25,7 +25,7 @@ const std::vector<ParamSpec> kParams = {
     {"DT_MAX_MYR", D, "1.6e-3", "Run", USER, "",
      "Integration interval (Myr): the level-0 step; diagnostics, restarts and snapshots count these steps"},
     {"PRESET", S, "production", "Run", USER, "production|cluster|large_cluster",
-     "Accuracy defaults: production (the table defaults), cluster (FLYBY_CM_EPS = 1e-7, ETA_RESTART = 0; N <~ 1e4 star clusters), or large_cluster (FLYBY_CM_VELOCITY = true, TIDAL_FLOOR_ADAPT = true, USE_FMM = true, FMM_HHS_MODE = all_depths, FMM_POTENTIAL = on, HHS_CC = true, HHS_CC_MIN = 32, ETA_RESTART = 0; N >= 1e4 clusters)"},
+     "Accuracy defaults: production (the table defaults), cluster (FLYBY_CM_EPS = 1e-7, ETA_RESTART = 0; N <~ 1e4 star clusters), or large_cluster (FLYBY_CM_EPS = 1e-7, FLYBY_CM_VELOCITY = true, TIDAL_FLOOR_ADAPT = true, USE_FMM = true, FMM_HHS_MODE = depth0_slow on GPU / all_depths on CPU, FMM_THRESHOLD = 262144 on GPU / 10000 on CPU, FMM_POTENTIAL = on, HHS_CC = true, HHS_CC_MIN = 32, ETA_RESTART = 0; N >= 1e4 clusters)"},
     {"UNIT_SYSTEM", S, "astro", "Run", USER, "astro|nbody|custom",
      "Unit system: astro (pc, Msun, km/s; G = 4.300917e-3), nbody (Henon N-body units, G = 1; scale-free unless CGS scales given), or custom (UNIT_LENGTH_IN_CM, UNIT_MASS_IN_G, UNIT_VELOCITY_IN_CM_PER_S)"},
     {"UNIT_LENGTH_IN_CM", D, "0", "Run", EXPERT, "",
@@ -276,7 +276,7 @@ const std::vector<ParamSpec> kParams = {
     {"FMM_POTENTIAL", S, "auto", "Performance and parallelism", EXPERIMENT, "off|auto|on",
      "Potential energy & snapshot potential via O(N) conservative FMM when USE_FMM is enabled: off = always exact O(N^2); auto = FMM for N >= 100000, exact O(N^2) below; on = FMM whenever N >= FMM_THRESHOLD"},
     {"DOMAIN_DECOMP", B, "false", "Performance and parallelism", EXPERIMENT, "",
-     "Spatial 3D Morton domain decomposition + Locally Essential Tree (LET-FMM) with O(N_total / R) RAM per MPI rank (INTEGRATOR = fsi with USE_FMM = true)"},
+     "Spatial 3D Morton domain decomposition + Locally Essential Tree (LET-FMM) with O(N_total / R) RAM per MPI rank (INTEGRATOR = fsi or hhs with USE_FMM = true)"},
     {"TREE_DT_MIN_N", I, "-1", "Performance and parallelism", INTERNAL, "",
      "Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, "
      "300000 with FLYBY_CM_VELOCITY)"},
@@ -409,8 +409,14 @@ const std::vector<DebugEnvSpec> kDebugEnv = {
 // PRESET = cluster / large_cluster: these keys take the preset value where the config file does not set them
 const std::map<std::string, std::string> kClusterPreset = {{"FLYBY_CM_EPS", "1e-7"}, {"ETA_RESTART", "0"}};
 const std::map<std::string, std::string> kLargeClusterPreset = {
+    {"FLYBY_CM_EPS", "1e-7"},
     {"FLYBY_CM_VELOCITY", "true"}, {"TIDAL_FLOOR_ADAPT", "true"}, {"USE_FMM", "true"},
-    {"FMM_HHS_MODE", "all_depths"}, {"FMM_POTENTIAL", "on"}, {"HHS_CC", "true"},
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
+    {"FMM_HHS_MODE", "depth0_slow"}, {"FMM_THRESHOLD", "262144"},
+#else
+    {"FMM_HHS_MODE", "all_depths"},
+#endif
+    {"FMM_POTENTIAL", "on"}, {"HHS_CC", "true"},
     {"HHS_CC_MIN", "32"}, {"ETA_RESTART", "0"}};
 
 const char* type_name(ParamType t) {

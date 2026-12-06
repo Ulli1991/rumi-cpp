@@ -1170,7 +1170,8 @@ void logh_integrate_batch_gpu(SubsystemBatch& batch, double G, double eta_gbs) {
                                          : 2;
     (void)shm_steal_min;
 #ifdef USE_MPI
-    const bool use_mpi_shm_steal = MPIComm::is_distributed() && MPIComm::all_same_node() && MPIComm::shm_enabled() &&
+    const bool use_mpi_shm_steal = MPIComm::is_distributed() && !MPIComm::domain_local_mode() &&
+                                   MPIComm::all_same_node() && MPIComm::shm_enabled() &&
                                    !gauss_irk_on() && n_sub >= shm_steal_min;
 #else
     const bool use_mpi_shm_steal = false;

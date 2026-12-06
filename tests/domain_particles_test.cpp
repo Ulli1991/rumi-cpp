@@ -407,6 +407,131 @@ int run_suite() {
             check("LET-FMM prunes remote particles (imported_particles < N_remote)",
                   st_ag.n_imported_particles < (N_tot - dom.N_owned) && st_ag.n_imported_cells > 0);
         }
+
+        // 3b. Bipartite S <-> F Cross LET-FMM Pass-1 acceleration + Pass-2 analytical Rantala gradient across ranks!
+        //     Split each rank's owned slice at `slow_loc = (2 * dom.N_owned) / 3` (leaving rank 1 with fast_loc == 0
+        //     if we stress asymmetric splits!) and verify against exact O(N_slow * N_fast) reference!
+        const int i0_sub = std::min(4, dom.N_owned);
+        const int n_sub  = dom.N_owned - i0_sub;
+        const int slow_loc = (my_rank == 1 && n_ranks > 1) ? n_sub : (2 * n_sub) / 3;
+        const int fast_loc = n_sub - slow_loc;
+
+        // Broadcast global group membership (-1 = inactive < i0_sub, 0 = slow, 1 = fast) by `orig_index` to compute exact reference
+        std::vector<int> loc_grp_by_t(N_tot, -1), glob_grp_by_t(N_tot, -1);
+        for (int k = 0; k < n_sub; k++) {
+            const int ti = pid_to_t[h_orig(i0_sub + k)];
+            loc_grp_by_t[ti] = (k < slow_loc) ? 0 : 1;
+        }
+#ifdef USE_MPI
+        if (MPIComm::is_distributed()) {
+            MPI_Allreduce(loc_grp_by_t.data(), glob_grp_by_t.data(), N_tot, MPI_INT, MPI_MAX, MPIComm::comm());
+        } else
+#endif
+        {
+            glob_grp_by_t = loc_grp_by_t;
+        }
+
+        std::vector<double> cref_ax(N_tot, 0.0), cref_ay(N_tot, 0.0), cref_az(N_tot, 0.0);
+        std::vector<double> cref_gx(N_tot, 0.0), cref_gy(N_tot, 0.0), cref_gz(N_tot, 0.0);
+        for (int i = 0; i < N_tot; i++) {
+            if (glob_grp_by_t[i] < 0) continue;
+            double axi = 0.0, ayi = 0.0, azi = 0.0;
+            for (int j = 0; j < N_tot; j++) {
+                if (j == i || glob_grp_by_t[j] < 0 || glob_grp_by_t[j] == glob_grp_by_t[i]) continue;
+                const bool same_sid = use_coll && (truth[i].sid >= 0 && truth[i].sid == truth[j].sid);
+                if (same_sid) continue;
+                const double dx = truth[j].x - truth[i].x;
+                const double dy = truth[j].y - truth[i].y;
+                const double dz = truth[j].z - truth[i].z;
+                const double r2 = dx * dx + dy * dy + dz * dz;
+                const double ir = 1.0 / std::sqrt(r2), ir3 = ir * ir * ir;
+                axi += G * truth[j].mass * ir3 * dx;
+                ayi += G * truth[j].mass * ir3 * dy;
+                azi += G * truth[j].mass * ir3 * dz;
+            }
+            cref_ax[i] = axi; cref_ay[i] = ayi; cref_az[i] = azi;
+        }
+        for (int i = 0; i < N_tot; i++) {
+            if (glob_grp_by_t[i] < 0) continue;
+            double gxi = 0.0, gyi = 0.0, gzi = 0.0;
+            for (int j = 0; j < N_tot; j++) {
+                if (j == i || glob_grp_by_t[j] < 0 || glob_grp_by_t[j] == glob_grp_by_t[i]) continue;
+                const bool same_sid = use_coll && (truth[i].sid >= 0 && truth[i].sid == truth[j].sid);
+                if (same_sid) continue;
+                const double dx = truth[j].x - truth[i].x;
+                const double dy = truth[j].y - truth[i].y;
+                const double dz = truth[j].z - truth[i].z;
+                const double dax = cref_ax[j] - cref_ax[i];
+                const double day = cref_ay[j] - cref_ay[i];
+                const double daz = cref_az[j] - cref_az[i];
+                const double r2 = dx * dx + dy * dy + dz * dz;
+                const double ir = 1.0 / std::sqrt(r2), ir3 = ir * ir * ir, kv = -3.0 * ir3 * ir * ir;
+                const double rda = dx * dax + dy * day + dz * daz;
+                gxi += G * truth[j].mass * (ir3 * dax + kv * rda * dx);
+                gyi += G * truth[j].mass * (ir3 * day + kv * rda * dy);
+                gzi += G * truth[j].mass * (ir3 * daz + kv * rda * dz);
+            }
+            cref_gx[i] = coeff_dt2 * gxi;
+            cref_gy[i] = coeff_dt2 * gyi;
+            cref_gz[i] = coeff_dt2 * gzi;
+        }
+
+        Kokkos::deep_copy(d_gx, -999.0); Kokkos::deep_copy(d_gy, -999.0); Kokkos::deep_copy(d_gz, -999.0);
+        fmm_let_cross_accelerations_and_gradient(dom, i0_sub, slow_loc, fast_loc, prm, coeff_dt2, d_gx, d_gy, d_gz);
+
+        auto hc_ax = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.ax);
+        auto hc_ay = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.ay);
+        auto hc_az = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.az);
+        auto hc_gx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gx);
+        auto hc_gy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gy);
+        auto hc_gz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gz);
+
+        double ca_rms2 = 0.0, cg_rms2 = 0.0;
+        int n_act_tot = 0;
+        for (int i = 0; i < N_tot; i++) {
+            if (glob_grp_by_t[i] < 0) continue;
+            n_act_tot++;
+            ca_rms2 += cref_ax[i] * cref_ax[i] + cref_ay[i] * cref_ay[i] + cref_az[i] * cref_az[i];
+            cg_rms2 += cref_gx[i] * cref_gx[i] + cref_gy[i] * cref_gy[i] + cref_gz[i] * cref_gz[i];
+        }
+        const double ca_rms = std::sqrt(ca_rms2 / std::max(1, n_act_tot));
+        const double cg_rms = std::sqrt(cg_rms2 / std::max(1, n_act_tot));
+
+        double cloc_da2 = 0.0, cloc_dg2 = 0.0, cloc_max_a = 0.0, cloc_max_g = 0.0;
+        bool prefix_untouched = true;
+        for (int k = 0; k < i0_sub; k++) {
+            if (hc_gx(k) != -999.0 || hc_gy(k) != -999.0 || hc_gz(k) != -999.0) prefix_untouched = false;
+        }
+        for (int k = 0; k < n_sub; k++) {
+            const int idx = i0_sub + k;
+            const int ti = pid_to_t[h_orig(idx)];
+            const double da2 = (hc_ax(idx) - cref_ax[ti]) * (hc_ax(idx) - cref_ax[ti]) +
+                               (hc_ay(idx) - cref_ay[ti]) * (hc_ay(idx) - cref_ay[ti]) +
+                               (hc_az(idx) - cref_az[ti]) * (hc_az(idx) - cref_az[ti]);
+            const double dg2 = (hc_gx(idx) - cref_gx[ti]) * (hc_gx(idx) - cref_gx[ti]) +
+                               (hc_gy(idx) - cref_gy[ti]) * (hc_gy(idx) - cref_gy[ti]) +
+                               (hc_gz(idx) - cref_gz[ti]) * (hc_gz(idx) - cref_gz[ti]);
+            cloc_da2 += da2;
+            cloc_dg2 += dg2;
+            cloc_max_a = std::max(cloc_max_a, std::sqrt(da2) / (ca_rms + 1e-30));
+            cloc_max_g = std::max(cloc_max_g, std::sqrt(dg2) / (cg_rms + 1e-30));
+        }
+#ifdef USE_MPI
+        if (MPIComm::is_distributed()) {
+            MPI_Allreduce(MPI_IN_PLACE, &cloc_da2,   1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+            MPI_Allreduce(MPI_IN_PLACE, &cloc_dg2,   1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+            MPI_Allreduce(MPI_IN_PLACE, &cloc_max_a, 1, MPI_DOUBLE, MPI_MAX, MPIComm::comm());
+            MPI_Allreduce(MPI_IN_PLACE, &cloc_max_g, 1, MPI_DOUBLE, MPI_MAX, MPIComm::comm());
+        }
+#endif
+        const double crms_a = std::sqrt(cloc_da2 / std::max(1, n_act_tot)) / (ca_rms + 1e-30);
+        const double crms_g = std::sqrt(cloc_dg2 / std::max(1, n_act_tot)) / (cg_rms + 1e-30);
+        if (my_rank == 0) {
+            std::printf("  [LET-FMM Cross S<->F slice] rms_acc=%.3e (max=%.3e)  rms_grad=%.3e (max=%.3e)\n",
+                        crms_a, cloc_max_a, crms_g, cloc_max_g);
+        }
+        check("LET-FMM bipartite S<->F cross acc + Pass-2 gradient on subrange match exact O(N^2)",
+              prefix_untouched && crms_a < 1e-5 && cloc_max_a < 1e-4 && crms_g < 2e-5 && cloc_max_g < 4e-4);
     }
 
 #ifdef USE_HDF5

@@ -2495,6 +2495,25 @@ def fmm_potential_and_preset(exe):
     return ok
 
 
+def domain_let_hhs_collisional(exe):
+    """Verify multi-depth collisional HHS-FSI over spatial DomainParticles + LET-FMM (DOMAIN_DECOMP = true,
+    INTEGRATOR = hhs, COLLISIONAL = true, 20% primordial binaries) on 1 or multiple MPI ranks."""
+    cfg = dict(BINARIES, PRESET="large_cluster", DOMAIN_DECOMP="true", INTEGRATOR="hhs",
+               PLUMMER_N="320", PLUMMER_M_TOTAL="200", PLUMMER_R_HALF="0.8",
+               BINARY_FRAC="0.2", BINARY_A_MIN_AU="0.5", BINARY_A_MAX_AU="100",
+               PN_ORDER="31", TOTAL_TIME_MYR="2e-4", DT_MAX_MYR="1e-4",
+               ETA="0.02", ETA_FF="0.02", ETA_FB="0.02", ETA_GRAD="0.04", GRAD_FRESH="true",
+               FMM_THRESHOLD="64", FMM_N_LEAF="16", FMM_THETA="0.45", FMM_ORDER="10",
+               FMM_MIN_FAR_SEP_PC="0.1", PRINT_INTERVAL="1", PROFILING="false")
+    out = run_output(exe, cfg)
+    ok = "DOMAIN_DECOMP + LET-FMM (hhs, collisional)" in out
+    print(f"{'ok  ' if ok else 'FAIL'} DOMAIN_DECOMP + LET-FMM collisional HHS banner present")
+    m = re.findall(r"max \|dE/E0\| = (\S+)", out)
+    de = float(m[-1]) if m else float("inf")
+    ok &= check("DOMAIN_DECOMP + LET-FMM collisional HHS max|dE/E0|", de, 5e-5)
+    return ok
+
+
 CASES = {
     # bounds ~1.3x measured with the all-slow split (FROST Alg. 3, hard-wired): 3.24e-7, 8.98e-9, 5.24e-10, order
     # 4.64 -0.1/+0.3 (without the split 5.6e-6, 1.2e-7, 8.3e-9, order 4.70); drift 1.1-1.2 (5.0 before the
@@ -3070,6 +3089,7 @@ CASES = {
                                                                          FMM_THRESHOLD="8", FMM_N_LEAF="16", FMM_THETA="0.4",
                                                                          FMM_ORDER="8", FMM_MIN_FAR_SEP_PC="0.2")),
     "fmm_potential_and_preset": lambda exe: fmm_potential_and_preset(exe),
+    "domain_let_hhs_collisional": lambda exe: domain_let_hhs_collisional(exe),
     "rankcount_fmm_potential": lambda exe: rank_count_identical(exe, "FMM_POTENTIAL=on + GRAD_FRESH=true + large_cluster, split sets",
                                                                dict(BINARIES, PRESET="large_cluster", PLUMMER_N="512",
                                                                     PLUMMER_M_TOTAL="300", PLUMMER_R_HALF="1.0",

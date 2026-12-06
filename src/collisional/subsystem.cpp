@@ -54,7 +54,7 @@ void SubsystemManager::rebuild_pid_to_idx(const Particles& p) {
             return;
         }
     }
-    auto h_pid = host_copy(p.particle_id);
+    auto h_pid = host_copy(Kokkos::subview(p.particle_id, Kokkos::make_pair(0, p.N)));
     int max_pid = 0;
     for (int i = 0; i < p.N; i++) max_pid = std::max(max_pid, h_pid(i));
     if ((int)pid_to_idx_.size() < max_pid + 1) {
@@ -69,7 +69,7 @@ void SubsystemManager::rebuild_pid_to_idx(const Particles& p) {
 }
 
 void SubsystemManager::check_pid_to_idx(const Particles& p) const {
-    auto h_pid = host_copy(p.particle_id);
+    auto h_pid = host_copy(Kokkos::subview(p.particle_id, Kokkos::make_pair(0, p.N)));
     std::vector<int> full(pid_to_idx_.size(), -1);
     for (int i = 0; i < p.N; i++) if (h_pid(i) >= 0 && h_pid(i) < (int)full.size()) full[h_pid(i)] = i;
     // A host subtree (host_exec.h) maps only its set's ids to host slots; every other id keeps its device slot
@@ -1822,6 +1822,7 @@ void SubsystemManager::reset_step_diagnostics() {
     step_secular_triples = 0;
     step_secular_peri_logh = 0;
     step_mergers = 0;
+    step_ngb_regrows = 0;
     step_subsys_collisions = 0;
     step_peri_landings = 0;
     step_peri_misses = 0;
@@ -1867,6 +1868,7 @@ void SubsystemManager::print_step_summary() const {
     if (step_mstar_joined > 0) std::printf("  mstar_joined=%d", step_mstar_joined);
     if (step_weak_split > 0) std::printf("  weak_split=%d", step_weak_split);
     if (step_sec_triple_unfixed > 0) std::printf("  sec_triple_unfixed=%d", step_sec_triple_unfixed);
+    if (step_ngb_regrows > 0) std::printf("  ngb_regrows=%d", step_ngb_regrows);
     std::printf("\n");
 
     // Integration summary
@@ -1905,4 +1907,6 @@ void SubsystemManager::print_step_summary() const {
 
 void SubsystemManager::clear() {
     active.clear();
+    map_source_ = nullptr;
+    pid_to_idx_.clear();
 }

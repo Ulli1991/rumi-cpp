@@ -206,6 +206,7 @@ struct SubsystemManager {
     int step_mstar_joined = 0;
     int step_weak_split = 0;
     int step_sec_triple_unfixed = 0;      // secular triples whose energy difference no radial velocity could take
+    int step_ngb_regrows = 0;             // neighbor-pair buffer overflows requiring regrow + re-search
     int step_n_secular = 0;
     int step_total_members = 0;
 

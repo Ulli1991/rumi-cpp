@@ -666,13 +666,19 @@ int main(int argc, char** argv) {
         }
 
         if (cfg.get_bool("DOMAIN_DECOMP")) {
-            // Phase 3 O(N_total / R) DomainParticles + Locally Essential Tree (LET-FMM) driver
+            // Phase 3 O(N_total / R) DomainParticles + Locally Essential Tree (LET-FMM) driver (fsi & collisional hhs)
             DomainParticles dom;
+            const bool is_hhs_dom = (integrator == "hhs");
+            bool coll_dom = false;
+#ifdef ENABLE_COLLISIONAL
+            coll_dom = g_collisional.enabled;
+#endif
             auto t_d0 = std::chrono::high_resolution_clock::now();
+            g_profiler.start();
             if (test == "particle_file") {
 #ifdef USE_HDF5
                 const std::string ic_path = cfg.get_str("IC_FILE");
-                if (dom.load_hdf5_striped(ic_path, false, true) != 0) {
+                if (dom.load_hdf5_striped(ic_path, coll_dom, true) != 0) {
                     if (my_rank == 0) std::fprintf(stderr, "ERROR: DOMAIN_DECOMP failed to load HDF5 IC '%s'\n", ic_path.c_str());
                     release_integrator_globals(); Kokkos::finalize(); MPIComm::finalize(); return 1;
                 }
@@ -681,29 +687,91 @@ int main(int argc, char** argv) {
                 release_integrator_globals(); Kokkos::finalize(); MPIComm::finalize(); return 1;
 #endif
             } else if (test == "plummer") {
-                // Parallel rank-striped Plummer sampling in O(N_total / R) RAM, followed by 3D Morton rebalance!
-                const int n_loc = ((my_rank + 1) * N_plummer) / n_ranks - (my_rank * N_plummer) / n_ranks;
+                // Parallel rank-striped Plummer sampling in O(N_total / R) RAM (preserving even N_loc when binary_frac > 0),
+                // tagging primordial close pairs before 3D Morton rebalance so 100% of binaries co-locate on their C.O.M. rank!
+                int n_loc = ((my_rank + 1) * N_plummer) / n_ranks - (my_rank * N_plummer) / n_ranks;
+                if (binary_frac > 0.0 && n_ranks > 1) {
+                    const int pairs_tot = N_plummer / 2;
+                    const int p0 = (my_rank * pairs_tot) / n_ranks;
+                    const int p1 = ((my_rank + 1) * pairs_tot) / n_ranks;
+                    n_loc = 2 * (p1 - p0) + (my_rank == n_ranks - 1 ? (N_plummer - 2 * pairs_tot) : 0);
+                }
+                int id_base = 0;
+#ifdef USE_MPI
+                if (MPIComm::is_distributed()) {
+                    std::vector<int> all_nloc(n_ranks, 0);
+                    MPI_CHECK(MPI_Allgather(&n_loc, 1, MPI_INT, all_nloc.data(), 1, MPI_INT, MPIComm::comm()));
+                    for (int r = 0; r < my_rank; r++) id_base += all_nloc[r];
+                }
+#endif
                 const double m_loc = M_total_msun * ((double)n_loc / std::max(1, N_plummer));
                 const double rh_use = r_half_pc > 0.0 ? r_half_pc : scic_mass_size_r_half(M_total_msun);
                 Particles p_loc;
                 if (n_loc > 0) {
                     init_plummer(p_loc, n_loc, m_loc, rh_use, seed + 10007 * my_rank, mass_dist, age_gyr, metallicity,
-                                 remove_bh, 0.0, bin_a_min_au, bin_a_max_au, false, 0, 0, 0, 0, 0, 0.0, &ic_sse_cfg, binary_pop, binary_peri_check);
-                    // Scale velocities to global cluster mass M_total_msun (virial v ~ sqrt(M_total / M_loc))
-                    const double v_scale = m_loc > 0.0 ? std::sqrt(M_total_msun / m_loc) : 1.0;
-                    const int id_base = (my_rank * N_plummer) / n_ranks;
+                                 remove_bh, binary_frac, bin_a_min_au, bin_a_max_au, false, 0, 0, 0, 0, 0, r_break_au,
+                                 &ic_sse_cfg, binary_pop, binary_peri_check);
+                    // Scale C.O.M. velocities (preserving internal binary relative velocities!) to global virial mass M_total_msun
+                    const double v_scale = (m_loc > 0.0 && n_ranks > 1) ? std::sqrt(M_total_msun / m_loc) : 1.0;
+                    auto hx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.x);
+                    auto hy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.y);
+                    auto hz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.z);
                     auto hvx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vx);
                     auto hvy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vy);
                     auto hvz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vz);
+                    auto hm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.mass);
                     auto horig = Kokkos::create_mirror_view(p_loc.orig_index);
-                    for (int i = 0; i < p_loc.N; i++) {
-                        hvx(i) *= v_scale; hvy(i) *= v_scale; hvz(i) *= v_scale;
-                        horig(i) = id_base + i;
+                    for (int i = 0; i < p_loc.N; i++) horig(i) = id_base + i;
+                    Kokkos::deep_copy(p_loc.orig_index, horig);
+#ifdef ENABLE_COLLISIONAL
+                    if (p_loc.collisional) {
+                        auto hpid = Kokkos::create_mirror_view(p_loc.particle_id);
+                        auto hsid = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.subsystem_id);
+                        for (int i = 0; i < p_loc.N; i++) { hpid(i) = id_base + i; hsid(i) = -1; }
+                        Kokkos::deep_copy(p_loc.particle_id, hpid);
+                        Kokkos::deep_copy(p_loc.subsystem_id, hsid);
+                        if (g_collisional.enabled && p_loc.N > 1) {
+                            g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, p_loc.N / 2 + 256));
+                            g_subsystem_mgr.reset_ngb_count();
+                            neighbor_search_subset(p_loc, 0, p_loc.N, G, g_collisional.r_ngb, g_collisional.r_ngb_max, dt_max);
+                            g_subsystem_mgr.det_start = 0; g_subsystem_mgr.det_count = p_loc.N;
+                            g_subsystem_mgr.detect_from_pairs(p_loc, G, dt_max, g_collisional.r_ngb, g_collisional.r_ngb_max,
+                                                              g_collisional.n_orb_secular);
+                            g_subsystem_mgr.det_count = -1;
+                            // Give globally unique initial subsystem IDs before rebalance() so C.O.M. co-location never collides across ranks!
+                            const int sid_base = my_rank * std::max(100000, N_plummer);
+                            for (auto& sub : g_subsystem_mgr.active) sub.id += sid_base;
+                            g_subsystem_mgr.update_particle_flags(p_loc);
+                        }
+                        if (v_scale != 1.0) {
+                            auto hsid2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.subsystem_id);
+                            std::unordered_map<int, std::array<double, 4>> com_v;
+                            for (int i = 0; i < p_loc.N; i++) {
+                                if (hsid2(i) >= 0) {
+                                    auto& c = com_v[hsid2(i)];
+                                    c[0] += hm(i); c[1] += hm(i) * hvx(i); c[2] += hm(i) * hvy(i); c[3] += hm(i) * hvz(i);
+                                }
+                            }
+                            for (int i = 0; i < p_loc.N; i++) {
+                                if (hsid2(i) >= 0) {
+                                    const auto& c = com_v[hsid2(i)];
+                                    const double vcx = c[1] / c[0], vcy = c[2] / c[0], vcz = c[3] / c[0];
+                                    hvx(i) = vcx * v_scale + (hvx(i) - vcx);
+                                    hvy(i) = vcy * v_scale + (hvy(i) - vcy);
+                                    hvz(i) = vcz * v_scale + (hvz(i) - vcz);
+                                } else {
+                                    hvx(i) *= v_scale; hvy(i) *= v_scale; hvz(i) *= v_scale;
+                                }
+                            }
+                        }
+                    } else
+#endif
+                    if (v_scale != 1.0) {
+                        for (int i = 0; i < p_loc.N; i++) { hvx(i) *= v_scale; hvy(i) *= v_scale; hvz(i) *= v_scale; }
                     }
                     Kokkos::deep_copy(p_loc.vx, hvx); Kokkos::deep_copy(p_loc.vy, hvy); Kokkos::deep_copy(p_loc.vz, hvz);
-                    Kokkos::deep_copy(p_loc.orig_index, horig);
                 } else {
-                    p_loc.allocate(1, false);
+                    p_loc.allocate(1, coll_dom);
                     p_loc.N = 0;
                 }
                 dom.assign_local(p_loc);
@@ -713,46 +781,128 @@ int main(int argc, char** argv) {
                 if (my_rank == 0) std::fprintf(stderr, "ERROR: DOMAIN_DECOMP supports TEST_CASE = plummer or particle_file\n");
                 release_integrator_globals(); Kokkos::finalize(); MPIComm::finalize(); return 1;
             }
+            g_profiler.stop(StepProfiler::SETUP_IC);
+
+            g_profiler.start();
             double ke0 = 0.0, pe0 = 0.0;
             const double E0 = compute_domain_let_total_energy(dom, G, soft2, &ke0, &pe0);
+#ifdef ENABLE_COLLISIONAL
+            if (coll_dom) {
+                g_collisional.e_ref = e_ref_set > 0.0 ? e_ref_set : std::fabs(E0);
+                if (ngb_mass_scaling && dom.N_total > 0) {
+                    double loc_m = 0.0, glob_m = 0.0;
+                    if (dom.N_owned > 0) {
+                        auto pm = dom.local.mass;
+                        Kokkos::parallel_reduce("dom_mref", dom.N_owned, KOKKOS_LAMBDA(int i, double& s) { s += pm(i); }, loc_m);
+                    }
+                    glob_m = loc_m;
+#ifdef USE_MPI
+                    if (MPIComm::is_distributed()) MPI_CHECK(MPI_Allreduce(&loc_m, &glob_m, 1, MPI_DOUBLE, MPI_SUM, MPIComm::comm()));
+#endif
+                    g_collisional.ngb_inv_mref = ngb_mref > 0.0 ? (1.0 / ngb_mref) : ((double)dom.N_total / std::max(1e-30, glob_m));
+                }
+                g_subsystem_mgr.clear();
+                StellarPropsCache::get().invalidate();
+                g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, dom.N_owned / 4 + 256));
+                if (dom.N_owned > 1) {
+                    g_subsystem_mgr.reset_ngb_count();
+                    neighbor_search_subset(dom.local, 0, dom.N_owned, G, g_collisional.r_ngb, g_collisional.r_ngb_max, dt_max);
+                    g_subsystem_mgr.det_start = 0; g_subsystem_mgr.det_count = dom.N_owned;
+                    g_subsystem_mgr.detect_from_pairs(dom.local, G, dt_max, g_collisional.r_ngb, g_collisional.r_ngb_max,
+                                                      g_collisional.n_orb_secular);
+                    g_subsystem_mgr.det_count = -1;
+                    g_subsystem_mgr.update_particle_flags(dom.local);
+                }
+            }
+#endif
+            g_profiler.stop(StepProfiler::SETUP_DIAG);
             auto t_d1 = std::chrono::high_resolution_clock::now();
             if (my_rank == 0) {
-                std::printf("=== RUMI++ DOMAIN_DECOMP + LET-FMM: N=%lld across %d ranks (rank 0 owned=%d) ===\n",
+                std::printf("=== RUMI++ DOMAIN_DECOMP + LET-FMM (%s%s): N=%lld across %d ranks (rank 0 owned=%d) ===\n",
+                            is_hhs_dom ? "hhs" : "fsi", coll_dom ? ", collisional" : "",
                             (long long)dom.N_total, n_ranks, dom.N_owned);
                 std::printf("Setup + rebalance + LET E0: %.3f s  (KE0=%.6e, PE0=%.6e, E0=%.6e)\n",
                             std::chrono::duration<double>(t_d1 - t_d0).count(), ke0, pe0, E0);
                 std::fflush(stdout);
             }
+            if (profiling_enabled) g_profiler.print_setup();
+
             double t = 0.0;
             int step = 0;
             bool fsi_valid = false;
             auto t_loop0 = std::chrono::high_resolution_clock::now();
             while (t < t_final) {
                 auto st0 = std::chrono::high_resolution_clock::now();
-                fsi_step_domain_let(dom, G, soft2, dt_max, fsi_valid);
-                fsi_valid = true;
+                g_step_in_progress = step + 1;
+                g_profiler.start();
+                {
+                    StepProfiler::Region r_(g_profiler, StepProfiler::HHS);
+                    if (is_hhs_dom) {
+                        hhs_fsi_step_domain_let(dom, dt_max, G, soft2, dt_min, eta);
+                        fsi_valid = false;
+                    } else {
+                        fsi_step_domain_let(dom, G, soft2, dt_max, fsi_valid);
+                        fsi_valid = true;
+                    }
+                }
+                g_profiler.stop(StepProfiler::STEP);
                 t += dt_max;
                 step++;
                 if (step % 10 == 0) {
+#ifdef ENABLE_COLLISIONAL
+                    if (coll_dom && dom.N_owned > 0) {
+                        const int sid_base = my_rank * std::max(100000, (int)std::min<int64_t>(dom.N_total, 100000000LL));
+                        auto hsid = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                                                                        Kokkos::subview(dom.local.subsystem_id, Kokkos::make_pair(0, dom.N_owned)));
+                        for (int i = 0; i < dom.N_owned; i++) if (hsid(i) >= 0) hsid(i) += sid_base;
+                        Kokkos::deep_copy(Kokkos::subview(dom.local.subsystem_id, Kokkos::make_pair(0, dom.N_owned)), hsid);
+                    }
+#endif
                     dom.rebalance();
                     fsi_valid = false;
+#ifdef ENABLE_COLLISIONAL
+                    if (coll_dom) {
+                        g_subsystem_mgr.clear();
+                        StellarPropsCache::get().invalidate();
+                        if (dom.N_owned > 1) {
+                            g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, dom.N_owned / 4 + 256));
+                            g_subsystem_mgr.reset_ngb_count();
+                            neighbor_search_subset(dom.local, 0, dom.N_owned, G, g_collisional.r_ngb, g_collisional.r_ngb_max, dt_max);
+                            g_subsystem_mgr.det_start = 0; g_subsystem_mgr.det_count = dom.N_owned;
+                            g_subsystem_mgr.detect_from_pairs(dom.local, G, dt_max, g_collisional.r_ngb, g_collisional.r_ngb_max,
+                                                              g_collisional.n_orb_secular);
+                            g_subsystem_mgr.det_count = -1;
+                            g_subsystem_mgr.update_particle_flags(dom.local);
+                        }
+                    }
+#endif
                 }
                 auto st1 = std::chrono::high_resolution_clock::now();
                 const double sw = std::chrono::duration<double>(st1 - st0).count();
+                g_profiler.step_wall_total += sw;
+                g_profiler.step_count++;
+                g_profiler.count(StepProfiler::C_STEPS, 1);
                 if (my_rank == 0 && step <= 5) {
                     std::printf("Step %d: %.3fs, dt=%.2e Myr\n", step, sw, dt_max * g_units.time_unit_myr);
                     std::fflush(stdout);
                 }
                 if (print_interval > 0 && step % print_interval == 0) {
-                    double ke = 0.0, pe = 0.0;
-                    const double E = compute_domain_let_total_energy(dom, G, soft2, &ke, &pe);
-                    const double rel_dE = std::fabs((E - E0) / (std::fabs(E0) + 1e-30));
-                    note_dE_rel(rel_dE);
-                    if (my_rank == 0) {
-                        std::printf("  [LET diag] step=%d  t=%.4e Myr  |dE/E0|=%.3e\n",
-                                    step, t * g_units.time_unit_myr, rel_dE);
-                        std::fflush(stdout);
+                    {
+                        StepProfiler::Region r_diag_(g_profiler, StepProfiler::DIAG);
+                        double ke = 0.0, pe = 0.0;
+                        const double E = compute_domain_let_total_energy(dom, G, soft2, &ke, &pe);
+                        const double rel_dE = std::fabs((E - E0) / (std::fabs(E0) + 1e-30));
+                        note_dE_rel(rel_dE);
+                        if (my_rank == 0) {
+                            std::printf("  [LET diag] step=%d  t=%.4e Myr  N=%lld  |dE/E0|=%.3e\n",
+                                        step, t * g_units.time_unit_myr, (long long)dom.N_total, rel_dE);
+                            std::fflush(stdout);
+                        }
                     }
+                    g_profiler.report_step = step;
+                    g_profiler.report_t_myr = t * g_units.time_unit_myr;
+                    if (profiling_enabled) g_profiler.print_report((int)std::min<int64_t>(dom.N_total, INT_MAX), n_ranks);
+                    g_profiler.reset();
                 }
 #ifdef USE_HDF5
                 if (snapshot_interval > 0 && step % snapshot_interval == 0) {
@@ -776,6 +926,10 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
             dom.deallocate();
+#ifdef ENABLE_COLLISIONAL
+            g_logh_batch = SubsystemBatch();
+            g_subsystem_mgr = SubsystemManager();
+#endif
             release_integrator_globals();
             Kokkos::finalize();
             MPIComm::finalize();

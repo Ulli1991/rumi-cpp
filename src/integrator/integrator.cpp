@@ -11,9 +11,11 @@
 #include "tree.h"
 #include "fmm.h"
 #include "fmm_let.h"
+#include "domain_particles.h"
 #ifdef ENABLE_COLLISIONAL
 #include "collisional_config.h"
 #include "subsystem.h"
+#include "stellar_cache.h"
 #include "post_newtonian.h"
 #include "mergers.h"
 #include "diagnostics.h"
@@ -1383,5 +1385,827 @@ void hhs_fsi_step_distributed(DistributedParticles& dp, double pivot_dt,
         }
 #endif
     }
+}
+
+// =============================================================================
+// Phase 3 Domain-Decomposed Multi-Depth Collisional HHS-FSI over LET-FMM
+// (FROST Algorithm 3/4, Rantala et al. 2023, over DomainParticles in O(N_total / R) RAM)
+//
+// Design & Collective Invariants:
+//   1. Every MPI rank owns `dom.local[0..dom.N_owned)` (100% subsystem C.O.M. co-located!).
+//   2. At each HHS depth `d` with `pivot_dt`, all ranks collectively exchange `N_set_glob` (`int64_t`).
+//   3. When `N_set_glob <= max(fmm_threshold - 1, 2048)` (or when `use_fmm` is not active at depth `d`),
+//      the active fast set across ALL ranks is tiny (`O(N_fast_glob) << O(N_total / R)`!). We gather ONLY
+//      that tiny active subset `[start_loc, start_loc + count_loc)` into a compact temporary `Particles`
+//      buffer, run exact `fp64` `hhs_fsi_recursive` (including `HHS_CC`, `LogH+SDAR`, `Secular`, `MSTAR`,
+//      `PN`, and mergers), and scatter the updated active subset back onto each rank's owned slots!
+//   4. When `N_set_glob >= fmm_threshold` (depth 0 and any large multi-rank fast set), EVERY operator stays
+//      strictly rank-local + demand-driven `LET-FMM` + spatial `exchange_halo`:
+//        - Neighbor detection + subsystem formation on `[start_loc, start_loc + count_loc)` (100% co-located!)
+//        - Adaptive pair `dt` via local + boundary halo `compute_timestep_min_only` + `fmm_let_subset_*` (`GRAD_FRESH`)
+//        - Collective `(N_slow_glob, N_fast_glob)` pivot split so every rank takes the exact same recursion branch
+//        - `fsi_step_domain_let_subset` on `S` (with cached closing accelerations across fast substeps!)
+//        - `fmm_let_cross_accelerations` & `fmm_let_cross_accelerations_and_gradient` for `S <-> F` kicks!
+// =============================================================================
+namespace {
+
+FmmParams make_let_hhs_fmm_params(const Particles& p, double G, double soft2) {
+    FmmParams prm;
+    prm.p = fmm_order;
+    prm.theta = fmm_theta;
+    prm.n_leaf = fmm_n_leaf;
+    prm.grid_rotations = fmm_grid_rotations;
+    prm.kernel = (g_softening.spline && soft2 > 0.0) ? 2 : 0;
+    prm.eps = prm.kernel == 2 ? std::sqrt(soft2) : 0.0;
+    prm.G = G;
+    prm.min_far_sep = std::max(prm.min_far_sep, fmm_min_far_sep);
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) prm.min_far_sep = std::max(prm.min_far_sep, g_collisional.r_ngb_max);
+#endif
+    return prm;
+}
+
+struct DomSubPod {
+    int owner_rank = 0;
+    double x = 0, y = 0, z = 0;
+    int64_t ix = 0, iy = 0, iz = 0;
+    double vx = 0, vy = 0, vz = 0;
+    double cvx = 0, cvy = 0, cvz = 0;
+    double ax = 0, ay = 0, az = 0;
+    double mass = 0, dt_adapt = 0;
+    int level = 0, orig_index = 0;
+    int particle_id = 0, subsystem_id = -1, stellar_type = 1;
+    double m_zams = 0, stellar_age = 0, stellar_radius = 0, luminosity = 0, core_mass = 0;
+    double spin[3] = {0, 0, 0};
+    double spin_mag = 0, dt_level0 = 0, grad_mag = 0;
+};
+
+// Gather a small active subset `dom.local[start_loc .. start_loc + count_loc)` across ranks, run exact `hhs_fsi_recursive`
+// on rank 0 (with persistent LogH/SDAR state transferred from each rank's co-located subsystems!), and scatter back!
+int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& count_loc,
+                                  double pivot_dt, double G, double soft2, double dt_min, double eta,
+                                  bool dt_valid, int depth) {
+    Particles& p_loc = dom.local;
+    if (!MPIComm::is_distributed() || MPIComm::size() <= 1) {
+        const int rem = hhs_fsi_recursive(p_loc, nullptr, start_loc, count_loc, pivot_dt, G, soft2, dt_min, eta, dt_valid, false, depth);
+        count_loc -= rem;
+        dom.N_owned -= rem;
+        dom.N_total = dom.N_owned;
+        return rem;
+    }
+#ifdef USE_MPI
+    const int R = MPIComm::size();
+    const int my_rank = MPIComm::rank();
+    const bool coll = p_loc.collisional;
+
+    std::vector<DomSubPod> send_pod(count_loc);
+    if (count_loc > 0) {
+        auto sub = [&](auto v) {
+            return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(start_loc, start_loc + count_loc)));
+        };
+        auto hx = sub(p_loc.x), hy = sub(p_loc.y), hz = sub(p_loc.z);
+        auto hix = sub(p_loc.ix), hiy = sub(p_loc.iy), hiz = sub(p_loc.iz);
+        auto hvx = sub(p_loc.vx), hvy = sub(p_loc.vy), hvz = sub(p_loc.vz);
+        auto hcvx = sub(p_loc.cvx), hcvy = sub(p_loc.cvy), hcvz = sub(p_loc.cvz);
+        auto hax = sub(p_loc.ax), hay = sub(p_loc.ay), haz = sub(p_loc.az);
+        auto hm = sub(p_loc.mass), hdt = sub(p_loc.dt_adapt);
+        auto hlev = sub(p_loc.level), horig = sub(p_loc.orig_index);
+        for (int i = 0; i < count_loc; i++) {
+            auto& q = send_pod[i];
+            q.owner_rank = my_rank;
+            q.x = hx(i); q.y = hy(i); q.z = hz(i);
+            q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
+            q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
+            q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
+            q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
+            q.mass = hm(i); q.dt_adapt = hdt(i);
+            q.level = hlev(i); q.orig_index = horig(i);
+        }
+#ifdef ENABLE_COLLISIONAL
+        if (coll) {
+            auto hpid = sub(p_loc.particle_id), hsid = sub(p_loc.subsystem_id), hkw = sub(p_loc.stellar_type);
+            auto hmz = sub(p_loc.m_zams), hage = sub(p_loc.stellar_age), hrad = sub(p_loc.stellar_radius);
+            auto hlum = sub(p_loc.luminosity), hcore = sub(p_loc.core_mass);
+            auto hsm = sub(p_loc.spin_mag), hdt0 = sub(p_loc.dt_level0), hgm = sub(p_loc.grad_mag);
+            auto hsp = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), Kokkos::subview(p_loc.spin_vec, Kokkos::make_pair(start_loc, start_loc + count_loc), Kokkos::ALL));
+            for (int i = 0; i < count_loc; i++) {
+                auto& q = send_pod[i];
+                q.particle_id = hpid(i); q.subsystem_id = hsid(i); q.stellar_type = hkw(i);
+                q.m_zams = hmz(i); q.stellar_age = hage(i); q.stellar_radius = hrad(i);
+                q.luminosity = hlum(i); q.core_mass = hcore(i);
+                q.spin[0] = hsp(i, 0); q.spin[1] = hsp(i, 1); q.spin[2] = hsp(i, 2);
+                q.spin_mag = hsm(i); q.dt_level0 = hdt0(i); q.grad_mag = hgm(i);
+            }
+        }
+#endif
+    }
+
+    std::vector<int> cnts(R, 0), byte_cnts(R, 0), byte_disp(R, 0);
+    MPI_CHECK(MPI_Allgather(&count_loc, 1, MPI_INT, cnts.data(), 1, MPI_INT, MPIComm::comm()));
+    int tot_sub = 0;
+    for (int r = 0; r < R; r++) {
+        byte_disp[r] = tot_sub * (int)sizeof(DomSubPod);
+        byte_cnts[r] = cnts[r] * (int)sizeof(DomSubPod);
+        tot_sub += cnts[r];
+    }
+    if (tot_sub <= 0) return 0;
+
+    std::vector<DomSubPod> all_pod(my_rank == 0 ? tot_sub : 0);
+    if (my_rank == 0) {
+        if (count_loc > 0) std::memcpy(all_pod.data(), send_pod.data(), (size_t)count_loc * sizeof(DomSubPod));
+        std::vector<MPI_Request> g_reqs;
+        for (int r = 1; r < R; r++) {
+            if (cnts[r] > 0) {
+                MPI_Request rq;
+                MPI_CHECK(MPI_Irecv(reinterpret_cast<char*>(all_pod.data()) + byte_disp[r], byte_cnts[r], MPI_BYTE, r, 610, MPIComm::comm(), &rq));
+                g_reqs.push_back(rq);
+            }
+        }
+        if (!g_reqs.empty()) MPI_CHECK(MPI_Waitall((int)g_reqs.size(), g_reqs.data(), MPI_STATUSES_IGNORE));
+    } else if (count_loc > 0) {
+        MPI_CHECK(MPI_Send(send_pod.data(), count_loc * (int)sizeof(DomSubPod), MPI_BYTE, 0, 610, MPIComm::comm()));
+    }
+
+    std::vector<std::vector<DomSubPod>> ret_by_rank(R);
+    if (my_rank == 0) {
+        Particles p_sub;
+        p_sub.allocate(tot_sub, coll);
+        p_sub.N = tot_sub;
+        {
+            auto hx = Kokkos::create_mirror_view(p_sub.x), hy = Kokkos::create_mirror_view(p_sub.y), hz = Kokkos::create_mirror_view(p_sub.z);
+            auto hix = Kokkos::create_mirror_view(p_sub.ix), hiy = Kokkos::create_mirror_view(p_sub.iy), hiz = Kokkos::create_mirror_view(p_sub.iz);
+            auto hvx = Kokkos::create_mirror_view(p_sub.vx), hvy = Kokkos::create_mirror_view(p_sub.vy), hvz = Kokkos::create_mirror_view(p_sub.vz);
+            auto hcvx = Kokkos::create_mirror_view(p_sub.cvx), hcvy = Kokkos::create_mirror_view(p_sub.cvy), hcvz = Kokkos::create_mirror_view(p_sub.cvz);
+            auto hax = Kokkos::create_mirror_view(p_sub.ax), hay = Kokkos::create_mirror_view(p_sub.ay), haz = Kokkos::create_mirror_view(p_sub.az);
+            auto hm = Kokkos::create_mirror_view(p_sub.mass), hdt = Kokkos::create_mirror_view(p_sub.dt_adapt);
+            auto hlev = Kokkos::create_mirror_view(p_sub.level), horig = Kokkos::create_mirror_view(p_sub.orig_index);
+            // Encode original owner_rank inside level's high bits? Better: map permanent particle_id (or orig_index) -> owner_rank!
+            for (int i = 0; i < tot_sub; i++) {
+                const auto& q = all_pod[i];
+                hx(i) = q.x; hy(i) = q.y; hz(i) = q.z;
+                hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz;
+                hvx(i) = q.vx; hvy(i) = q.vy; hvz(i) = q.vz;
+                hcvx(i) = q.cvx; hcvy(i) = q.cvy; hcvz(i) = q.cvz;
+                hax(i) = q.ax; hay(i) = q.ay; haz(i) = q.az;
+                hm(i) = q.mass; hdt(i) = q.dt_adapt;
+                hlev(i) = q.level; horig(i) = q.orig_index;
+            }
+            Kokkos::deep_copy(p_sub.x, hx); Kokkos::deep_copy(p_sub.y, hy); Kokkos::deep_copy(p_sub.z, hz);
+            Kokkos::deep_copy(p_sub.ix, hix); Kokkos::deep_copy(p_sub.iy, hiy); Kokkos::deep_copy(p_sub.iz, hiz);
+            Kokkos::deep_copy(p_sub.vx, hvx); Kokkos::deep_copy(p_sub.vy, hvy); Kokkos::deep_copy(p_sub.vz, hvz);
+            Kokkos::deep_copy(p_sub.cvx, hcvx); Kokkos::deep_copy(p_sub.cvy, hcvy); Kokkos::deep_copy(p_sub.cvz, hcvz);
+            Kokkos::deep_copy(p_sub.ax, hax); Kokkos::deep_copy(p_sub.ay, hay); Kokkos::deep_copy(p_sub.az, haz);
+            Kokkos::deep_copy(p_sub.mass, hm); Kokkos::deep_copy(p_sub.dt_adapt, hdt);
+            Kokkos::deep_copy(p_sub.level, hlev); Kokkos::deep_copy(p_sub.orig_index, horig);
+#ifdef ENABLE_COLLISIONAL
+            if (coll) {
+                auto hpid = Kokkos::create_mirror_view(p_sub.particle_id), hsid = Kokkos::create_mirror_view(p_sub.subsystem_id), hkw = Kokkos::create_mirror_view(p_sub.stellar_type);
+                auto hmz = Kokkos::create_mirror_view(p_sub.m_zams), hage = Kokkos::create_mirror_view(p_sub.stellar_age), hrad = Kokkos::create_mirror_view(p_sub.stellar_radius);
+                auto hlum = Kokkos::create_mirror_view(p_sub.luminosity), hcore = Kokkos::create_mirror_view(p_sub.core_mass);
+                auto hsm = Kokkos::create_mirror_view(p_sub.spin_mag), hdt0 = Kokkos::create_mirror_view(p_sub.dt_level0), hgm = Kokkos::create_mirror_view(p_sub.grad_mag);
+                auto hsp = Kokkos::create_mirror_view(p_sub.spin_vec);
+                for (int i = 0; i < tot_sub; i++) {
+                    const auto& q = all_pod[i];
+                    hpid(i) = q.particle_id; hsid(i) = -1; hkw(i) = q.stellar_type;
+                    hmz(i) = q.m_zams; hage(i) = q.stellar_age; hrad(i) = q.stellar_radius;
+                    hlum(i) = q.luminosity; hcore(i) = q.core_mass;
+                    hsp(i, 0) = q.spin[0]; hsp(i, 1) = q.spin[1]; hsp(i, 2) = q.spin[2];
+                    hsm(i) = q.spin_mag; hdt0(i) = q.dt_level0; hgm(i) = q.grad_mag;
+                }
+                Kokkos::deep_copy(p_sub.particle_id, hpid); Kokkos::deep_copy(p_sub.subsystem_id, hsid); Kokkos::deep_copy(p_sub.stellar_type, hkw);
+                Kokkos::deep_copy(p_sub.m_zams, hmz); Kokkos::deep_copy(p_sub.stellar_age, hage); Kokkos::deep_copy(p_sub.stellar_radius, hrad);
+                Kokkos::deep_copy(p_sub.luminosity, hlum); Kokkos::deep_copy(p_sub.core_mass, hcore);
+                Kokkos::deep_copy(p_sub.spin_vec, hsp); Kokkos::deep_copy(p_sub.spin_mag, hsm);
+                Kokkos::deep_copy(p_sub.dt_level0, hdt0); Kokkos::deep_copy(p_sub.grad_mag, hgm);
+            }
+#endif
+            p_sub.pack_pos_range(0, tot_sub);
+            p_sub.pack_vel_range(0, tot_sub);
+        }
+
+        std::unordered_map<int, int> uid_to_owner;
+        uid_to_owner.reserve(tot_sub * 2);
+        for (const auto& q : all_pod) {
+            const int uid = coll ? q.particle_id : q.orig_index;
+            uid_to_owner[uid] = q.owner_rank;
+        }
+
+#ifdef ENABLE_COLLISIONAL
+        std::vector<Subsystem> saved_r0_subs;
+        if (coll) {
+            saved_r0_subs = g_subsystem_mgr.active;
+            StellarPropsCache::get().invalidate();
+            g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, tot_sub));
+            g_subsystem_mgr.rebuild_pid_to_idx(p_sub);
+        }
+#endif
+        // Run exact single-rank HHS recursion on `p_sub` (`dt_valid = false` recomputes fresh subsystems + exact dt on `p_sub`!)
+        const int n_rem_sub = hhs_fsi_recursive(p_sub, nullptr, 0, tot_sub, pivot_dt, G, soft2, dt_min, eta, false, false, depth);
+        int n_after = tot_sub - n_rem_sub;
+#ifdef ENABLE_COLLISIONAL
+        if (coll && range_has_ghost(p_sub, 0, n_after)) {
+            const int kg = compact_zero_mass_range(p_sub, 0, n_after);
+            n_after -= kg;
+        }
+        if (coll) {
+            StellarPropsCache::get().invalidate();
+            g_subsystem_mgr.restore_active(saved_r0_subs);
+        }
+#endif
+        // Unpack `p_sub[0..n_after)` back into `ret_by_rank[owner]`, keeping any newly bound pair co-located on one owner!
+        {
+            auto sub = [&](auto v) {
+                return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(0, n_after)));
+            };
+            auto hx = sub(p_sub.x), hy = sub(p_sub.y), hz = sub(p_sub.z);
+            auto hix = sub(p_sub.ix), hiy = sub(p_sub.iy), hiz = sub(p_sub.iz);
+            auto hvx = sub(p_sub.vx), hvy = sub(p_sub.vy), hvz = sub(p_sub.vz);
+            auto hcvx = sub(p_sub.cvx), hcvy = sub(p_sub.cvy), hcvz = sub(p_sub.cvz);
+            auto hax = sub(p_sub.ax), hay = sub(p_sub.ay), haz = sub(p_sub.az);
+            auto hm = sub(p_sub.mass), hdt = sub(p_sub.dt_adapt);
+            auto hlev = sub(p_sub.level), horig = sub(p_sub.orig_index);
+#ifdef ENABLE_COLLISIONAL
+            Kokkos::View<int*, Kokkos::HostSpace> hpid, hsid, hkw;
+            Kokkos::View<double*, Kokkos::HostSpace> hmz, hage, hrad, hlum, hcore, hsm, hdt0, hgm;
+            Kokkos::View<double*[3], Kokkos::LayoutRight, Kokkos::HostSpace> hsp;
+            if (coll) {
+                hpid = sub(p_sub.particle_id); hsid = sub(p_sub.subsystem_id); hkw = sub(p_sub.stellar_type);
+                hmz = sub(p_sub.m_zams); hage = sub(p_sub.stellar_age); hrad = sub(p_sub.stellar_radius);
+                hlum = sub(p_sub.luminosity); hcore = sub(p_sub.core_mass);
+                hsm = sub(p_sub.spin_mag); hdt0 = sub(p_sub.dt_level0); hgm = sub(p_sub.grad_mag);
+                hsp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(p_sub.spin_vec, Kokkos::make_pair(0, n_after), Kokkos::ALL));
+            }
+#endif
+            for (int i = 0; i < n_after; i++) {
+                DomSubPod q{};
+                q.x = hx(i); q.y = hy(i); q.z = hz(i);
+                q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
+                q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
+                q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
+                q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
+                q.mass = hm(i); q.dt_adapt = hdt(i);
+                q.level = hlev(i); q.orig_index = horig(i);
+#ifdef ENABLE_COLLISIONAL
+                if (coll) {
+                    q.particle_id = hpid(i); q.subsystem_id = hsid(i); q.stellar_type = hkw(i);
+                    q.m_zams = hmz(i); q.stellar_age = hage(i); q.stellar_radius = hrad(i);
+                    q.luminosity = hlum(i); q.core_mass = hcore(i);
+                    q.spin[0] = hsp(i, 0); q.spin[1] = hsp(i, 1); q.spin[2] = hsp(i, 2);
+                    q.spin_mag = hsm(i); q.dt_level0 = hdt0(i); q.grad_mag = hgm(i);
+                }
+#endif
+                const int uid = coll ? q.particle_id : q.orig_index;
+                auto it = uid_to_owner.find(uid);
+                const int dst_r = (it != uid_to_owner.end()) ? it->second : 0;
+                q.owner_rank = dst_r;
+                ret_by_rank[dst_r].push_back(q);
+            }
+        }
+        p_sub.deallocate();
+    }
+
+    std::vector<int> ret_cnts(R, 0);
+    if (my_rank == 0) {
+        for (int r = 0; r < R; r++) ret_cnts[r] = (int)ret_by_rank[r].size();
+    }
+    MPI_CHECK(MPI_Bcast(ret_cnts.data(), R, MPI_INT, 0, MPIComm::comm()));
+    const int new_count_loc = ret_cnts[my_rank];
+
+    std::vector<DomSubPod> my_ret(new_count_loc);
+    if (my_rank == 0) {
+        my_ret = std::move(ret_by_rank[0]);
+        std::vector<MPI_Request> s_reqs;
+        for (int r = 1; r < R; r++) {
+            if (ret_cnts[r] > 0) {
+                MPI_Request sq;
+                MPI_CHECK(MPI_Isend(ret_by_rank[r].data(), ret_cnts[r] * (int)sizeof(DomSubPod), MPI_BYTE, r, 611, MPIComm::comm(), &sq));
+                s_reqs.push_back(sq);
+            }
+        }
+        if (!s_reqs.empty()) MPI_CHECK(MPI_Waitall((int)s_reqs.size(), s_reqs.data(), MPI_STATUSES_IGNORE));
+    } else if (new_count_loc > 0) {
+        MPI_CHECK(MPI_Recv(my_ret.data(), new_count_loc * (int)sizeof(DomSubPod), MPI_BYTE, 0, 611, MPIComm::comm(), MPI_STATUS_IGNORE));
+    }
+
+    // Write returned active subset `[start_loc, start_loc + new_count_loc)` back into `dom.local`!
+    // Note: in HHS recursion, `[start_loc, start_loc + count_loc)` is ALWAYS the suffix `[start_loc, dom.N_owned)`!
+    const int delta_loc = count_loc - new_count_loc;
+    const int need_cap = start_loc + new_count_loc;
+    if ((int)p_loc.x.extent(0) < need_cap) {
+        // Grow `dom.local` if a cross-rank merger somehow added a remnant here (normally new_count_loc <= count_loc)
+        Particles grown;
+        grown.allocate(std::max(need_cap, dom.local_capacity * 3 / 2), coll);
+        // Copy prefix [0, start_loc)
+        if (start_loc > 0) {
+            auto cp = [&](auto dst, auto src) {
+                Kokkos::deep_copy(Kokkos::subview(dst, Kokkos::make_pair(0, start_loc)),
+                                  Kokkos::subview(src, Kokkos::make_pair(0, start_loc)));
+            };
+            cp(grown.x, p_loc.x); cp(grown.y, p_loc.y); cp(grown.z, p_loc.z);
+            cp(grown.ix, p_loc.ix); cp(grown.iy, p_loc.iy); cp(grown.iz, p_loc.iz);
+            cp(grown.vx, p_loc.vx); cp(grown.vy, p_loc.vy); cp(grown.vz, p_loc.vz);
+            cp(grown.cvx, p_loc.cvx); cp(grown.cvy, p_loc.cvy); cp(grown.cvz, p_loc.cvz);
+            cp(grown.ax, p_loc.ax); cp(grown.ay, p_loc.ay); cp(grown.az, p_loc.az);
+            cp(grown.mass, p_loc.mass); cp(grown.dt_adapt, p_loc.dt_adapt);
+            cp(grown.level, p_loc.level); cp(grown.orig_index, p_loc.orig_index);
+#ifdef ENABLE_COLLISIONAL
+            if (coll) {
+                cp(grown.particle_id, p_loc.particle_id); cp(grown.subsystem_id, p_loc.subsystem_id); cp(grown.stellar_type, p_loc.stellar_type);
+                cp(grown.m_zams, p_loc.m_zams); cp(grown.stellar_age, p_loc.stellar_age); cp(grown.stellar_radius, p_loc.stellar_radius);
+                cp(grown.luminosity, p_loc.luminosity); cp(grown.core_mass, p_loc.core_mass);
+                cp(grown.spin_mag, p_loc.spin_mag); cp(grown.dt_level0, p_loc.dt_level0); cp(grown.grad_mag, p_loc.grad_mag);
+                Kokkos::deep_copy(Kokkos::subview(grown.spin_vec, Kokkos::make_pair(0, start_loc), Kokkos::ALL),
+                                  Kokkos::subview(p_loc.spin_vec, Kokkos::make_pair(0, start_loc), Kokkos::ALL));
+            }
+#endif
+        }
+        p_loc.deallocate();
+        p_loc = grown;
+        dom.local_capacity = (int)p_loc.x.extent(0);
+    }
+
+    if (new_count_loc > 0) {
+        auto rng = Kokkos::make_pair(start_loc, start_loc + new_count_loc);
+        auto sub = [&](auto v) { return Kokkos::subview(v, rng); };
+        auto hx = Kokkos::create_mirror_view(sub(p_loc.x)), hy = Kokkos::create_mirror_view(sub(p_loc.y)), hz = Kokkos::create_mirror_view(sub(p_loc.z));
+        auto hix = Kokkos::create_mirror_view(sub(p_loc.ix)), hiy = Kokkos::create_mirror_view(sub(p_loc.iy)), hiz = Kokkos::create_mirror_view(sub(p_loc.iz));
+        auto hvx = Kokkos::create_mirror_view(sub(p_loc.vx)), hvy = Kokkos::create_mirror_view(sub(p_loc.vy)), hvz = Kokkos::create_mirror_view(sub(p_loc.vz));
+        auto hcvx = Kokkos::create_mirror_view(sub(p_loc.cvx)), hcvy = Kokkos::create_mirror_view(sub(p_loc.cvy)), hcvz = Kokkos::create_mirror_view(sub(p_loc.cvz));
+        auto hax = Kokkos::create_mirror_view(sub(p_loc.ax)), hay = Kokkos::create_mirror_view(sub(p_loc.ay)), haz = Kokkos::create_mirror_view(sub(p_loc.az));
+        auto hm = Kokkos::create_mirror_view(sub(p_loc.mass)), hdt = Kokkos::create_mirror_view(sub(p_loc.dt_adapt));
+        auto hlev = Kokkos::create_mirror_view(sub(p_loc.level)), horig = Kokkos::create_mirror_view(sub(p_loc.orig_index));
+        for (int i = 0; i < new_count_loc; i++) {
+            const auto& q = my_ret[i];
+            hx(i) = q.x; hy(i) = q.y; hz(i) = q.z;
+            hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz;
+            hvx(i) = q.vx; hvy(i) = q.vy; hvz(i) = q.vz;
+            hcvx(i) = q.cvx; hcvy(i) = q.cvy; hcvz(i) = q.cvz;
+            hax(i) = q.ax; hay(i) = q.ay; haz(i) = q.az;
+            hm(i) = q.mass; hdt(i) = q.dt_adapt;
+            hlev(i) = q.level; horig(i) = q.orig_index;
+        }
+        Kokkos::deep_copy(sub(p_loc.x), hx); Kokkos::deep_copy(sub(p_loc.y), hy); Kokkos::deep_copy(sub(p_loc.z), hz);
+        Kokkos::deep_copy(sub(p_loc.ix), hix); Kokkos::deep_copy(sub(p_loc.iy), hiy); Kokkos::deep_copy(sub(p_loc.iz), hiz);
+        Kokkos::deep_copy(sub(p_loc.vx), hvx); Kokkos::deep_copy(sub(p_loc.vy), hvy); Kokkos::deep_copy(sub(p_loc.vz), hvz);
+        Kokkos::deep_copy(sub(p_loc.cvx), hcvx); Kokkos::deep_copy(sub(p_loc.cvy), hcvy); Kokkos::deep_copy(sub(p_loc.cvz), hcvz);
+        Kokkos::deep_copy(sub(p_loc.ax), hax); Kokkos::deep_copy(sub(p_loc.ay), hay); Kokkos::deep_copy(sub(p_loc.az), haz);
+        Kokkos::deep_copy(sub(p_loc.mass), hm); Kokkos::deep_copy(sub(p_loc.dt_adapt), hdt);
+        Kokkos::deep_copy(sub(p_loc.level), hlev); Kokkos::deep_copy(sub(p_loc.orig_index), horig);
+#ifdef ENABLE_COLLISIONAL
+        if (coll) {
+            auto hpid = Kokkos::create_mirror_view(sub(p_loc.particle_id)), hsid = Kokkos::create_mirror_view(sub(p_loc.subsystem_id)), hkw = Kokkos::create_mirror_view(sub(p_loc.stellar_type));
+            auto hmz = Kokkos::create_mirror_view(sub(p_loc.m_zams)), hage = Kokkos::create_mirror_view(sub(p_loc.stellar_age)), hrad = Kokkos::create_mirror_view(sub(p_loc.stellar_radius));
+            auto hlum = Kokkos::create_mirror_view(sub(p_loc.luminosity)), hcore = Kokkos::create_mirror_view(sub(p_loc.core_mass));
+            auto hsm = Kokkos::create_mirror_view(sub(p_loc.spin_mag)), hdt0 = Kokkos::create_mirror_view(sub(p_loc.dt_level0)), hgm = Kokkos::create_mirror_view(sub(p_loc.grad_mag));
+            auto sp_sub = Kokkos::subview(p_loc.spin_vec, rng, Kokkos::ALL);
+            auto hsp = Kokkos::create_mirror_view(sp_sub);
+            for (int i = 0; i < new_count_loc; i++) {
+                const auto& q = my_ret[i];
+                hpid(i) = q.particle_id; hsid(i) = q.subsystem_id; hkw(i) = q.stellar_type;
+                hmz(i) = q.m_zams; hage(i) = q.stellar_age; hrad(i) = q.stellar_radius;
+                hlum(i) = q.luminosity; hcore(i) = q.core_mass;
+                hsp(i, 0) = q.spin[0]; hsp(i, 1) = q.spin[1]; hsp(i, 2) = q.spin[2];
+                hsm(i) = q.spin_mag; hdt0(i) = q.dt_level0; hgm(i) = q.grad_mag;
+            }
+            Kokkos::deep_copy(sub(p_loc.particle_id), hpid); Kokkos::deep_copy(sub(p_loc.subsystem_id), hsid); Kokkos::deep_copy(sub(p_loc.stellar_type), hkw);
+            Kokkos::deep_copy(sub(p_loc.m_zams), hmz); Kokkos::deep_copy(sub(p_loc.stellar_age), hage); Kokkos::deep_copy(sub(p_loc.stellar_radius), hrad);
+            Kokkos::deep_copy(sub(p_loc.luminosity), hlum); Kokkos::deep_copy(sub(p_loc.core_mass), hcore);
+            Kokkos::deep_copy(sp_sub, hsp); Kokkos::deep_copy(sub(p_loc.spin_mag), hsm);
+            Kokkos::deep_copy(sub(p_loc.dt_level0), hdt0); Kokkos::deep_copy(sub(p_loc.grad_mag), hgm);
+        }
+#endif
+        p_loc.pack_pos_range(start_loc, new_count_loc);
+        p_loc.pack_vel_range(start_loc, new_count_loc);
+    }
+    p_loc.layout_dirty_lo = 0;
+    p_loc.layout_dirty_hi = INT_MAX;
+    p_loc.layout_version++;
+
+    count_loc = new_count_loc;
+    dom.N_owned = start_loc + new_count_loc;
+    p_loc.N = dom.N_owned;
+#ifdef ENABLE_COLLISIONAL
+    if (coll) g_subsystem_mgr.rebuild_pid_to_idx(p_loc);
+#endif
+    int64_t nloc64 = dom.N_owned;
+    MPI_CHECK(MPI_Allreduce(&nloc64, &dom.N_total, 1, MPI_INT64_T, MPI_SUM, MPIComm::comm()));
+    dom.update_rank_boxes();
+    return delta_loc;
+#else
+    return 0;
+#endif
+}
+
+int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count_loc,
+                                 double pivot_dt, double G, double soft2, double dt_min, double eta,
+                                 bool dt_valid, int depth) {
+    Particles& p = dom.local;
+    int64_t loc_cnt64 = count_loc, glob_cnt = count_loc;
+#ifdef USE_MPI
+    if (MPIComm::is_distributed()) {
+        MPI_CHECK(MPI_Allreduce(&loc_cnt64, &glob_cnt, 1, MPI_INT64_T, MPI_SUM, MPIComm::comm()));
+    }
+#endif
+    if (glob_cnt <= 0) return 0;
+
+    // Small active fast subset fallback: when global active set is below `max(fmm_threshold, 256)` (e.g. binaries &
+    // close encounters at depth >= 1!), run exact fp64 N^2 + HHS_CC + LogH/SDAR/MSTAR with O(glob_cnt) tiny gather!
+    const int64_t let_thresh = std::max<int64_t>(1, fmm_threshold);
+    const bool fmm_depth_ok = use_fmm && (fmm_hhs_mode >= 1 || depth == 0) && (depth == 0 || fmm_hhs_mode >= 3);
+    if (!fmm_depth_ok || glob_cnt < let_thresh) {
+        return run_small_active_subset_exact(dom, start_loc, count_loc, pivot_dt, G, soft2, dt_min, eta, dt_valid, depth);
+    }
+
+    int n_removed_loc = 0;
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional && count_loc > 0 && range_has_ghost(p, start_loc, count_loc)) {
+        const int k = compact_zero_mass_range(p, start_loc, count_loc);
+        if (k > 0) {
+            g_subsystem_mgr.rebuild_pid_to_idx(p);
+            g_subsystem_mgr.update_particle_flags(p);
+            n_removed_loc += k;
+            count_loc -= k;
+            dom.N_owned -= k;
+            p.N = dom.N_owned;
+        }
+    }
+    if (MPIComm::is_distributed()) {
+#ifdef USE_MPI
+        int64_t nl64 = dom.N_owned;
+        MPI_CHECK(MPI_Allreduce(&nl64, &dom.N_total, 1, MPI_INT64_T, MPI_SUM, MPIComm::comm()));
+        loc_cnt64 = count_loc;
+        MPI_CHECK(MPI_Allreduce(&loc_cnt64, &glob_cnt, 1, MPI_INT64_T, MPI_SUM, MPIComm::comm()));
+#endif
+        if (glob_cnt <= 0) return n_removed_loc;
+    }
+#endif
+
+    g_profiler.record_set(depth, (int)std::min<int64_t>(glob_cnt, INT_MAX));
+    g_hhs_counters.distributed++;
+    if (depth > g_hhs_counters.max_depth) g_hhs_counters.max_depth = depth;
+    if (depth < HHSCounters::MAX_DEPTH) {
+        g_hhs_counters.dist_depth_calls[depth]++;
+        g_hhs_counters.dist_depth_count[depth] += glob_cnt;
+    }
+
+    // Base case 1: minimum timestep floor
+    if (pivot_dt * 0.5 < dt_min) {
+        fsi_step_domain_let_subset(dom, start_loc, count_loc, G, soft2, pivot_dt, false);
+        return n_removed_loc;
+    }
+
+    if (depth == 0) g_dt_root = pivot_dt;
+    bool forces_valid = false;
+    const FmmParams prm = make_let_hhs_fmm_params(p, G, soft2);
+
+    // Compute adaptive timesteps + subsystem detection on `[start_loc, start_loc + count_loc)`
+    if (!dt_valid) {
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional && count_loc > 0) {
+            g_profiler.start();
+            g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, count_loc / 4 + 256));
+            g_subsystem_mgr.reset_ngb_count();
+            if (count_loc > 1) {
+                neighbor_search_subset(p, start_loc, count_loc, G,
+                                       g_collisional.r_ngb, g_collisional.r_ngb_max, pivot_dt);
+            }
+            g_subsystem_mgr.det_start = start_loc;
+            g_subsystem_mgr.det_count = count_loc;
+            g_subsystem_mgr.detect_from_pairs(p, G, pivot_dt,
+                                              g_collisional.r_ngb, g_collisional.r_ngb_max,
+                                              g_collisional.n_orb_secular);
+            g_subsystem_mgr.det_count = -1;
+            g_subsystem_mgr.update_particle_flags(p);
+            g_subsystem_mgr.accumulate_diagnostics();
+            g_profiler.stop(StepProfiler::SUBSYSTEM_DETECT);
+        }
+#endif
+        g_profiler.start();
+                // Import spatial boundary halo when computing depth-0 pair dt so boundary close encounters across ranks are exact!
+        if (depth == 0 && start_loc == 0 && MPIComm::is_distributed()) {
+            double r_halo = 0.05 * dom.domain_span;
+#ifdef ENABLE_COLLISIONAL
+            if (p.collisional) r_halo = std::max(r_halo, 2.5 * g_collisional.r_ngb_max);
+#endif
+            const int n_halo = dom.exchange_halo(r_halo);
+            const int src_tot = count_loc + n_halo;
+            // Note: leave `p.N == dom.N_owned`! Owned subsystems are 100% co-located on `[0, dom.N_owned)`, and
+            // setting `p.N = src_tot` would let `rebuild_pid_to_idx` map halo ghosts onto `pid_to_idx_`!
+            if (count_loc > 0) {
+                if (!compute_timestep_min_only(p, 0, src_tot, G, soft2, eta, 0, count_loc)) {
+                    timestep_range(p, 0, count_loc, 0, src_tot, G, soft2, eta);
+                }
+            }
+            dom.clear_halo();
+        } else if (count_loc > 1) {
+            if (!compute_timestep_min_only(p, start_loc, count_loc, G, soft2, eta)) {
+                compute_timestep_subset(p, start_loc, count_loc, G, soft2, eta);
+            }
+        } else if (count_loc == 1) {
+            init_timesteps_max(p, start_loc, 1);
+        }
+
+        // Collective LET-FMM Pass-1 acceleration (+ Pass-2 `GRAD_FRESH` at depth == 0 when enabled!)
+        bool want_fresh = false;
+#ifdef ENABLE_COLLISIONAL
+        want_fresh = (depth == 0 && p.collisional && g_collisional.grad_fresh && g_collisional.eta_grad > 0.0);
+#endif
+        if (want_fresh) {
+            fmm_let_subset_accelerations_and_gradient(dom, start_loc, count_loc, prm, GRAD_COEFF,
+                                                      p.scratch1, p.scratch2, p.scratch3);
+#ifdef ENABLE_COLLISIONAL
+            if (p.collisional && count_loc > 0) {
+                RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+                RawView gm{p.grad_mag.data()};
+                small_for("let_grad_mag_fresh", count_loc, KOKKOS_LAMBDA(int ii) {
+                    const int i = start_loc + ii;
+                    const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+                    gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz);
+                });
+            }
+#endif
+        } else {
+            fmm_let_subset_accelerations(dom, start_loc, count_loc, prm);
+        }
+        forces_valid = can_reuse_slow_forces(p);
+
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional && count_loc > 0 && (g_collisional.eta_grad > 0.0 || g_collisional.eta_va > 0.0)) {
+            const bool fresh = g_collisional.grad_fresh && g_collisional.eta_grad > 0.0;
+            auto dt_f = raw(p.dt_adapt);
+            auto gm = raw(p.grad_mag);
+            RawView agx{p.ax.data()}, agy{p.ay.data()}, agz{p.az.data()};
+            RawView vvx{p.vx.data()}, vvy{p.vy.data()}, vvz{p.vz.data()};
+            const double eta_g = (fresh && depth > 0) ? 0.0 : g_collisional.eta_grad;
+            const double eta_va = g_collisional.eta_va;
+            small_for("let_dt_grad", count_loc, KOKKOS_LAMBDA(int ii) {
+                const int i = start_loc + ii;
+                const double a_mag = Kokkos::sqrt(agx(i)*agx(i) + agy(i)*agy(i) + agz(i)*agz(i));
+                const double v_mag = Kokkos::sqrt(vvx(i)*vvx(i) + vvy(i)*vvy(i) + vvz(i)*vvz(i));
+                const double g = gm(i);
+                if (eta_g > 0.0 && g > EPS) {
+                    if (a_mag > EPS) {
+                        const double dt_g2 = eta_g * Kokkos::sqrt(a_mag / g);
+                        if (dt_g2 < dt_f(i)) dt_f(i) = dt_g2;
+                    }
+                    if (v_mag > EPS) {
+                        const double dt_g1 = eta_g * Kokkos::cbrt(v_mag / g);
+                        if (dt_g1 < dt_f(i)) dt_f(i) = dt_g1;
+                    }
+                }
+                if (eta_va > 0.0 && a_mag > EPS && v_mag > EPS) {
+                    const double dt_va = eta_va * v_mag / a_mag;
+                    if (dt_va < dt_f(i)) dt_f(i) = dt_va;
+                }
+            });
+        }
+        if (p.collisional && depth > 0 && count_loc > 0) {
+            auto dt_f = raw(p.dt_adapt);
+            auto dt_l0 = raw(p.dt_level0);
+            small_for("let_clamp_l0", count_loc, KOKKOS_LAMBDA(int ii) {
+                const int i = start_loc + ii;
+                if (dt_f(i) > dt_l0(i)) dt_f(i) = dt_l0(i);
+            });
+        }
+#endif
+        g_profiler.stop(StepProfiler::ADAPTIVE_DT);
+
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional && count_loc > 0) {
+            g_profiler.start();
+            g_subsystem_mgr.subsystem_timesteps(p, G, g_collisional.eta_pert, depth == 0);
+            if (depth == 0) {
+                auto dt_f = raw(p.dt_adapt);
+                auto dt_l0 = raw(p.dt_level0);
+                small_for("let_copy_dt_l0", count_loc, KOKKOS_LAMBDA(int ii) {
+                    const int i = start_loc + ii;
+                    dt_l0(i) = dt_f(i);
+                });
+            }
+            if (g_collisional.c_code > 0.0) {
+                auto mergers = detect_mergers(g_subsystem_mgr, p, G, g_collisional.c_code, pivot_dt);
+                for (const auto& ev : mergers) {
+                    execute_merger(ev, p, g_subsystem_mgr, g_energy_books, G, g_collisional.c_code);
+                }
+                g_subsystem_mgr.step_mergers += (int)mergers.size();
+                if (!mergers.empty()) {
+                    const int k = compact_zero_mass_range(p, start_loc, count_loc);
+                    n_removed_loc += k;
+                    count_loc -= k;
+                    dom.N_owned -= k;
+                    p.N = dom.N_owned;
+                    g_subsystem_mgr.rebuild_pid_to_idx(p);
+                    g_subsystem_mgr.update_particle_flags(p);
+                    forces_valid = false;
+                }
+            }
+            g_profiler.stop(StepProfiler::SUBSYSTEM_DT);
+        }
+#endif
+    }
+
+    // Partition rank-local active slice `[start_loc, start_loc + count_loc)` into `slow` (`dt >= pivot_dt`) and `fast` (`dt < pivot_dt`)
+    g_profiler.start();
+    const int slow_loc = (count_loc > 0) ? partition_by_pivot(p, start_loc, count_loc, pivot_dt) : 0;
+    g_profiler.stop(StepProfiler::PARTITION);
+    const int slow_start_loc = start_loc;
+    const int fast_start_loc = start_loc + slow_loc;
+    int fast_loc = count_loc - slow_loc;
+
+    int64_t sf_loc[2] = {slow_loc, fast_loc}, sf_glob[2] = {slow_loc, fast_loc};
+#ifdef USE_MPI
+    if (MPIComm::is_distributed()) {
+        MPI_CHECK(MPI_Allreduce(sf_loc, sf_glob, 2, MPI_INT64_T, MPI_SUM, MPIComm::comm()));
+    }
+#endif
+    const int64_t N_slow_glob = sf_glob[0];
+    int64_t N_fast_glob = sf_glob[1];
+
+    // Base case 2: globally empty fast set -> two half-steps of FSI on S (FSAL-chained)
+    if (N_fast_glob == 0) {
+        const double h = pivot_dt * 0.5;
+        const bool chain_k1 = can_reuse_slow_forces(p);
+        fsi_step_domain_let_subset(dom, start_loc, count_loc, G, soft2, h, forces_valid);
+        fsi_step_domain_let_subset(dom, start_loc, count_loc, G, soft2, h, chain_k1);
+        return n_removed_loc;
+    }
+
+    // Base case 3: globally empty slow set -> two recursive half-steps on F (`dt_valid = true` on first half)
+    if (N_slow_glob == 0) {
+        const double sub_pivot = pivot_dt * 0.5;
+        n_removed_loc += hhs_fsi_domain_let_recursive(dom, start_loc, count_loc, sub_pivot, G, soft2, dt_min, eta, true, depth + 1);
+        n_removed_loc += hhs_fsi_domain_let_recursive(dom, start_loc, count_loc, sub_pivot, G, soft2, dt_min, eta, false, depth + 1);
+        return n_removed_loc;
+    }
+
+    // =========================================================================
+    // FROST Algorithm 3/4: Split Slow (S) & Fast (F) over Collective LET-FMM
+    // =========================================================================
+#ifdef ENABLE_COLLISIONAL
+    auto saved_active = g_subsystem_mgr.active;
+#endif
+
+    // Step 1: Cross-force S <-> F then kick (dt / 6)
+    g_profiler.start();
+    fmm_let_cross_accelerations(dom, slow_start_loc, slow_loc, fast_loc, prm);
+    g_profiler.stop(StepProfiler::CROSS_FORCE);
+    if (count_loc > 0) {
+        g_profiler.start();
+        if (slow_loc > 0) kick_velocities(p, slow_start_loc, slow_loc, pivot_dt * FSI_KICK);
+        if (fast_loc > 0) kick_velocities(p, fast_start_loc, fast_loc, pivot_dt * FSI_KICK);
+        g_profiler.stop(StepProfiler::DRIFT_KICK);
+    }
+
+    // Step 2: FSI half-step on slow S (`pivot_dt / 2`)
+    const bool cache_slow = can_reuse_slow_forces(p);
+    fsi_step_domain_let_subset(dom, slow_start_loc, slow_loc, G, soft2, pivot_dt * 0.5, false);
+    if (cache_slow && slow_loc > 0) save_slow_acc(depth, p, slow_start_loc, slow_loc);
+
+    // Step 3: Recurse on fast F (first half)
+    const int k1_loc = hhs_fsi_domain_let_recursive(dom, fast_start_loc, fast_loc, pivot_dt * 0.5, G, soft2, dt_min, eta, false, depth + 1);
+    n_removed_loc += k1_loc;
+    count_loc = slow_loc + fast_loc;
+
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        g_profiler.start();
+        g_subsystem_mgr.restore_active(saved_active);
+        if (!g_subsystem_mgr.active.empty()) g_subsystem_mgr.rebuild_pid_to_idx(p);
+        g_subsystem_mgr.update_particle_flags(p);
+        g_profiler.stop(StepProfiler::SUBSYSTEM_BOOKKEEP);
+    }
+#endif
+
+    // Check global fast count after Step 3 (in case mergers removed fast bodies)
+    N_fast_glob = fast_loc;
+#ifdef USE_MPI
+    if (MPIComm::is_distributed()) {
+        int64_t fl64 = fast_loc;
+        MPI_CHECK(MPI_Allreduce(&fl64, &N_fast_glob, 1, MPI_INT64_T, MPI_SUM, MPIComm::comm()));
+    }
+#endif
+
+    // Step 4: Midpoint modified cross-kick S <-> F with Pass-2 analytical Rantala gradient (2 dt / 3)
+    if (N_fast_glob > 0) {
+        g_profiler.start();
+        fmm_let_cross_accelerations_and_gradient(dom, slow_start_loc, slow_loc, fast_loc, prm,
+                                                 pivot_dt * pivot_dt * GRAD_COEFF,
+                                                 p.scratch1, p.scratch2, p.scratch3);
+        if (count_loc > 0) {
+            RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
+            RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+#ifdef ENABLE_COLLISIONAL
+            RawView gm{p.collisional ? p.grad_mag.data() : nullptr};
+            const double inv_dt2 = 1.0 / (pivot_dt * pivot_dt);
+            small_for("let_cross_grad_apply", count_loc, KOKKOS_LAMBDA(int ii) {
+                const int i = slow_start_loc + ii;
+                const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+                pax(i) += dgx; pay(i) += dgy; paz(i) += dgz;
+                if (gm.ptr) gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz) * inv_dt2;
+            });
+#else
+            small_for("let_cross_grad_apply", count_loc, KOKKOS_LAMBDA(int ii) {
+                const int i = slow_start_loc + ii;
+                pax(i) += gx(i); pay(i) += gy(i); paz(i) += gz(i);
+            });
+#endif
+        }
+        g_profiler.stop(StepProfiler::CROSS_GRAD);
+        if (count_loc > 0) {
+            g_profiler.start();
+            if (slow_loc > 0) kick_velocities(p, slow_start_loc, slow_loc, pivot_dt * FSI_MOD_KICK);
+            if (fast_loc > 0) kick_velocities(p, fast_start_loc, fast_loc, pivot_dt * FSI_MOD_KICK);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        }
+    }
+
+    // Step 5: Recurse on fast F (second half)
+    const int k2_loc = hhs_fsi_domain_let_recursive(dom, fast_start_loc, fast_loc, pivot_dt * 0.5, G, soft2, dt_min, eta, false, depth + 1);
+    n_removed_loc += k2_loc;
+    count_loc = slow_loc + fast_loc;
+
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        g_profiler.start();
+        g_subsystem_mgr.restore_active(saved_active);
+        if (!g_subsystem_mgr.active.empty()) g_subsystem_mgr.rebuild_pid_to_idx(p);
+        g_subsystem_mgr.update_particle_flags(p);
+        g_profiler.stop(StepProfiler::SUBSYSTEM_BOOKKEEP);
+    }
+#endif
+
+    int64_t rem_fast_glob = k1_loc + k2_loc;
+    N_fast_glob = fast_loc;
+#ifdef USE_MPI
+    if (MPIComm::is_distributed()) {
+        int64_t rf_in[2] = {rem_fast_glob, fast_loc}, rf_out[2] = {0, 0};
+        MPI_CHECK(MPI_Allreduce(rf_in, rf_out, 2, MPI_INT64_T, MPI_SUM, MPIComm::comm()));
+        rem_fast_glob = rf_out[0];
+        N_fast_glob = rf_out[1];
+    }
+#endif
+
+    // Step 6: Second FSI half-step on slow S (reusing cached closing self-accelerations from Step 2 when no fast mergers occurred!)
+    const bool reuse_slow = cache_slow && (rem_fast_glob == 0);
+    if (reuse_slow && slow_loc > 0) restore_slow_acc(depth, p, slow_start_loc, slow_loc);
+    fsi_step_domain_let_subset(dom, slow_start_loc, slow_loc, G, soft2, pivot_dt * 0.5, reuse_slow);
+
+    // Step 7: Closing cross-force S <-> F then kick (dt / 6)
+    if (N_fast_glob > 0) {
+        g_profiler.start();
+        fmm_let_cross_accelerations(dom, slow_start_loc, slow_loc, fast_loc, prm);
+        g_profiler.stop(StepProfiler::CROSS_FORCE);
+        if (count_loc > 0) {
+            g_profiler.start();
+            if (slow_loc > 0) kick_velocities(p, slow_start_loc, slow_loc, pivot_dt * FSI_KICK);
+            if (fast_loc > 0) kick_velocities(p, fast_start_loc, fast_loc, pivot_dt * FSI_KICK);
+            g_profiler.stop(StepProfiler::DRIFT_KICK);
+        }
+    }
+
+    return n_removed_loc;
+}
+
+}  // namespace
+
+void hhs_fsi_step_domain_let(DomainParticles& dom, double pivot_dt,
+                             double G, double soft2, double dt_min, double eta) {
+    if (dom.N_total <= 0) return;
+    struct ScopedDomLocal {
+        bool prev;
+        ScopedDomLocal() : prev(MPIComm::domain_local_mode()) { MPIComm::set_domain_local_mode(true); }
+        ~ScopedDomLocal() { MPIComm::set_domain_local_mode(prev); }
+    } dom_local_guard_;
+    g_hhs_counters.reset();
+#ifdef ENABLE_COLLISIONAL
+    if (dom.local.collisional) g_subsystem_mgr.reset_step_diagnostics();
+#endif
+
+    int count_loc = dom.N_owned;
+    hhs_fsi_domain_let_recursive(dom, 0, count_loc, pivot_dt, G, soft2, dt_min, eta, false, 0);
+
+#ifdef ENABLE_COLLISIONAL
+    if (dom.local.collisional && dom.N_owned > 0 && range_has_ghost(dom.local, 0, dom.N_owned)) {
+        const int k = compact_zero_mass_range(dom.local, 0, dom.N_owned);
+        if (k > 0) {
+            dom.N_owned -= k;
+            dom.local.N = dom.N_owned;
+            g_subsystem_mgr.rebuild_pid_to_idx(dom.local);
+            g_subsystem_mgr.update_particle_flags(dom.local);
+        }
+    }
+#ifdef USE_MPI
+    if (MPIComm::is_distributed()) {
+        int64_t nl64 = dom.N_owned;
+        MPI_CHECK(MPI_Allreduce(&nl64, &dom.N_total, 1, MPI_INT64_T, MPI_SUM, MPIComm::comm()));
+    } else
+#endif
+    {
+        dom.N_total = dom.N_owned;
+    }
+    dom.update_rank_boxes();
+    if (dom.local.collisional) profile_subsystem_counters();
+#endif
 }
 

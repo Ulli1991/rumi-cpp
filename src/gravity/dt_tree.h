@@ -538,6 +538,11 @@ struct NgbOut {
 //      neighbour buckets in 1 load per occupied cell, and evaluates canonical
 //      (i_lo < j_hi) operands for 0-ulp bitwise identity with O(N^2) NgbK.
 // =============================================================================
+// =============================================================================
+// Cell-centric / Particle-centric Exact 3D Spatial Hash Cell List (`HashCellList`)
+//   O(n) build + 1-thread-per-particle 27-cell neighbour search (zero cell-leader
+//   serialization in dense cluster cores!) — 0-ulp identical to O(N^2) `NgbK`!
+// =============================================================================
 KOKKOS_INLINE_FUNCTION uint64_t pack_cell63(uint32_t ix, uint32_t iy, uint32_t iz) {
     return ((uint64_t)ix << 42) | ((uint64_t)iy << 21) | (uint64_t)iz;
 }
@@ -640,7 +645,9 @@ struct HashCellList {
     }
 };
 
-// Cell-centric 14-cell forward half-shell neighbour search over `HashCellList` (0-ulp identical to O(N^2) NgbK).
+// Particle-parallel 27-cell neighbour search over `HashCellList` (0-ulp identical to O(N^2) NgbK).
+// Every sorted slot `a in [0, n)` runs on its own thread/lane (no cell-leader serialization even when
+// a dense cluster core places 1000+ stars in one cell!) and emits pairs strictly with `ia < jb`.
 template <class Exec>
 void ngb_pairs_hash_cell_list(const HashCellList<Exec>& G_hcl, double G, double r_ngb, double r_ngb_max_sq,
                               double pivot_dt, const NgbOut& o, double inv_mref = 0.0, double r_wide = 0.0) {
@@ -653,74 +660,46 @@ void ngb_pairs_hash_cell_list(const HashCellList<Exec>& G_hcl, double G, double 
     const uint32_t hmask = (uint32_t)(G_hcl.H - 1), smax = G_hcl.side_max;
     const int reach = G_hcl.reach, nn = G_hcl.n;
 
-    Kokkos::parallel_for("hcl_ngb_halfshell", Kokkos::RangePolicy<Exec>(0, nn), KOKKOS_LAMBDA(int s) {
-        const uint64_t cid_c = scid(s);
+    Kokkos::parallel_for("hcl_ngb_particle", Kokkos::RangePolicy<Exec>(0, nn), KOKKOS_LAMBDA(int a) {
+        const uint64_t cid_c = scid(a);
         const uint32_t ix = (uint32_t)((cid_c >> 42) & 2097151ULL);
         const uint32_t iy = (uint32_t)((cid_c >> 21) & 2097151ULL);
         const uint32_t iz = (uint32_t)(cid_c & 2097151ULL);
-        const int h_self = hash_cell3d(ix, iy, iz, hmask);
-        const int b0 = bptr(h_self), b1 = bptr(h_self + 1);
-        // Only the leader (first slot of cell cid_c in bucket h_self) processes cell C:
-        for (int t = b0; t < s; t++) {
-            if (scid(t) == cid_c) return;
-        }
+        const int ia = idx_(a);
+        const double xa = gpx(a), ya = gpy(a), za = gpz(a);
+        const double vxa = gvx(a), vya = gvy(a), vza = gvz(a), ma = gm(a);
 
-        auto test_pair = [&](int a, int b) {
-            int ia = idx_(a), jb = idx_(b);
-            int ka = a, kb = b;
-            if (ia > jb) {
-                int ti = ia; ia = jb; jb = ti;
-                int tk = ka; ka = kb; kb = tk;
-            }
-            const double dx = gpx(kb) - gpx(ka), dy = gpy(kb) - gpy(ka), dz = gpz(kb) - gpz(ka);
-            const double r2 = dx * dx + dy * dy + dz * dz;
-            if (r2 >= r_ngb_max_sq) return;
-            const double ma = gm(ka), mb = gm(kb);
-            double a_val, e_val, E_orb;
-            bool is_bound;
-            if (ngb_pair_test(dx, dy, dz, r2, gvx(kb) - gvx(ka), gvy(kb) - gvy(ka), gvz(kb) - gvz(ka),
-                              G * (ma + mb), ngb_radius(r_ngb, ma, mb, inv_mref), pivot_dt,
-                              a_val, e_val, E_orb, is_bound, r_wide)) {
-                const int q = Kokkos::atomic_fetch_add(o.cnt, 1);
-                if (q < o.max_ngb) {
-                    o.pi[q] = ia; o.pj[q] = jb; o.pa[q] = a_val; o.pe[q] = e_val; o.pE[q] = E_orb;
-                    o.pb[q] = is_bound ? 1 : 0;
-                }
-            }
-        };
-
-        // 1. Intra-cell pairs (b > a inside cell cid_c):
-        for (int a = s; a < b1; a++) {
-            if (scid(a) != cid_c) continue;
-            for (int b = a + 1; b < b1; b++) {
-                if (scid(b) == cid_c) test_pair(a, b);
-            }
-        }
-
-        // 2. 13 forward half-shell neighbour cells ((dx, dy, dz) >_lex (0, 0, 0)):
-        for (int dx = 0; dx <= reach; dx++) {
+        for (int dx = -reach; dx <= reach; dx++) {
             const int64_t nx = (int64_t)ix + dx;
-            if (nx > (int64_t)smax) break;
-            for (int dy = (dx == 0 ? 0 : -reach); dy <= reach; dy++) {
+            if (nx < 0 || nx > (int64_t)smax) continue;
+            for (int dy = -reach; dy <= reach; dy++) {
                 const int64_t ny = (int64_t)iy + dy;
                 if (ny < 0 || ny > (int64_t)smax) continue;
-                for (int dz = (dx == 0 && dy == 0 ? 1 : -reach); dz <= reach; dz++) {
+                for (int dz = -reach; dz <= reach; dz++) {
                     const int64_t nz = (int64_t)iz + dz;
                     if (nz < 0 || nz > (int64_t)smax) continue;
                     const int h_nb = hash_cell3d((uint32_t)nx, (uint32_t)ny, (uint32_t)nz, hmask);
                     const int n0 = bptr(h_nb), n1 = bptr(h_nb + 1);
-                    if (n0 == n1) continue;   // empty bucket skipped in 1 load!
+                    if (n0 == n1) continue;
                     const uint64_t cid_nb = pack_cell63((uint32_t)nx, (uint32_t)ny, (uint32_t)nz);
-                    // Check if bucket actually holds cid_nb before outer loop:
-                    int first_nb = -1;
                     for (int b = n0; b < n1; b++) {
-                        if (scid(b) == cid_nb) { first_nb = b; break; }
-                    }
-                    if (first_nb < 0) continue;
-                    for (int a = s; a < b1; a++) {
-                        if (scid(a) != cid_c) continue;
-                        for (int b = first_nb; b < n1; b++) {
-                            if (scid(b) == cid_nb) test_pair(a, b);
+                        if (scid(b) != cid_nb) continue;
+                        const int jb = idx_(b);
+                        if (jb <= ia) continue;   // exact upper-triangle `ia < jb` (0-ulp identical operand order to NgbK!)
+                        const double rx = gpx(b) - xa, ry = gpy(b) - ya, rz = gpz(b) - za;
+                        const double r2 = rx * rx + ry * ry + rz * rz;
+                        if (r2 >= r_ngb_max_sq) continue;
+                        const double mb = gm(b);
+                        double a_val, e_val, E_orb;
+                        bool is_bound;
+                        if (ngb_pair_test(rx, ry, rz, r2, gvx(b) - vxa, gvy(b) - vya, gvz(b) - vza,
+                                          G * (ma + mb), ngb_radius(r_ngb, ma, mb, inv_mref), pivot_dt,
+                                          a_val, e_val, E_orb, is_bound, r_wide)) {
+                            const int q = Kokkos::atomic_fetch_add(o.cnt, 1);
+                            if (q < o.max_ngb) {
+                                o.pi[q] = ia; o.pj[q] = jb; o.pa[q] = a_val; o.pe[q] = e_val; o.pE[q] = E_orb;
+                                o.pb[q] = is_bound ? 1 : 0;
+                            }
                         }
                     }
                 }

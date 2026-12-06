@@ -436,7 +436,7 @@ set(_COLLISIONAL_CASES
     triple_stability ic_mass_size_rh ic_binary_com_virial ic_r_break
     secular_drift_e0 secular_drift_e1e-8
     kepler2_norb05 kepler2_norb2 kepler2_hyperbolic kepler2_contact
-    fmm_hhs_collisional fmm_potential_and_preset profile_accounting)
+    fmm_hhs_collisional fmm_potential_and_preset domain_let_hhs_collisional profile_accounting)
 set(_ACTIVE_CASES ${_COLLISIONLESS_CASES})
 if(ENABLE_COLLISIONAL)
     list(APPEND _ACTIVE_CASES ${_COLLISIONAL_CASES})
@@ -491,6 +491,10 @@ if(USE_MPI)
         set_tests_properties(${case} PROPERTIES
                              ENVIRONMENT "NBODY_TEST_LAUNCHER=${MPIEXEC_EXECUTABLE} -n 2 --oversubscribe;OMP_NUM_THREADS=1;NBODY_CHECK_PIDMAP=1;NBODY_CHECK_SUBSYS=1;NBODY_CHECK_STELLAR_CACHE=1")
     endforeach()
+    add_test(NAME domain_let_hhs_mpi4 COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_case.py
+             $<TARGET_FILE:rumi_exe> domain_let_hhs_collisional)
+    set_tests_properties(domain_let_hhs_mpi4 PROPERTIES
+                         ENVIRONMENT "NBODY_TEST_LAUNCHER=${MPIEXEC_EXECUTABLE} -n 4 --oversubscribe;OMP_NUM_THREADS=1;NBODY_CHECK_PIDMAP=1;NBODY_CHECK_SUBSYS=1;NBODY_CHECK_STELLAR_CACHE=1")
 endif()
 
 # Restart files and snapshots (src/io): bit-identical continuation, snapshot round trip, LUNA's reader
@@ -498,6 +502,9 @@ if(USE_HDF5 AND HDF5_FOUND)
     add_executable(h5-roundtrip ${CMAKE_CURRENT_SOURCE_DIR}/tests/h5_roundtrip.cpp ${SRC_DIR}/io/h5_util.cpp)
     target_include_directories(h5-roundtrip PRIVATE ${SRC_DIR}/io ${HDF5_INCLUDE_DIRS})
     target_link_libraries(h5-roundtrip ${HDF5_C_LIBRARIES})
+    if(USE_MPI AND MPI_FOUND)
+        target_link_libraries(h5-roundtrip MPI::MPI_CXX)
+    endif()
     target_compile_features(h5-roundtrip PRIVATE cxx_std_20)
     add_dependencies(rumi_exe h5-roundtrip)
     # LUNA_PYTHON: a Python in which LUNA imports, for the luna_reader case (skipped if empty)

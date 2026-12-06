@@ -186,7 +186,9 @@ void unpack_owned_from_host(Particles& p, int& cap_io, const std::vector<Migrate
 #endif
     p.pack_pos_range(0, n);
     p.pack_vel_range(0, n);
-    p.mark_layout_dirty(0, n);
+    p.layout_dirty_lo = 0;
+    p.layout_dirty_hi = INT_MAX;
+    p.layout_version++;
 }
 
 }  // namespace
