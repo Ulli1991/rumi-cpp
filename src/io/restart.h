@@ -1,5 +1,5 @@
 #pragma once
-// Restart files (HDF5): everything a run needs to continue bit for bit (HARD_PROBLEMS.md G1).
+// Restart files (HDF5): everything a run needs to continue bit for bit (research_notes/rumi-cpp/HARD_PROBLEMS.md G1).
 //
 // File layout (format "cpp-nbody-restart", version 1; all doubles IEEE 64-bit, code units pc, M_sun, km/s,
 // TU = pc / (km/s) = 0.977792 Myr):

@@ -1,6 +1,6 @@
 #pragma once
 
-// Fast multipole method for the far field (DEV_NOTES.md item 7; derivations & Lean 4 proofs in fmm-fsi-lean).
+// Fast multipole method for the far field (research_notes/rumi-cpp/DEV_NOTES.md item 7; derivations & Lean 4 proofs in fmm-fsi-lean).
 // Solid-harmonic expansions to order p about cell centres of mass, mutual-orientation M2L by rotation to the
 // z axis (O(p^3), real form), exact Newtonian far field. Near field: direct sums with the selected softening
 // kernel, which must be exactly Newtonian beyond its support (none or spline), and subsystem exclusion.

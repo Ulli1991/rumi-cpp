@@ -957,7 +957,7 @@ def ranks_agree(exe, label, cfg, bound):
 
 
 def rank_count_identical(exe, label, cfg):
-    """SCALING_DESIGN.md sec. 6.1: the same run on 1 and N ranks must be bitwise identical (every particle dump and
+    """research_notes/rumi-cpp/SCALING_DESIGN.md sec. 6.1: the same run on 1 and N ranks must be bitwise identical (every particle dump and
     every printed L0 row), so results do not depend on the GPU count."""
     launcher = os.environ.get("NBODY_TEST_LAUNCHER", "")
     res = []
@@ -3117,7 +3117,7 @@ CASES = {
                                        1e-13),
     "mergers_cpu_path": lambda exe: mergers(exe, "mergers cpu path", dict(MERGERS, HOST_SUBTREE_MAX="64", ETA_RESTART="0"),
                                             (1e-8, 1e-11)),
-    # Restart files (HARD_PROBLEMS.md G1): 2n steps against n steps + restart + n steps, L0 rows and particle dumps
+    # Restart files (research_notes/rumi-cpp/HARD_PROBLEMS.md G1): 2n steps against n steps + restart + n steps, L0 rows and particle dumps
     # bit-identical. Before (bc1cbc3): no restart files, --restart is an unknown option (exit 1).
     "restart_binaries": lambda exe: restart_identical(exe, "10 % binaries", BINARIES, 2, snapshots=True),
     "restart_walltime": lambda exe: restart_identical(exe, "10 % binaries, WALLTIME_LIMIT stop", BINARIES, 2,

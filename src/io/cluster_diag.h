@@ -3,7 +3,7 @@
 #include "particles.h"
 #include <string>
 
-// Cluster structure diagnostics for long runs (HARD_PROBLEMS.md G2): density centre and core (Casertano & Hut 1985,
+// Cluster structure diagnostics for long runs (research_notes/rumi-cpp/HARD_PROBLEMS.md G2): density centre and core (Casertano & Hut 1985,
 // ApJ 298, 80: density of each central particle from its k = 6 nearest neighbours, rho_j = 3 M_(k-1) / (4 pi r_k^3);
 // centre = sum rho_j x_j / sum rho_j, core radius r_c = sqrt(sum rho_j^2 |x_j - c|^2 / sum rho_j^2), central density
 // sum rho_j^2 / sum rho_j), Lagrangian radii about the density centre, and a census of bound pairs (binaries found

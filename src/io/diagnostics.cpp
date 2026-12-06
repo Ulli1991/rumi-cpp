@@ -189,7 +189,7 @@ double compute_potential_energy_tiled(const Particles& p, double G, double soft2
 // N sqrt(1 - k / PE_BLOCKS)), each block summed by compute_potential_energy_tiled and the block sums added in block
 // order. With MPI each rank computes a contiguous range of blocks and the per-block sums are allreduced (one
 // nonzero term per block, so the sum is exact) before the ordered addition: every rank count, 1 included, gives
-// the same bits (SCALING_DESIGN.md sec. 6.1). Before 2026-10-12 the partial sums depended on the rank count, so the
+// the same bits (research_notes/rumi-cpp/SCALING_DESIGN.md sec. 6.1). Before 2026-10-12 the partial sums depended on the rank count, so the
 // printed |dE/E| differed in the 7th digit between 1 and 4 ranks while the trajectories were identical.
 // ==========================================================================
 namespace {

@@ -4,7 +4,7 @@
 
 struct EnergyBookkeeping;
 
-// External tidal field of a host galaxy (HARD_PROBLEMS.md G3), as in PeTar's Galpy interface (Wang et al. 2020,
+// External tidal field of a host galaxy (research_notes/rumi-cpp/HARD_PROBLEMS.md G3), as in PeTar's Galpy interface (Wang et al. 2020,
 // src/petar.hpp: externalForce, correctPtclVelCM): particle positions and velocities stay relative to a reference
 // point (the cluster's guiding centre) that moves through the galactic potential; each particle gets the
 // differential acceleration a_G(X + x) - a_G(X), the reference V += a_G(X). Applied as a half kick before and after
