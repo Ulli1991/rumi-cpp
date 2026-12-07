@@ -1131,17 +1131,34 @@ int run_unit_suite() {
             p_full.kernel = 2; p_full.eps = 0.04;
             FmmParams p_mix = p_full;
             p_mix.p_grad = 5;
+            FmmParams p_p5 = p_full;
+            p_p5.p = 5; p_p5.p_grad = -1;
 
             Kokkos::View<double*> ax0("ax0", Nm), ay0("ay0", Nm), az0("az0", Nm);
             Kokkos::View<double*> gx0("gx0", Nm), gy0("gy0", Nm), gz0("gz0", Nm);
             Kokkos::View<double*> ax1("ax1", Nm), ay1("ay1", Nm), az1("az1", Nm);
             Kokkos::View<double*> gx1("gx1", Nm), gy1("gy1", Nm), gz1("gz1", Nm);
+            Kokkos::View<double*> ax5("ax5", Nm), ay5("ay5", Nm), az5("az5", Nm);
+            Kokkos::View<double*> gx5("gx5", Nm), gy5("gy5", Nm), gz5("gz5", Nm);
             FmmStats st0{}, st1{};
             fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, p_full, 1.0, ax0, ay0, az0, gx0, gy0, gz0, -1, &st0);
             fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, p_mix,  1.0, ax1, ay1, az1, gx1, gy1, gz1, -1, &st1);
+            fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, p_p5,   1.0, ax5, ay5, az5, gx5, gy5, gz5, -1);
 
             const int bad_a = bit_diff_count(ax0, ax1, 0, Nm) + bit_diff_count(ay0, ay1, 0, Nm) + bit_diff_count(az0, az1, 0, Nm);
             check("mixed-order (p=10,p_grad=5) self: 0-ulp Pass-1 accelerations", bad_a == 0, (double)bad_a, 0.0);
+            const int bad_g5 = bit_diff_count(gx5, gx1, 0, Nm) + bit_diff_count(gy5, gy1, 0, Nm) + bit_diff_count(gz5, gz1, 0, Nm);
+            check("mixed-order (p=10,p_grad=5) self: 0-ulp exact grad W^(5) match", bad_g5 == 0, (double)bad_g5, 0.0);
+
+            // Partial sink slice [40, 150): must also produce 0-ulp exact grad W^(5) on the active slice
+            Kokkos::View<double*> sax1("sax1", Nm), say1("say1", Nm), saz1("saz1", Nm);
+            Kokkos::View<double*> sgx1("sgx1", Nm), sgy1("sgy1", Nm), sgz1("sgz1", Nm);
+            fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, p_mix, 1.0,
+                                           sax1, say1, saz1, sgx1, sgy1, sgz1, -1, nullptr, {}, {}, {}, 40, 110);
+            const int bad_slice_a = bit_diff_count(ax0, sax1, 40, 110) + bit_diff_count(ay0, say1, 40, 110) + bit_diff_count(az0, saz1, 40, 110);
+            const int bad_slice_g = bit_diff_count(gx5, sgx1, 40, 110) + bit_diff_count(gy5, sgy1, 40, 110) + bit_diff_count(gz5, sgz1, 40, 110);
+            check("mixed-order (p=10,p_grad=5) partial sink slice: 0-ulp acc & exact grad W^(5)",
+                  bad_slice_a == 0 && bad_slice_g == 0, (double)(bad_slice_a + bad_slice_g), 0.0);
 
             auto hm_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), mm);
             auto hgx0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gx0);
@@ -1167,14 +1184,20 @@ int run_unit_suite() {
             // Bipartite cross_split mode with mixed-order p_grad = 5 < p = 10
             FmmParams px_full = p_full; px_full.cross_split = 150;
             FmmParams px_mix  = p_mix;  px_mix.cross_split  = 150;
+            FmmParams px_p5   = p_p5;   px_p5.cross_split   = 150;
             Kokkos::View<double*> cax0("cax0", Nm), cay0("cay0", Nm), caz0("caz0", Nm);
             Kokkos::View<double*> cgx0("cgx0", Nm), cgy0("cgy0", Nm), cgz0("cgz0", Nm);
             Kokkos::View<double*> cax1("cax1", Nm), cay1("cay1", Nm), caz1("caz1", Nm);
             Kokkos::View<double*> cgx1("cgx1", Nm), cgy1("cgy1", Nm), cgz1("cgz1", Nm);
+            Kokkos::View<double*> cax5("cax5", Nm), cay5("cay5", Nm), caz5("caz5", Nm);
+            Kokkos::View<double*> cgx5("cgx5", Nm), cgy5("cgy5", Nm), cgz5("cgz5", Nm);
             fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, px_full, 1.0, cax0, cay0, caz0, cgx0, cgy0, cgz0);
             fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, px_mix,  1.0, cax1, cay1, caz1, cgx1, cgy1, cgz1);
+            fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, px_p5,   1.0, cax5, cay5, caz5, cgx5, cgy5, cgz5);
             const int bad_ca = bit_diff_count(cax0, cax1, 0, Nm) + bit_diff_count(cay0, cay1, 0, Nm) + bit_diff_count(caz0, caz1, 0, Nm);
             check("mixed-order (p=10,p_grad=5) cross_split: 0-ulp Pass-1 accelerations", bad_ca == 0, (double)bad_ca, 0.0);
+            const int bad_cg5 = bit_diff_count(cgx5, cgx1, 0, Nm) + bit_diff_count(cgy5, cgy1, 0, Nm) + bit_diff_count(cgz5, cgz1, 0, Nm);
+            check("mixed-order (p=10,p_grad=5) cross_split: 0-ulp exact grad W^(5) match", bad_cg5 == 0, (double)bad_cg5, 0.0);
             auto hcgx0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgx0);
             auto hcgy0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgy0);
             auto hcgz0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgz0);
@@ -1194,6 +1217,65 @@ int run_unit_suite() {
                   dPg_cross <= 1e-14, dPg_cross, 1e-14);
             check("mixed-order (p=10,p_grad=5) cross_split: rel L2 grad diff vs p=10 <= 3e-3",
                   rel_g_cross > 0.0 && rel_g_cross <= 3e-3, rel_g_cross, 3e-3);
+
+            // Central-difference Jacobian symmetry of m_i g_i(x) at mixed order (p=8, p_grad=4) in self & cross_split:
+            // fails at ~1.3e-4 if Pass 2 contracts the order-p_grad Jacobian with Pass 1's a^(p), passes at ~3e-8 with a^(p_grad).
+            const int Ns = 48;
+            Kokkos::View<double*> xs("xs", Ns), ys("ys", Ns), zs("zs", Ns), ms("ms", Ns);
+            Kokkos::View<double*> axs("axs", Ns), ays("ays", Ns), azs("azs", Ns), gxs("gxs", Ns), gys("gys", Ns), gzs("gzs", Ns);
+            auto hxs = Kokkos::create_mirror_view(xs), hys = Kokkos::create_mirror_view(ys),
+                 hzs = Kokkos::create_mirror_view(zs), hms = Kokkos::create_mirror_view(ms);
+            std::mt19937_64 srng(7);
+            std::uniform_real_distribution<double> sU(-1.0, 1.0);
+            for (int i = 0; i < Ns; i++) {
+                hxs(i) = sU(srng); hys(i) = sU(srng); hzs(i) = sU(srng); hms(i) = (1.5 + sU(srng)) / Ns;
+            }
+            Kokkos::deep_copy(xs, hxs); Kokkos::deep_copy(ys, hys); Kokkos::deep_copy(zs, hzs); Kokkos::deep_copy(ms, hms);
+            for (int csplit : {-1, 24}) {
+                FmmParams sprm;
+                sprm.p = 8; sprm.p_grad = 4; sprm.theta = 0.5; sprm.n_leaf = 4; sprm.G = 1.0; sprm.cross_split = csplit;
+                FmmStats sst{};
+                auto eval_field = [&](std::vector<double>& out) {
+                    fmm_accelerations_and_gradient(xs, ys, zs, ms, empty_sid, 0, Ns, sprm, 1.0, axs, ays, azs, gxs, gys, gzs, -1, &sst);
+                    auto hgxs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gxs);
+                    auto hgys = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gys);
+                    auto hgzs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gzs);
+                    out.resize(3 * Ns);
+                    for (int i = 0; i < Ns; i++) {
+                        out[3 * i] = hms(i) * hgxs(i);
+                        out[3 * i + 1] = hms(i) * hgys(i);
+                        out[3 * i + 2] = hms(i) * hgzs(i);
+                    }
+                };
+                std::vector<double> f0; eval_field(f0);
+                const long long m2l0 = sst.n_m2l, p2p0 = sst.n_p2p_pairs;
+                bool lists_changed = false;
+                const int nd = 3 * Ns;
+                const double eps_fd = 1e-5;
+                std::vector<double> J(nd * nd), fp, fm;
+                for (int c = 0; c < nd; c++) {
+                    auto& hv = (c % 3 == 0) ? hxs : (c % 3 == 1) ? hys : hzs;
+                    auto& dv = (c % 3 == 0) ? xs  : (c % 3 == 1) ? ys  : zs;
+                    const int j = c / 3;
+                    const double sv = hv(j);
+                    hv(j) = sv + eps_fd; Kokkos::deep_copy(dv, hv); eval_field(fp);
+                    lists_changed |= (sst.n_m2l != m2l0 || sst.n_p2p_pairs != p2p0);
+                    hv(j) = sv - eps_fd; Kokkos::deep_copy(dv, hv); eval_field(fm);
+                    lists_changed |= (sst.n_m2l != m2l0 || sst.n_p2p_pairs != p2p0);
+                    hv(j) = sv; Kokkos::deep_copy(dv, hv);
+                    for (int r = 0; r < nd; r++) J[r * nd + c] = (fp[r] - fm[r]) / (2.0 * eps_fd);
+                }
+                double asym2 = 0.0, tot2 = 0.0;
+                for (int r = 0; r < nd; r++)
+                    for (int c = 0; c < nd; c++) {
+                        asym2 += std::pow(J[r * nd + c] - J[c * nd + r], 2);
+                        tot2 += J[r * nd + c] * J[r * nd + c];
+                    }
+                const double rel_asym = std::sqrt(asym2 / std::max(1e-30, tot2));
+                check(csplit < 0 ? "mixed-order (p=8,p_grad=4) self Jacobian symmetry ||J-J^T||/||J|| < 1e-6"
+                                 : "mixed-order (p=8,p_grad=4) cross_split Jacobian symmetry ||J-J^T||/||J|| < 1e-6",
+                      !lists_changed && m2l0 > 0 && rel_asym < 1e-6, rel_asym, 1e-6);
+            }
         }
     }
 

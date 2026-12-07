@@ -413,6 +413,16 @@ int run_suite() {
         {
             FmmParams prm_mix = prm;
             prm_mix.p_grad = 6;
+            FmmParams prm_p6 = prm;
+            prm_p6.p = 6; prm_p6.p_grad = -1;
+            Kokkos::View<double*> d_gx6("test_let_gx6", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_gy6("test_let_gy6", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_gz6("test_let_gz6", std::max(1, dom.N_owned));
+            fmm_let_accelerations_and_gradient(dom, prm_p6, coeff_dt2, d_gx6, d_gy6, d_gz6);
+            auto h_gx6 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gx6);
+            auto h_gy6 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gy6);
+            auto h_gz6 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gz6);
+
             Kokkos::View<double*> d_gxm("test_let_gxm", std::max(1, dom.N_owned));
             Kokkos::View<double*> d_gym("test_let_gym", std::max(1, dom.N_owned));
             Kokkos::View<double*> d_gzm("test_let_gzm", std::max(1, dom.N_owned));
@@ -424,12 +434,15 @@ int run_suite() {
             auto h_gym = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gym);
             auto h_gzm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gzm);
             auto h_mm  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.mass);
-            int loc_bad_a = 0;
+            int loc_bad_a = 0, loc_bad_g6 = 0;
             double loc_px = 0.0, loc_py = 0.0, loc_pz = 0.0, loc_ps = 0.0, loc_dgm2 = 0.0;
             for (int i = 0; i < dom.N_owned; i++) {
                 if (std::memcmp(&h_ax(i), &h_axm(i), sizeof(double)) != 0 ||
                     std::memcmp(&h_ay(i), &h_aym(i), sizeof(double)) != 0 ||
                     std::memcmp(&h_az(i), &h_azm(i), sizeof(double)) != 0) loc_bad_a++;
+                if (std::memcmp(&h_gx6(i), &h_gxm(i), sizeof(double)) != 0 ||
+                    std::memcmp(&h_gy6(i), &h_gym(i), sizeof(double)) != 0 ||
+                    std::memcmp(&h_gz6(i), &h_gzm(i), sizeof(double)) != 0) loc_bad_g6++;
                 loc_px += h_mm(i) * h_gxm(i); loc_py += h_mm(i) * h_gym(i); loc_pz += h_mm(i) * h_gzm(i);
                 loc_ps += h_mm(i) * std::hypot(h_gxm(i), std::hypot(h_gym(i), h_gzm(i)));
                 const int ti = pid_to_t[h_orig(i)];
@@ -439,18 +452,19 @@ int run_suite() {
             }
 #ifdef USE_MPI
             if (MPIComm::is_distributed()) {
-                MPI_Allreduce(MPI_IN_PLACE, &loc_bad_a, 1, MPI_INT,    MPI_SUM, MPIComm::comm());
-                MPI_Allreduce(MPI_IN_PLACE, &loc_px,    1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
-                MPI_Allreduce(MPI_IN_PLACE, &loc_py,    1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
-                MPI_Allreduce(MPI_IN_PLACE, &loc_pz,    1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
-                MPI_Allreduce(MPI_IN_PLACE, &loc_ps,    1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
-                MPI_Allreduce(MPI_IN_PLACE, &loc_dgm2,  1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_bad_a,  1, MPI_INT,    MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_bad_g6, 1, MPI_INT,    MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_px,     1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_py,     1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_pz,     1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_ps,     1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_dgm2,   1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
             }
 #endif
             const double dPg_mix = std::hypot(loc_px, std::hypot(loc_py, loc_pz)) / std::max(1e-30, loc_ps);
             const double rms_g_mix = std::sqrt(loc_dgm2 / N_tot) / (g_rms + 1e-30);
-            check("LET-FMM mixed-order (p=12,p_grad=6): 0-ulp Pass-1 acc & exact momentum |sum m g| <= 1e-13",
-                  loc_bad_a == 0 && dPg_mix <= 1e-13 && rms_g_mix < 5e-4);
+            check("LET-FMM mixed-order (p=12,p_grad=6): 0-ulp Pass-1 acc, 0-ulp exact grad W^(6), & |sum m g| <= 1e-13",
+                  loc_bad_a == 0 && loc_bad_g6 == 0 && dPg_mix <= 1e-13 && rms_g_mix < 5e-4);
         }
 
         // 3b. Bipartite S <-> F Cross LET-FMM Pass-1 acceleration + Pass-2 analytical Rantala gradient across ranks!
@@ -577,6 +591,47 @@ int run_suite() {
         }
         check("LET-FMM bipartite S<->F cross acc + Pass-2 gradient on subrange match exact O(N^2)",
               prefix_untouched && crms_a < 1e-5 && cloc_max_a < 1e-4 && crms_g < 2e-5 && cloc_max_g < 4e-4);
+
+        // 3b-bis. Mixed-order Cross LET-FMM (p = 12, p_grad = 6): 0-ulp Pass-1 cross acc vs p=12 and 0-ulp exact grad W^(6)!
+        {
+            FmmParams cprm_p6 = prm;  cprm_p6.p = 6; cprm_p6.p_grad = -1;
+            FmmParams cprm_mx = prm;  cprm_mx.p_grad = 6;
+            Kokkos::View<double*> d_cgx6("test_let_cgx6", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_cgy6("test_let_cgy6", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_cgz6("test_let_cgz6", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_cgxm("test_let_cgxm", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_cgym("test_let_cgym", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_cgzm("test_let_cgzm", std::max(1, dom.N_owned));
+            fmm_let_cross_accelerations_and_gradient(dom, i0_sub, slow_loc, fast_loc, cprm_p6, coeff_dt2, d_cgx6, d_cgy6, d_cgz6);
+            fmm_let_cross_accelerations_and_gradient(dom, i0_sub, slow_loc, fast_loc, cprm_mx, coeff_dt2, d_cgxm, d_cgym, d_cgzm);
+            auto hc_axm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.ax);
+            auto hc_aym = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.ay);
+            auto hc_azm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.az);
+            auto hc_gx6 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cgx6);
+            auto hc_gy6 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cgy6);
+            auto hc_gz6 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cgz6);
+            auto hc_gxm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cgxm);
+            auto hc_gym = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cgym);
+            auto hc_gzm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cgzm);
+            int cbad_a = 0, cbad_g6 = 0;
+            for (int k = 0; k < n_sub; k++) {
+                const int idx = i0_sub + k;
+                if (std::memcmp(&hc_ax(idx), &hc_axm(idx), sizeof(double)) != 0 ||
+                    std::memcmp(&hc_ay(idx), &hc_aym(idx), sizeof(double)) != 0 ||
+                    std::memcmp(&hc_az(idx), &hc_azm(idx), sizeof(double)) != 0) cbad_a++;
+                if (std::memcmp(&hc_gx6(idx), &hc_gxm(idx), sizeof(double)) != 0 ||
+                    std::memcmp(&hc_gy6(idx), &hc_gym(idx), sizeof(double)) != 0 ||
+                    std::memcmp(&hc_gz6(idx), &hc_gzm(idx), sizeof(double)) != 0) cbad_g6++;
+            }
+#ifdef USE_MPI
+            if (MPIComm::is_distributed()) {
+                MPI_Allreduce(MPI_IN_PLACE, &cbad_a,  1, MPI_INT, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &cbad_g6, 1, MPI_INT, MPI_SUM, MPIComm::comm());
+            }
+#endif
+            check("LET-FMM cross mixed-order (p=12,p_grad=6): 0-ulp Pass-1 acc & 0-ulp exact grad W^(6)",
+                  cbad_a == 0 && cbad_g6 == 0);
+        }
     }
 
 #ifdef USE_HDF5

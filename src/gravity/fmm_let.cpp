@@ -1915,11 +1915,13 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
             auto gx = W.gx, gy = W.gy, gz = W.gz;
             Kokkos::deep_copy(Kokkos::subview(sw, Kokkos::make_pair(0, tot_np)), 1.0);
 
+            const bool mixed_pg = (pg < p_pass1 && pg >= 1);
             if (pg < p_pass1) {
                 // Both local AND imported remote LET cells in `M` (and `M1`) already hold exact Pass-1 solid-harmonic
-                // mass multipoles for degrees <= pg! Recompute `L` at total-degree k + n <= pg with ZERO extra MPI!
+                // mass multipoles for degrees <= pg! Recompute `L` at total-degree k + n <= pg with ZERO extra MPI,
+                // and contract with a^(pg) = near field + L2P(L^(pg)) so g = (1/m) grad W^(pg) stays an exact gradient.
                 if (!cross_mode) {
-                    if (pg >= 2) {
+                    if (pg >= 1) {
                         run_let_m2l_from_ord(M, pg);
                         run_let_l2l_ord(pg);
                     }
@@ -1927,20 +1929,30 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                     const double G = prm.G;
                     for (int src_grp = 0; src_grp < 2; src_grp++) {
                         const int sink_grp = 1 - src_grp;
-                        if (pg >= 2) {
+                        if (pg >= 1) {
                             run_let_m2l_from_ord(src_grp == 0 ? M : M1, pg);
                             run_let_l2l_ord(pg);
                         }
                         if (src_grp == 0 && n_owned > 0) {
                             Kokkos::parallel_for("let_cross_diag_pg", n_owned, KOKKOS_LAMBDA(int k) {
                                 if (sgrp(k) != sink_grp) return;
-                                if (pg < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
-                                const int i = i0_loc + perm(k);
-                                const double akx = oax(i), aky = oay(i), akz = oaz(i);
                                 const int c = leaf_of(k);
-                                kc Y[TRI_CAP];
-                                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg - 2, Y);
                                 const double* Lc = &L(c, 0);
+                                kc Y[TRI_CAP];
+                                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg, Y);
+                                kc fx(0.0), fy(0.0), fz(0.0);
+                                for (int kk = 1; kk <= pg; kk++)
+                                    for (int l = -kk; l <= kk; l++) {
+                                        const kc Lk = getR(Lc, kk, l);
+                                        kc dxY, dyY, dzY;
+                                        grad_conjY(Y, kk, l, dxY, dyY, dzY);
+                                        fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
+                                    }
+                                const double akx = ax(k) + G * fx.real();
+                                const double aky = ay(k) + G * fy.real();
+                                const double akz = az(k) + G * fz.real();
+                                sax(k) = akx; say(k) = aky; saz(k) = akz;
+                                if (pg < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
                                 double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
                                 for (int kk = 2; kk <= pg; kk++)
                                     for (int l = -kk; l <= kk; l++) {
@@ -1967,18 +1979,37 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
             if (n_owned > 0) {
                 const double G = prm.G;
                 Kokkos::parallel_for("let_grad_diag", n_owned, KOKKOS_LAMBDA(int k) {
+                    if (cross_mode && mixed_pg && sgrp(k) != 0) return;   // fast sinks already populated sax..saz & gx..gz in src_grp == 0 above!
                     const int i = i0_loc + perm(k);
-                    const double akx = oax(i), aky = oay(i), akz = oaz(i);
+                    const int c = leaf_of(k);
+                    const double* Lc = &L(c, 0);
+                    kc Y[TRI_CAP];
+                    double akx, aky, akz;
+                    if (mixed_pg) {
+                        reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
+                        kc fx(0.0), fy(0.0), fz(0.0);
+                        for (int kk = 1; kk <= p; kk++)
+                            for (int l = -kk; l <= kk; l++) {
+                                const kc Lk = getR(Lc, kk, l);
+                                kc dxY, dyY, dzY;
+                                grad_conjY(Y, kk, l, dxY, dyY, dzY);
+                                fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
+                            }
+                        akx = ax(k) + G * fx.real();
+                        aky = ay(k) + G * fy.real();
+                        akz = az(k) + G * fz.real();
+                    } else {
+                        akx = oax(i); aky = oay(i); akz = oaz(i);
+                    }
                     sax(k) = akx; say(k) = aky; saz(k) = akz;
                     if (cross_mode && sgrp(k) != 0) {
                         if (p < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; }
                         return;   // fast sinks already populated gx..gz in src_grp == 0 above!
                     }
                     if (p < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
-                    const int c = leaf_of(k);
-                    kc Y[TRI_CAP];
-                    reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y);
-                    const double* Lc = &L(c, 0);
+                    if (!mixed_pg) {
+                        reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y);
+                    }
                     double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
                     for (int kk = 2; kk <= p; kk++)
                         for (int l = -kk; l <= kk; l++) {

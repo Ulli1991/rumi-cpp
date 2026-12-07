@@ -888,13 +888,16 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
     auto ax = S.ax, ay = S.ay, az = S.az, sphi = S.sphi;
     auto sorig = S.sorig;
     Kokkos::parallel_for("fmm_sorig", n, KOKKOS_LAMBDA(int i) { sorig(i) = i0 + perm(i); });
-    if (s_n > 0) {
+    const bool need_all_p2p_mixed = want_grad && pg < p && pg >= 1 && !(ext_ax.extent(0) > 0) && !prm.accumulate_ax;
+    if (s_n > 0 || need_all_p2p_mixed) {
         const bool is_spline = (prm.kernel == 2 && h_soft > 0.0);
         if (want_pot && !want_acc) {
             launch_fmm_p2p_pot(nl, s_i0, s_i1, prm.G, h_soft, is_spline,
                                leaves, cbeg, cend, near_ptr, near_idx, sorig, sx, sy, sz, sm, sphi);
         } else {
-            launch_fmm_p2p_acc(nl, s_i0, s_i1, prm.G, prm.kernel, h_soft, is_spline, cross_mode, has_sid, has_cid,
+            const int p2p_i0 = need_all_p2p_mixed ? i0 : s_i0;
+            const int p2p_i1 = need_all_p2p_mixed ? (i0 + n) : s_i1;
+            launch_fmm_p2p_acc(nl, p2p_i0, p2p_i1, prm.G, prm.kernel, h_soft, is_spline, cross_mode, has_sid, has_cid,
                                leaves, cbeg, cend, near_ptr, near_idx, sorig, sx, sy, sz, sm, ssid, scid, sgrp, ax, ay, az);
         }
     }
@@ -1026,19 +1029,34 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         const int ktype = prm.kernel;
         const bool use_ext_a = ext_ax.extent(0) > 0;
 
+        // Mixed order (pg < p): contract the order-pg Jacobian with the order-pg acceleration a^(pg) = near field +
+        // L2P of the order-pg local expansion, not with Pass 1's a^(p). Then g = (1/m) grad W^(pg) is an exact gradient
+        // (symmetric Jacobian, exact canonical symplecticity) in self, cross_split, and partial-sink-slice modes.
+        const bool consistent_mixed = pg < p_pass1 && pg >= 1 && !use_ext_a && !prm.accumulate_ax;
+
         if (pg < p_pass1) {
             if (!cross_mode) {
-                if (pg >= 2) {
+                if (pg >= 1) {
                     // Degree <= pg solid-harmonic mass multipoles in M(c, 0..nr_pg-1) are independent of p_pass1;
-                    // recompute L at total-degree k + n <= pg so Pass-2 diagonal + dipole conserve sum_i m_i g_i == 0!
+                    // recompute L at total-degree k + n <= pg for both a^(pg) and the leaf tidal tensor.
                     run_m2l_ord(pg);
                     run_l2l_ord(pg);
                 }
             } else {
                 for (int src_grp = 0; src_grp < 2; src_grp++) {
-                    if (src_grp == 0 && slow_count >= 0) continue;
                     const int sink_grp = 1 - src_grp;
-                    if (pg >= 2) {
+                    if (src_grp == 0 && slow_count >= 0) {
+                        if (consistent_mixed) {
+                            Kokkos::parallel_for("fmm_cross_zero_fast_pg", n, KOKKOS_LAMBDA(int k) {
+                                if (sgrp(k) != sink_grp) return;
+                                sax(k) = 0.0; say(k) = 0.0; saz(k) = 0.0; sw(k) = 0.0;
+                                const int i = i0 + perm(k);
+                                if (i >= s_i0 && i < s_i1) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; }
+                            });
+                        }
+                        continue;
+                    }
+                    if (pg >= 1) {
                         Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, nc), Kokkos::make_pair(0, nr_pg)), 0.0);
                         Kokkos::parallel_for("fmm_cross_p2m_pg", nl, KOKKOS_LAMBDA(int q) {
                             const int c = leaves(q);
@@ -1055,19 +1073,38 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
                         run_m2l_ord(pg);
                         run_l2l_ord(pg);
                     }
-                    if (src_grp == 0 && s_n > 0) {
+                    if (src_grp == 0 && (s_n > 0 || consistent_mixed)) {
                         Kokkos::parallel_for("fmm_cross_diag_pg", n, KOKKOS_LAMBDA(int k) {
                             if (sgrp(k) != sink_grp) return;
                             const int orig = perm(k), i = i0 + orig;
-                            if (i < s_i0 || i >= s_i1) return;
-                            if (pg < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
-                            const double qx = use_ext_a ? ext_ax(i) : oax(i);
-                            const double qy = use_ext_a ? ext_ay(i) : oay(i);
-                            const double qz = use_ext_a ? ext_az(i) : oaz(i);
+                            if (!consistent_mixed && (i < s_i0 || i >= s_i1)) return;
                             const int c = leaf_of(k);
-                            kc Y[TRI_CAP];
-                            reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg - 2, Y);
                             const double* Lc = &L(c, 0);
+                            kc Y[TRI_CAP];
+                            double qx, qy, qz;
+                            if (consistent_mixed) {
+                                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg, Y);
+                                kc fx(0.0), fy(0.0), fz(0.0);
+                                for (int kk = 1; kk <= pg; kk++)
+                                    for (int l = -kk; l <= kk; l++) {
+                                        const kc Lk = getR(Lc, kk, l);
+                                        kc dxY, dyY, dzY;
+                                        grad_conjY(Y, kk, l, dxY, dyY, dzY);
+                                        fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
+                                    }
+                                qx = ax(k) + G * fx.real();
+                                qy = ay(k) + G * fy.real();
+                                qz = az(k) + G * fz.real();
+                                sax(k) = qx; say(k) = qy; saz(k) = qz; sw(k) = 1.0;
+                                if (i < s_i0 || i >= s_i1) return;
+                                if (pg < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
+                            } else {
+                                if (pg < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
+                                qx = use_ext_a ? ext_ax(i) : oax(i);
+                                qy = use_ext_a ? ext_ay(i) : oay(i);
+                                qz = use_ext_a ? ext_az(i) : oaz(i);
+                                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg - 2, Y);
+                            }
                             double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
                             for (int kk = 2; kk <= pg; kk++)
                                 for (int l = -kk; l <= kk; l++) {
@@ -1092,11 +1129,31 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         }
 
         Kokkos::parallel_for("fmm_grad_diag", n, KOKKOS_LAMBDA(int k) {
+            if (cross_mode && consistent_mixed && sgrp(k) != 0) return;
             const int orig = perm(k), i = i0 + orig;
-            const double akx = use_ext_a ? ext_ax(i) : oax(i);
-            const double aky = use_ext_a ? ext_ay(i) : oay(i);
-            const double akz = use_ext_a ? ext_az(i) : oaz(i);
             const double wk = (slow_count < 0 || orig < slow_count) ? 1.0 : 0.0;
+            const int c = leaf_of(k);
+            const double* Lc = &L(c, 0);
+            kc Y[TRI_CAP];
+            double akx, aky, akz;
+            if (consistent_mixed) {
+                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
+                kc fx(0.0), fy(0.0), fz(0.0);
+                for (int kk = 1; kk <= p; kk++)
+                    for (int l = -kk; l <= kk; l++) {
+                        const kc Lk = getR(Lc, kk, l);
+                        kc dxY, dyY, dzY;
+                        grad_conjY(Y, kk, l, dxY, dyY, dzY);
+                        fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
+                    }
+                akx = ax(k) + G * fx.real();
+                aky = ay(k) + G * fy.real();
+                akz = az(k) + G * fz.real();
+            } else {
+                akx = use_ext_a ? ext_ax(i) : oax(i);
+                aky = use_ext_a ? ext_ay(i) : oay(i);
+                akz = use_ext_a ? ext_az(i) : oaz(i);
+            }
             sax(k) = akx; say(k) = aky; saz(k) = akz; sw(k) = wk;
             if (i < s_i0 || i >= s_i1) return;
             if (cross_mode && sgrp(k) != 0) {
@@ -1104,10 +1161,9 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
                 return;
             }
             if (wk == 0.0 || p < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
-            const int c = leaf_of(k);
-            kc Y[TRI_CAP];
-            reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y);
-            const double* Lc = &L(c, 0);
+            if (!consistent_mixed) {
+                reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y);
+            }
             double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
             for (int kk = 2; kk <= p; kk++)
                 for (int l = -kk; l <= kk; l++) {
