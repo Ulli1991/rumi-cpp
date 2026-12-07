@@ -282,7 +282,9 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
     const double G = prm.G, soft2 = prm.soft2, eff = prm.eta_ff, efb = prm.eta_fb, vcf = prm.vc_fac;
     const double vmx = T.vmean[0], vmy = T.vmean[1], vmz = T.vmean[2], vsig = T.vsig;
     long long cnt = 0, cntB = 0;
-    Kokkos::parallel_reduce("dtt_min_dt", Kokkos::RangePolicy<Exec, Kokkos::Schedule<Kokkos::Dynamic>>(0, ni),
+    using TreeSched = std::conditional_t<std::is_same_v<Exec, Kokkos::DefaultHostExecutionSpace>,
+                                         Kokkos::Schedule<Kokkos::Dynamic>, Kokkos::Schedule<Kokkos::Static>>;
+    Kokkos::parallel_reduce("dtt_min_dt", Kokkos::RangePolicy<Exec, TreeSched>(0, ni),
         KOKKOS_LAMBDA(int ii, long long& npair, long long& npairB) {
         const int i = same ? tidx(ii) : i0 + ii;   // sinks in Morton order when they are the sources (coherent walks)
         const double xi = X[i], yi = Y[i], zi = Z[i], ui = CVX[i], vi = CVY[i], wi = CVZ[i], mi = M[i];
@@ -416,7 +418,9 @@ void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0,
     const bool same = i0 == T.j0 && ni == T.n;
     const double G = prm.G, soft2 = prm.soft2, eff = prm.eta_ff, efb = prm.eta_fb, vcf = prm.vc_fac;
     const double vmx = T.vmean[0], vmy = T.vmean[1], vmz = T.vmean[2], vsig = T.vsig;
-    Kokkos::parallel_for("dtt_fast_edges", Kokkos::RangePolicy<Exec, Kokkos::Schedule<Kokkos::Dynamic>>(0, ni),
+    using TreeSched = std::conditional_t<std::is_same_v<Exec, Kokkos::DefaultHostExecutionSpace>,
+                                         Kokkos::Schedule<Kokkos::Dynamic>, Kokkos::Schedule<Kokkos::Static>>;
+    Kokkos::parallel_for("dtt_fast_edges", Kokkos::RangePolicy<Exec, TreeSched>(0, ni),
         KOKKOS_LAMBDA(int ii) {
         const int i = same ? tidx(ii) : i0 + ii;
         const double xi = X[i], yi = Y[i], zi = Z[i], ui = CVX[i], vi = CVY[i], wi = CVZ[i], mi = M[i];

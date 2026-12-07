@@ -159,7 +159,7 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
         g_collisional.r_ngb           = cfg.get_double("R_NGB");
         g_collisional.r_ngb_max       = cfg.get_double("R_NGB_MAX");
         if (fmm_sep_pc < 0.0)
-            fmm_min_far_sep = std::max(2.0 * g_collisional.r_ngb_max, 0.2 * g_units.pc_in_code);
+            fmm_min_far_sep = 2.0 * g_collisional.r_ngb;
         g_collisional.eta_grad        = cfg.get_double("ETA_GRAD");
         g_collisional.eta_jerk        = cfg.get_double("ETA_JERK");
         g_collisional.eta_va          = cfg.get_double("ETA");

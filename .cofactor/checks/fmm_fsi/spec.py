@@ -31,7 +31,7 @@ def spec(X, B):
         "const double* Mc = &M(ch, 0);",
         "addR(Mp, nn, mm, v);",
         include_stop=True,
-        start_after='Kokkos::parallel_for("fmm_m2m"',
+        start_after='Kokkos::parallel_for("fmm_m2m", Kokkos::RangePolicy<>(c0, c1)',
         suffix="}\n",
     )
     X.block(
@@ -48,7 +48,7 @@ def spec(X, B):
         "for (int qn = 0; qn <= p; qn++)",
         "addR(Lc, qn, r, v);",
         include_stop=True,
-        start_after='Kokkos::parallel_for("fmm_l2l"',
+        start_after='Kokkos::parallel_for("fmm_l2l", Kokkos::RangePolicy<>(c0, c1)',
         suffix="}\n",
     )
     X.block(
@@ -76,7 +76,7 @@ def spec(X, B):
     X.block(
         "ext_grad_p2p.inc",
         "src/gravity/fmm_p2p.h",
-        "const bool w = (j != i)",
+        "const bool w = (j != i) && (!cross_mode || (sgrp(j) != gi))",
         "bz += mj * (g * daz + kv * rda * dz);",
         include_stop=True,
         start_after="// fmm_grad_p2p_pair_body",

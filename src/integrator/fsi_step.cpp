@@ -177,8 +177,7 @@ void drift_field_only(Particles& p, int start, int count, double dt) {
 namespace {
 uint64_t g_fmm_rot_call = 0;
 
-FmmParams make_fmm_params(const Particles& p, double G, double soft2) {
-    (void)p;
+FmmParams make_fmm_params(Particles& p, double G, double soft2) {
     FmmParams prm;
     prm.p = fmm_order;
     prm.theta = fmm_theta;
@@ -190,7 +189,19 @@ FmmParams make_fmm_params(const Particles& p, double G, double soft2) {
     prm.G = G;
     prm.min_far_sep = std::max(prm.min_far_sep, fmm_min_far_sep);
 #ifdef ENABLE_COLLISIONAL
-    if (p.collisional) prm.min_far_sep = std::max(prm.min_far_sep, g_collisional.r_ngb_max);
+    if (p.collisional) {
+        double sub_sep = 1.05 * g_subsystem_mgr.max_member_separation(p);
+#ifdef USE_MPI
+        if (MPIComm::domain_local_mode() && MPIComm::is_distributed()) {
+            double glob_sep = sub_sep;
+            MPI_Allreduce(&sub_sep, &glob_sep, 1, MPI_DOUBLE, MPI_MAX, MPIComm::comm());
+            sub_sep = glob_sep;
+        }
+#endif
+        prm.min_far_sep = std::max(prm.min_far_sep, sub_sep);
+    }
+#else
+    (void)p;
 #endif
     return prm;
 }
@@ -224,10 +235,23 @@ void fmm_potential_range(const Particles& p, int start, int count, double G, dou
     prm.eps = prm.kernel == 2 ? std::sqrt(soft2) : 0.0;
     prm.G = G;
     prm.min_far_sep = std::max(prm.min_far_sep, fmm_min_far_sep);
-#ifdef ENABLE_COLLISIONAL
-    if (p.collisional) prm.min_far_sep = std::max(prm.min_far_sep, g_collisional.r_ngb_max);
-#endif
     fmm_potential(p.x, p.y, p.z, p.mass, start, count, prm, phi, nullptr, sink_i0, sink_n);
+}
+
+void fmm_potential_mbar_range(const Particles& p, const Kokkos::View<double*>& mbar, int start, int count, double G,
+                              Kokkos::View<double*> phi, int sink_i0, int sink_n) {
+    if (count <= 0) return;
+    FmmParams prm;
+    prm.p = fmm_order;
+    prm.theta = fmm_theta;
+    prm.n_leaf = fmm_n_leaf;
+    prm.grid_rotations = 0;
+    prm.seed = 0x9e3779b97f4a7c15ULL;
+    prm.kernel = 0;
+    prm.eps = 0.0;
+    prm.G = G;
+    prm.min_far_sep = std::max(prm.min_far_sep, fmm_min_far_sep);
+    fmm_potential(p.x, p.y, p.z, mbar, start, count, prm, phi, nullptr, sink_i0, sink_n);
 }
 
 void fmm_self_acceleration_range(Particles& p, int start, int count, double G, double soft2) {
@@ -1197,12 +1221,12 @@ void fsi_step_domain_let_subset(DomainParticles& dom, int start_loc, int count_l
     } dom_local_guard_;
     Particles& p = dom.local;
     const int n_loc = std::max(0, count_loc);
-    const FmmParams prm = make_fmm_params(p, G, soft2);
+    const FmmParams prm0 = make_fmm_params(p, G, soft2);
 
     // 1. Opening U kick (dt / 6) — collective LET-FMM even if a rank temporarily has n_loc == 0
     if (!forces_valid) {
         g_profiler.start();
-        fmm_let_subset_accelerations(dom, start_loc, n_loc, prm);
+        fmm_let_subset_accelerations(dom, start_loc, n_loc, prm0);
         g_profiler.stop(StepProfiler::SELF_FORCE);
     }
     if (n_loc > 0) {
@@ -1231,8 +1255,9 @@ void fsi_step_domain_let_subset(DomainParticles& dom, int start_loc, int count_l
     dom.update_rank_boxes();
 
     // 3. Midpoint modified U' kick (2 dt / 3): Pass-1 LET-FMM acceleration + Pass-2 analytical Rantala FSI gradient
+    const FmmParams prm1 = make_fmm_params(p, G, soft2);
     g_profiler.start();
-    fmm_let_subset_accelerations_and_gradient(dom, start_loc, n_loc, prm, dt * dt * GRAD_COEFF,
+    fmm_let_subset_accelerations_and_gradient(dom, start_loc, n_loc, prm1, dt * dt * GRAD_COEFF,
                                               p.scratch1, p.scratch2, p.scratch3);
     if (n_loc > 0) {
         RawView pax{p.ax.data()}, pay{p.ay.data()}, paz{p.az.data()};
@@ -1281,8 +1306,9 @@ void fsi_step_domain_let_subset(DomainParticles& dom, int start_loc, int count_l
     dom.update_rank_boxes();
 
     // 5. Closing U kick (dt / 6) — leaves p.ax..az valid for the next step's `forces_valid = true`!
+    const FmmParams prm2 = make_fmm_params(p, G, soft2);
     g_profiler.start();
-    fmm_let_subset_accelerations(dom, start_loc, n_loc, prm);
+    fmm_let_subset_accelerations(dom, start_loc, n_loc, prm2);
     g_profiler.stop(StepProfiler::SELF_FORCE);
     if (n_loc > 0) {
         g_profiler.start();

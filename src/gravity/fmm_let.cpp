@@ -62,7 +62,7 @@ struct LetWorkspace {
     Kokkos::View<int*[8]> oct_end;
     Kokkos::View<int*> child_off;
     Kokkos::View<double**, Kokkos::LayoutRight> M, M1, L;
-    Kokkos::View<int*> far_ptr, far_idx, near_ptr, near_idx;
+    Kokkos::View<int*> far_cnt, near_cnt, far_ptr, far_idx, near_ptr, near_idx;
 };
 
 LetWorkspace* g_let = nullptr;
@@ -206,11 +206,13 @@ void classify_remote_cell_vs_local_tree(const std::vector<LocalCellHost>& loc_ce
     }
 }
 
-void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_split_loc,
-                      const FmmParams& prm,
-                      bool want_acc, bool want_grad, bool want_pot, double coeff_dt2,
-                      Kokkos::View<double*> ogx, Kokkos::View<double*> ogy, Kokkos::View<double*> ogz,
-                      Kokkos::View<double*> ophi, FmmLetStats* out_stats) {
+template <int P_CAP>
+void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_split_loc,
+                        const FmmParams& prm,
+                        bool want_acc, bool want_grad, bool want_pot, double coeff_dt2,
+                        Kokkos::View<double*> ogx, Kokkos::View<double*> ogy, Kokkos::View<double*> ogz,
+                        Kokkos::View<double*> ophi, FmmLetStats* out_stats) {
+    constexpr int TRI_CAP = (P_CAP + 1) * (P_CAP + 2) / 2;
     const int n_owned = std::max(0, n_loc);
     const bool cross_mode = (cross_split_loc >= 0);
     if (prm.p > PMAX) Kokkos::abort("fmm_let: p > PMAX");
@@ -520,12 +522,14 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
 
         // Local P2M + M2M upward pass (1 group when !cross_mode, 2 disjoint groups S=0 & F=1 when cross_mode)
         const int n_grp_up = cross_mode ? 2 : 1;
+        auto tri_k = W.tri_k, tri_l = W.tri_l;
+        constexpr bool host_space_up = std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>;
         for (int grp = 0; grp < n_grp_up; grp++) {
             auto Mg = (grp == 0) ? M : M1;
             Kokkos::deep_copy(Kokkos::subview(Mg, Kokkos::make_pair(0, loc_nc), Kokkos::ALL), 0.0);
             Kokkos::parallel_for("let_loc_p2m", loc_nl, KOKKOS_LAMBDA(int q) {
                 const int c = leaves(q);
-                kc Y[TRI_MAX];
+                kc Y[TRI_CAP];
                 double* Mc = &Mg(c, 0);
                 for (int k = cbeg(c); k < cend(c); k++) {
                     if (cross_mode && sgrp(k) != grp) continue;
@@ -537,27 +541,66 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
             const int n_levs = (int)loc_level_start.size() - 1;
             for (int lev = n_levs - 2; lev >= 0; lev--) {
                 const int l0 = loc_level_start[lev], l1 = loc_level_start[lev + 1];
-                Kokkos::parallel_for("let_loc_m2m", Kokkos::RangePolicy<>(l0, l1), KOKKOS_LAMBDA(int c) {
-                    if (cnch(c) == 0) return;
-                    double* Mp = &Mg(c, 0);
-                    kc Y[TRI_MAX];
-                    for (int q = 0; q < cnch(c); q++) {
-                        const int ch = cfirst(c) + q;
-                        reg_pos(cz(ch, 0) - cz(c, 0), cz(ch, 1) - cz(c, 1), cz(ch, 2) - cz(c, 2), p, Y);
-                        const double* Mc = &Mg(ch, 0);
-                        for (int nn = 0; nn <= p; nn++)
-                            for (int mm = 0; mm <= nn; mm++) {
+                if constexpr (host_space_up) {
+                    Kokkos::parallel_for("let_loc_m2m", Kokkos::RangePolicy<>(l0, l1), KOKKOS_LAMBDA(int c) {
+                        if (cnch(c) == 0) return;
+                        double* Mp = &Mg(c, 0);
+                        kc Y[TRI_CAP];
+                        for (int q = 0; q < cnch(c); q++) {
+                            const int ch = cfirst(c) + q;
+                            reg_pos(cz(ch, 0) - cz(c, 0), cz(ch, 1) - cz(c, 1), cz(ch, 2) - cz(c, 2), p, Y);
+                            const double* Mc = &Mg(ch, 0);
+                            for (int nn = 0; nn <= p; nn++)
+                                for (int mm = 0; mm <= nn; mm++) {
+                                    kc v(0.0);
+                                    for (int k = 0; k <= nn; k++)
+                                        for (int l = -k; l <= k; l++) {
+                                            const int ml = mm - l;
+                                            if (ml > nn - k || -ml > nn - k) continue;
+                                            v += Kokkos::conj(getY(Y, k, l)) * getR(Mc, nn - k, ml);
+                                        }
+                                    addR(Mp, nn, mm, v);
+                                }
+                        }
+                    });
+                } else {
+                    using scratch = Kokkos::DefaultExecutionSpace::scratch_memory_space;
+                    using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
+                    using SC = Kokkos::View<kc*, scratch, Kokkos::MemoryUnmanaged>;
+                    const size_t shmem = 2 * SD::shmem_size(NR) + SC::shmem_size(NT);
+                    Kokkos::parallel_for("let_loc_m2m",
+                        team_policy(l1 - l0, 64).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+                        KOKKOS_LAMBDA(const member& t) {
+                        const int c = l0 + t.league_rank();
+                        const int nch = cnch(c);
+                        if (nch == 0) return;
+                        SD sMp(t.team_scratch(0), NR), sMc(t.team_scratch(0), NR);
+                        SC sY(t.team_scratch(0), NT);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { sMp(i) = Mg(c, i); });
+                        t.team_barrier();
+                        for (int q = 0; q < nch; q++) {
+                            const int ch = cfirst(c) + q;
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { sMc(i) = Mg(ch, i); });
+                            Kokkos::single(Kokkos::PerTeam(t), [&]() {
+                                reg_pos(cz(ch, 0) - cz(c, 0), cz(ch, 1) - cz(c, 1), cz(ch, 2) - cz(c, 2), p, sY.data());
+                            });
+                            t.team_barrier();
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NT), [&](int idx_t) {
+                                const int nn = tri_k(idx_t), mm = tri_l(idx_t);
                                 kc v(0.0);
                                 for (int k = 0; k <= nn; k++)
                                     for (int l = -k; l <= k; l++) {
                                         const int ml = mm - l;
                                         if (ml > nn - k || -ml > nn - k) continue;
-                                        v += Kokkos::conj(getY(Y, k, l)) * getR(Mc, nn - k, ml);
+                                        v += Kokkos::conj(getY(sY.data(), k, l)) * getR(sMc.data(), nn - k, ml);
                                     }
-                                addR(Mp, nn, mm, v);
-                            }
-                    }
-                });
+                                addR(sMp.data(), nn, mm, v);
+                            });
+                            t.team_barrier();
+                        }
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { Mg(c, i) = sMp(i); });
+                    });
+                }
             }
         }
         Kokkos::fence();
@@ -1299,99 +1342,100 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
         // PHASE 4: Dual-Tree Interaction Lists (ONLY for local cells `d_loc_cells`!)
         //          + Kokkos Wigner-Chebyshev O(p^3) M2L + L2L + L2P + P2P
         // =========================================================================
+        let_ensure(W.far_cnt, (size_t)std::max(1, tot_nc), "let_fc");
+        let_ensure(W.near_cnt, (size_t)std::max(1, tot_nc), "let_ncnt");
         let_ensure(W.far_ptr, (size_t)(tot_nc + 1), "let_fp");
         let_ensure(W.near_ptr, (size_t)(tot_nc + 1), "let_np");
+        Kokkos::deep_copy(Kokkos::subview(W.far_cnt, Kokkos::make_pair(0, std::max(1, tot_nc))), 0);
+        Kokkos::deep_copy(Kokkos::subview(W.near_cnt, Kokkos::make_pair(0, std::max(1, tot_nc))), 0);
         Kokkos::deep_copy(Kokkos::subview(W.far_ptr, Kokkos::make_pair(0, tot_nc + 1)), 0);
         Kokkos::deep_copy(Kokkos::subview(W.near_ptr, Kokkos::make_pair(0, tot_nc + 1)), 0);
 
         auto cbeg = W.cbeg, cend = W.cend, cpar = W.cparent, cfirst = W.cfirst, cnch = W.cnchild;
         auto cz = W.cz;
+        auto far_cnt = W.far_cnt, near_cnt = W.near_cnt;
         auto far_ptr = W.far_ptr, near_ptr = W.near_ptr;
 
-        // Count far & near lists for EVERY combined cell c = 0..tot_nc-1 so near_ptr(c)..near_ptr(c+1) is a true
-        // prefix CSR over [0, tot_nc] (zero gaps when internal cells sit between leaves at c and c+1!).
-        // Remote cells (c >= n_subtrees + loc_nc or 2..n_subtrees) contribute 0 entries in O(1)!
-        Kokkos::View<int*> is_loc_cell("let_is_loc", std::max(1, tot_nc));
-        Kokkos::deep_copy(is_loc_cell, 0);
-        if (loc_nc > 0) {
-            Kokkos::parallel_for("let_mark_loc", loc_nc, KOKKOS_LAMBDA(int idx) {
-                is_loc_cell(d_loc_cells(idx)) = 1;
-            });
-        }
+        // Single-pass count ONLY on `loc_nc` local cells (remote cells keep 0 count), followed by a trivial integer scan
+        // over `[0, tot_nc)` so `near_ptr(c)..near_ptr(c+1)` is a true prefix CSR!
         struct DualCount {
             int nf = 0, nn = 0;
             KOKKOS_INLINE_FUNCTION DualCount& operator+=(const DualCount& o) { nf += o.nf; nn += o.nn; return *this; }
         };
         DualCount tot_lists{};
         if (tot_nc > 0 && loc_nc > 0) {
-            Kokkos::parallel_scan("let_dual_count", tot_nc, KOKKOS_LAMBDA(int a, DualCount& upd, const bool final_pass) {
+            Kokkos::parallel_for("let_dual_count", loc_nc, KOKKOS_LAMBDA(int idx) {
+                const int a = d_loc_cells(idx);
+                constexpr int ST_CAP = 256;
+                int stk_m[ST_CAP], stk_o[ST_CAP];
+                int sp = 0;
+                const int loc_root = d_loc_cells(0);
+                const int sr_f0 = cfirst(0), sr_kn = cnch(0);
+                for (int k = 0; k < sr_kn; k++) {
+                    stk_m[sp] = loc_root;
+                    stk_o[sp] = sr_f0 + k;
+                    sp++;
+                }
+                const int ba = cbeg(a);
                 int nf = 0, nn_near = 0;
-                if (is_loc_cell(a)) {
-                    constexpr int ST_CAP = 512;
-                    int stk_m[ST_CAP], stk_o[ST_CAP];
-                    int sp = 0;
-                    const int loc_root = d_loc_cells(0);
-                    const int sr_f0 = cfirst(0), sr_kn = cnch(0);
-                    for (int k = 0; k < sr_kn; k++) {
-                        stk_m[sp] = loc_root;
-                        stk_o[sp] = sr_f0 + k;
-                        sp++;
-                    }
-                    const int ba = cbeg(a);
-                    while (sp > 0) {
-                        sp--;
-                        const int my_anc = stk_m[sp], other = stk_o[sp];
-                        if (my_anc == other) {
-                            const int kn = cnch(my_anc);
-                            if (kn == 0) {
-                                if (my_anc == a) nn_near++;
-                                continue;
-                            }
-                            if (my_anc == a) continue;
-                            const int f0 = cfirst(my_anc);
-                            int ch_a = f0;
-                            for (int k = 0; k < kn; k++) {
-                                const int ch = f0 + k;
-                                if (cbeg(ch) <= ba && ba < cend(ch)) { ch_a = ch; break; }
-                            }
-                            for (int k = 0; k < kn; k++) {
-                                stk_m[sp] = ch_a; stk_o[sp] = f0 + k; sp++;
-                            }
-                            continue;
-                        }
-                        const bool my_first = cbeg(my_anc) < cbeg(other);
-                        const int u = my_first ? my_anc : other;
-                        const int v = my_first ? other  : my_anc;
-                        const double dx = cz(u, 0) - cz(v, 0), dy = cz(u, 1) - cz(v, 1), dz = cz(u, 2) - cz(v, 2);
-                        const double dist = Kokkos::sqrt(dx * dx + dy * dy + dz * dz), ru = cz(u, 3), rv = cz(v, 3);
-                        if (ru + rv < theta_mac * dist && dist - ru - rv > min_sep) {
-                            if (my_anc == a) nf++;
-                            continue;
-                        }
-                        const bool ul = (cnch(u) == 0), vl = (cnch(v) == 0);
-                        if (ul && vl) {
+                while (sp > 0) {
+                    sp--;
+                    const int my_anc = stk_m[sp], other = stk_o[sp];
+                    if (my_anc == other) {
+                        const int kn = cnch(my_anc);
+                        if (kn == 0) {
                             if (my_anc == a) nn_near++;
                             continue;
                         }
-                        const bool split_u = !ul && (vl || ru >= rv);
-                        const bool split_my = my_first ? split_u : !split_u;
-                        if (split_my) {
-                            if (my_anc == a) continue;
-                            const int f0 = cfirst(my_anc), kn = cnch(my_anc);
-                            int ch_a = f0;
-                            for (int k = 0; k < kn; k++) {
-                                const int ch = f0 + k;
-                                if (cbeg(ch) <= ba && ba < cend(ch)) { ch_a = ch; break; }
-                            }
-                            stk_m[sp] = ch_a; stk_o[sp] = other; sp++;
-                        } else {
-                            const int fo = cfirst(other), ko = cnch(other);
-                            for (int k = 0; k < ko; k++) {
-                                stk_m[sp] = my_anc; stk_o[sp] = fo + k; sp++;
-                            }
+                        if (my_anc == a) continue;
+                        const int f0 = cfirst(my_anc);
+                        int ch_a = f0;
+                        for (int k = 0; k < kn; k++) {
+                            const int ch = f0 + k;
+                            if (cbeg(ch) <= ba && ba < cend(ch)) { ch_a = ch; break; }
+                        }
+                        for (int k = 0; k < kn; k++) {
+                            stk_m[sp] = ch_a; stk_o[sp] = f0 + k; sp++;
+                        }
+                        continue;
+                    }
+                    const bool my_first = cbeg(my_anc) < cbeg(other);
+                    const int u = my_first ? my_anc : other;
+                    const int v = my_first ? other  : my_anc;
+                    const double dx = cz(u, 0) - cz(v, 0), dy = cz(u, 1) - cz(v, 1), dz = cz(u, 2) - cz(v, 2);
+                    const double dist = Kokkos::sqrt(dx * dx + dy * dy + dz * dz), ru = cz(u, 3), rv = cz(v, 3);
+                    if (ru + rv < theta_mac * dist && dist - ru - rv > min_sep) {
+                        if (my_anc == a) nf++;
+                        continue;
+                    }
+                    const bool ul = (cnch(u) == 0), vl = (cnch(v) == 0);
+                    if (ul && vl) {
+                        if (my_anc == a) nn_near++;
+                        continue;
+                    }
+                    const bool split_u = !ul && (vl || ru >= rv);
+                    const bool split_my = my_first ? split_u : !split_u;
+                    if (split_my) {
+                        if (my_anc == a) continue;
+                        const int f0 = cfirst(my_anc), kn = cnch(my_anc);
+                        int ch_a = f0;
+                        for (int k = 0; k < kn; k++) {
+                            const int ch = f0 + k;
+                            if (cbeg(ch) <= ba && ba < cend(ch)) { ch_a = ch; break; }
+                        }
+                        stk_m[sp] = ch_a; stk_o[sp] = other; sp++;
+                    } else {
+                        const int fo = cfirst(other), ko = cnch(other);
+                        for (int k = 0; k < ko; k++) {
+                            stk_m[sp] = my_anc; stk_o[sp] = fo + k; sp++;
                         }
                     }
                 }
+                far_cnt(a) = nf;
+                near_cnt(a) = nn_near;
+            });
+            Kokkos::parallel_scan("let_dual_scan", tot_nc, KOKKOS_LAMBDA(int a, DualCount& upd, const bool final_pass) {
+                const int nf = far_cnt(a), nn_near = near_cnt(a);
                 if (final_pass) {
                     far_ptr(a) = upd.nf;
                     near_ptr(a) = upd.nn;
@@ -1412,7 +1456,8 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
         if (loc_nc > 0) {
             Kokkos::parallel_for("let_dual_fill_lists", loc_nc, KOKKOS_LAMBDA(int idx) {
                 const int a = d_loc_cells(idx);
-                constexpr int ST_CAP = 512;
+                if (far_ptr(a) == far_ptr(a + 1) && near_ptr(a) == near_ptr(a + 1)) return;
+                constexpr int ST_CAP = 256;
                 int stk_m[ST_CAP], stk_o[ST_CAP];
                 int sp = 0;
                 const int loc_root = d_loc_cells(0);
@@ -1660,28 +1705,67 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
 
         auto run_let_l2l = [&]() {
             const int n_levs = (int)loc_comb_level_start.size() - 1;
+            auto tri_k = W.tri_k, tri_l = W.tri_l;
+            constexpr bool host_space = std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>;
             for (int lev = 1; lev < n_levs; lev++) {
                 const int l0 = loc_comb_level_start[lev], l1 = loc_comb_level_start[lev + 1];
-                Kokkos::parallel_for("let_l2l", Kokkos::RangePolicy<>(l0, l1), KOKKOS_LAMBDA(int idx) {
-                    const int c = d_loc_cells(idx);
-                    const int pa = cpar(c);
-                    if (pa <= 0) return;   // pa == 0 is the synthetic super-root (L(0) == 0; local root starts its own L)!
-                    kc Y[TRI_MAX];
-                    reg_pos(cz(c, 0) - cz(pa, 0), cz(c, 1) - cz(pa, 1), cz(c, 2) - cz(pa, 2), p, Y);
-                    const double* Lp = &L(pa, 0);
-                    double* Lc = &L(c, 0);
-                    for (int qn = 0; qn <= p; qn++)
-                        for (int r = 0; r <= qn; r++) {
+                if constexpr (host_space) {
+                    Kokkos::parallel_for("let_l2l", Kokkos::RangePolicy<>(l0, l1), KOKKOS_LAMBDA(int idx) {
+                        const int c = d_loc_cells(idx);
+                        const int pa = cpar(c);
+                        if (pa <= 0) return;   // pa == 0 is the synthetic super-root (L(0) == 0; local root starts its own L)!
+                        kc Y[TRI_CAP];
+                        reg_pos(cz(c, 0) - cz(pa, 0), cz(c, 1) - cz(pa, 1), cz(c, 2) - cz(pa, 2), p, Y);
+                        const double* Lp = &L(pa, 0);
+                        double* Lc = &L(c, 0);
+                        for (int qn = 0; qn <= p; qn++)
+                            for (int r = 0; r <= qn; r++) {
+                                kc v(0.0);
+                                for (int j = 0; j + qn <= p; j++)
+                                    for (int i = -j; i <= j; i++) {
+                                        const int ri = r + i;
+                                        if (ri > qn + j || -ri > qn + j) continue;
+                                        v += Kokkos::conj(getY(Y, j, i)) * getR(Lp, qn + j, ri);
+                                    }
+                                addR(Lc, qn, r, v);
+                            }
+                    });
+                } else {
+                    using scratch = Kokkos::DefaultExecutionSpace::scratch_memory_space;
+                    using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
+                    using SC = Kokkos::View<kc*, scratch, Kokkos::MemoryUnmanaged>;
+                    const size_t shmem = 2 * SD::shmem_size(NR) + SC::shmem_size(NT);
+                    Kokkos::parallel_for("let_l2l",
+                        team_policy(l1 - l0, 64).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+                        KOKKOS_LAMBDA(const member& t) {
+                        const int c = d_loc_cells(l0 + t.league_rank());
+                        const int pa = cpar(c);
+                        if (pa <= 0) return;
+                        SD sLp(t.team_scratch(0), NR), sLc(t.team_scratch(0), NR);
+                        SC sY(t.team_scratch(0), NT);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) {
+                            sLp(i) = L(pa, i);
+                            sLc(i) = L(c, i);
+                        });
+                        Kokkos::single(Kokkos::PerTeam(t), [&]() {
+                            reg_pos(cz(c, 0) - cz(pa, 0), cz(c, 1) - cz(pa, 1), cz(c, 2) - cz(pa, 2), p, sY.data());
+                        });
+                        t.team_barrier();
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NT), [&](int idx_t) {
+                            const int qn = tri_k(idx_t), r = tri_l(idx_t);
                             kc v(0.0);
                             for (int j = 0; j + qn <= p; j++)
                                 for (int i = -j; i <= j; i++) {
                                     const int ri = r + i;
                                     if (ri > qn + j || -ri > qn + j) continue;
-                                    v += Kokkos::conj(getY(Y, j, i)) * getR(Lp, qn + j, ri);
+                                    v += Kokkos::conj(getY(sY.data(), j, i)) * getR(sLp.data(), qn + j, ri);
                                 }
-                            addR(Lc, qn, r, v);
-                        }
-                });
+                            addR(sLc.data(), qn, r, v);
+                        });
+                        t.team_barrier();
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { L(c, i) = sLc(i); });
+                    });
+                }
             }
         };
 
@@ -1723,7 +1807,7 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
                 Kokkos::parallel_for("let_l2p", n_owned, KOKKOS_LAMBDA(int k) {
                     const int i = i0_loc + perm(k);
                     const int c = leaf_of(k);
-                    kc Y[TRI_MAX];
+                    kc Y[TRI_CAP];
                     reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
                     const double* Lc = &L(c, 0);
                     if (want_pot) {
@@ -1761,7 +1845,7 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
                         if (sgrp(k) != sink_grp) return;
                         const int i = i0_loc + perm(k);
                         const int c = leaf_of(k);
-                        kc Y[TRI_MAX];
+                        kc Y[TRI_CAP];
                         reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
                         const double* Lc = &L(c, 0);
                         kc fx(0.0), fy(0.0), fz(0.0);
@@ -1778,15 +1862,13 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
                         // before src_grp == 1 overwrites `L` with fast-source local expansions!
                         if (want_grad && src_grp == 0) {
                             if (p < 2) { gx_pre(k) = 0.0; gy_pre(k) = 0.0; gz_pre(k) = 0.0; return; }
-                            kc Y2[TRI_MAX];
-                            reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y2);
                             double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
                             for (int kk = 2; kk <= p; kk++)
                                 for (int l = -kk; l <= kk; l++) {
                                     const kc Lk = getR(Lc, kk, l);
-                                    const kc y0  = Kokkos::conj(getY(Y2, kk - 2, l));
-                                    const kc ym1 = Kokkos::conj(getY(Y2, kk - 2, l - 1)), yp1 = Kokkos::conj(getY(Y2, kk - 2, l + 1));
-                                    const kc ym2 = Kokkos::conj(getY(Y2, kk - 2, l - 2)), yp2 = Kokkos::conj(getY(Y2, kk - 2, l + 2));
+                                    const kc y0  = Kokkos::conj(getY(Y, kk - 2, l));
+                                    const kc ym1 = Kokkos::conj(getY(Y, kk - 2, l - 1)), yp1 = Kokkos::conj(getY(Y, kk - 2, l + 1));
+                                    const kc ym2 = Kokkos::conj(getY(Y, kk - 2, l - 2)), yp2 = Kokkos::conj(getY(Y, kk - 2, l + 2));
                                     hxx += (Lk * 0.25 * (ym2 - 2.0 * y0 + yp2)).real();
                                     hyy += (Lk * (-0.25) * (ym2 + 2.0 * y0 + yp2)).real();
                                     hzz += (Lk * y0).real();
@@ -1829,7 +1911,7 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
                     }
                     if (p < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
                     const int c = leaf_of(k);
-                    kc Y[TRI_MAX];
+                    kc Y[TRI_CAP];
                     reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y);
                     const double* Lc = &L(c, 0);
                     double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
@@ -1854,13 +1936,15 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
 
             // Build local Pass-2 dipole multipoles M^{dip} (and M1^{dip} when cross_mode) on `d_loc_cells`!
             const int n_dip_grps = cross_mode ? 2 : 1;
+            auto tri_k = W.tri_k, tri_l = W.tri_l;
+            constexpr bool host_space_dip = std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>;
             for (int grp = 0; grp < n_dip_grps; grp++) {
                 auto Mg = (grp == 0) ? M : M1;
                 Kokkos::deep_copy(Kokkos::subview(Mg, Kokkos::make_pair(0, tot_nc), Kokkos::ALL), 0.0);
                 if (loc_nc > 0) {
                     Kokkos::parallel_for("let_dip_p2m", nl_eval, KOKKOS_LAMBDA(int q) {
                         const int c = leaves(q);
-                        kc Y[TRI_MAX];
+                        kc Y[TRI_CAP];
                         double* Mc = &Mg(c, 0);
                         for (int k = cbeg(c); k < cend(c); k++) {
                             if (cross_mode && sgrp(k) != grp) continue;
@@ -1877,28 +1961,67 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
                     const int n_levs = (int)loc_comb_level_start.size() - 1;
                     for (int lev = n_levs - 2; lev >= 0; lev--) {
                         const int l0 = loc_comb_level_start[lev], l1 = loc_comb_level_start[lev + 1];
-                        Kokkos::parallel_for("let_dip_m2m", Kokkos::RangePolicy<>(l0, l1), KOKKOS_LAMBDA(int idx) {
-                            const int c = d_loc_cells(idx);
-                            if (cnch(c) == 0) return;
-                            double* Mp = &Mg(c, 0);
-                            kc Y[TRI_MAX];
-                            for (int q = 0; q < cnch(c); q++) {
-                                const int ch = cfirst(c) + q;
-                                reg_pos(cz(ch, 0) - cz(c, 0), cz(ch, 1) - cz(c, 1), cz(ch, 2) - cz(c, 2), p, Y);
-                                const double* Mc = &Mg(ch, 0);
-                                for (int nn = 0; nn <= p; nn++)
-                                    for (int mm = 0; mm <= nn; mm++) {
+                        if constexpr (host_space_dip) {
+                            Kokkos::parallel_for("let_dip_m2m", Kokkos::RangePolicy<>(l0, l1), KOKKOS_LAMBDA(int idx) {
+                                const int c = d_loc_cells(idx);
+                                if (cnch(c) == 0) return;
+                                double* Mp = &Mg(c, 0);
+                                kc Y[TRI_CAP];
+                                for (int q = 0; q < cnch(c); q++) {
+                                    const int ch = cfirst(c) + q;
+                                    reg_pos(cz(ch, 0) - cz(c, 0), cz(ch, 1) - cz(c, 1), cz(ch, 2) - cz(c, 2), p, Y);
+                                    const double* Mc = &Mg(ch, 0);
+                                    for (int nn = 0; nn <= p; nn++)
+                                        for (int mm = 0; mm <= nn; mm++) {
+                                            kc v(0.0);
+                                            for (int k = 0; k <= nn; k++)
+                                                for (int l = -k; l <= k; l++) {
+                                                    const int ml = mm - l;
+                                                    if (ml > nn - k || -ml > nn - k) continue;
+                                                    v += Kokkos::conj(getY(Y, k, l)) * getR(Mc, nn - k, ml);
+                                                }
+                                            addR(Mp, nn, mm, v);
+                                        }
+                                }
+                            });
+                        } else {
+                            using scratch = Kokkos::DefaultExecutionSpace::scratch_memory_space;
+                            using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
+                            using SC = Kokkos::View<kc*, scratch, Kokkos::MemoryUnmanaged>;
+                            const size_t shmem = 2 * SD::shmem_size(NR) + SC::shmem_size(NT);
+                            Kokkos::parallel_for("let_dip_m2m",
+                                team_policy(l1 - l0, 64).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+                                KOKKOS_LAMBDA(const member& t) {
+                                const int c = d_loc_cells(l0 + t.league_rank());
+                                const int nch = cnch(c);
+                                if (nch == 0) return;
+                                SD sMp(t.team_scratch(0), NR), sMc(t.team_scratch(0), NR);
+                                SC sY(t.team_scratch(0), NT);
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { sMp(i) = Mg(c, i); });
+                                t.team_barrier();
+                                for (int q = 0; q < nch; q++) {
+                                    const int ch = cfirst(c) + q;
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { sMc(i) = Mg(ch, i); });
+                                    Kokkos::single(Kokkos::PerTeam(t), [&]() {
+                                        reg_pos(cz(ch, 0) - cz(c, 0), cz(ch, 1) - cz(c, 1), cz(ch, 2) - cz(c, 2), p, sY.data());
+                                    });
+                                    t.team_barrier();
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NT), [&](int idx_t) {
+                                        const int nn = tri_k(idx_t), mm = tri_l(idx_t);
                                         kc v(0.0);
                                         for (int k = 0; k <= nn; k++)
                                             for (int l = -k; l <= k; l++) {
                                                 const int ml = mm - l;
                                                 if (ml > nn - k || -ml > nn - k) continue;
-                                                v += Kokkos::conj(getY(Y, k, l)) * getR(Mc, nn - k, ml);
+                                                v += Kokkos::conj(getY(sY.data(), k, l)) * getR(sMc.data(), nn - k, ml);
                                             }
-                                        addR(Mp, nn, mm, v);
-                                    }
-                            }
-                        });
+                                        addR(sMp.data(), nn, mm, v);
+                                    });
+                                    t.team_barrier();
+                                }
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { Mg(c, i) = sMp(i); });
+                            });
+                        }
                     }
                 }
             }
@@ -2017,7 +2140,7 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
                             double addx = 0.0, addy = 0.0, addz = 0.0;
                             if (take) {
                                 const int c = leaf_of(k);
-                                kc Y[TRI_MAX];
+                                kc Y[TRI_CAP];
                                 reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
                                 const double* Lc = &L(c, 0);
                                 kc fx(0.0), fy(0.0), fz(0.0);
@@ -2035,7 +2158,7 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
                             ogz(i) = coeff_dt2 * (gz(k) + addz);
                         } else if (take) {
                             const int c = leaf_of(k);
-                            kc Y[TRI_MAX];
+                            kc Y[TRI_CAP];
                             reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
                             const double* Lc = &L(c, 0);
                             kc fx(0.0), fy(0.0), fz(0.0);
@@ -2061,6 +2184,23 @@ void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_spl
 
     if (out_stats) *out_stats = lst;
 #endif
+}
+
+void fmm_let_run_core(DomainParticles& dom, int i0_loc, int n_loc, int cross_split_loc,
+                      const FmmParams& prm,
+                      bool want_acc, bool want_grad, bool want_pot, double coeff_dt2,
+                      Kokkos::View<double*> ogx, Kokkos::View<double*> ogy, Kokkos::View<double*> ogz,
+                      Kokkos::View<double*> ophi, FmmLetStats* out_stats) {
+    if (prm.p <= 8) {
+        fmm_let_run_core_p<8>(dom, i0_loc, n_loc, cross_split_loc, prm, want_acc, want_grad, want_pot, coeff_dt2,
+                              ogx, ogy, ogz, ophi, out_stats);
+    } else if (prm.p <= 12) {
+        fmm_let_run_core_p<12>(dom, i0_loc, n_loc, cross_split_loc, prm, want_acc, want_grad, want_pot, coeff_dt2,
+                               ogx, ogy, ogz, ophi, out_stats);
+    } else {
+        fmm_let_run_core_p<PMAX>(dom, i0_loc, n_loc, cross_split_loc, prm, want_acc, want_grad, want_pot, coeff_dt2,
+                                 ogx, ogy, ogz, ophi, out_stats);
+    }
 }
 
 }  // namespace

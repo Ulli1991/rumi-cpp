@@ -1213,6 +1213,73 @@ void SubsystemManager::update_particle_flags(Particles& p) {
     small_for("scatter_sid", n, KOKKOS_LAMBDA(int k) { sid(buf(2 * k)) = buf(2 * k + 1); });
 }
 
+double SubsystemManager::max_member_separation(Particles& p) {
+    double loc_max2 = 0.0;
+    if (p.collisional && !active.empty() && p.N > 1) {
+        rebuild_pid_to_idx(p);
+        const auto& p2i = pid_to_idx();
+        const int N = p.N;
+        std::vector<int>& h = cm_host_;
+        const int base = (int)active.size() + 1;
+        h.assign(base, 0);
+        int n_sub = 0;
+        for (const auto& sub : active) {
+            const int n0 = (int)h.size();
+            for (int pid : sub.particle_ids) {
+                const int i = (pid >= 0 && pid < (int)p2i.size()) ? p2i[pid] : -1;
+                if (i >= 0 && i < N) h.push_back(i);
+            }
+            if ((int)h.size() - n0 < 2) {
+                h.resize(n0);
+                continue;
+            }
+            n_sub++;
+            h[n_sub] = (int)h.size() - base;
+        }
+        if (n_sub > 0) {
+            const int n = (int)h.size();
+            if ((int)cm_buf_.extent(0) < n) {
+                cm_buf_ = alloc_buf<int>("cm_members", 2 * n);
+                cm_buf_host_ = host_exec() ? decltype(cm_buf_host_)(cm_buf_.data(), 2 * n)
+                                           : Kokkos::create_mirror_view(cm_buf_);
+            }
+            std::copy(h.begin(), h.end(), cm_buf_host_.data());
+            dcopy(Kokkos::subview(cm_buf_, Kokkos::pair<int, int>(0, n)),
+                  Kokkos::subview(cm_buf_host_, Kokkos::pair<int, int>(0, n)));
+            auto buf = raw(cm_buf_);
+            auto px_ = raw(p.x), py_ = raw(p.y), pz_ = raw(p.z);
+            if (host_exec()) {
+                for (int k = 0; k < n_sub; k++) {
+                    const int a = base + buf(k), e = base + buf(k + 1);
+                    for (int q = a; q < e; q++) {
+                        const int i = buf(q);
+                        for (int s = q + 1; s < e; s++) {
+                            const int j = buf(s);
+                            const double dx = px_(j) - px_(i), dy = py_(j) - py_(i), dz = pz_(j) - pz_(i);
+                            const double d2 = dx * dx + dy * dy + dz * dz;
+                            if (d2 > loc_max2) loc_max2 = d2;
+                        }
+                    }
+                }
+            } else {
+                Kokkos::parallel_reduce("sub_max_sep", n_sub, KOKKOS_LAMBDA(int k, double& mx) {
+                    const int a = base + buf(k), e = base + buf(k + 1);
+                    for (int q = a; q < e; q++) {
+                        const int i = buf(q);
+                        for (int s = q + 1; s < e; s++) {
+                            const int j = buf(s);
+                            const double dx = px_(j) - px_(i), dy = py_(j) - py_(i), dz = pz_(j) - pz_(i);
+                            const double d2 = dx * dx + dy * dy + dz * dz;
+                            if (d2 > mx) mx = d2;
+                        }
+                    }
+                }, Kokkos::Max<double>(loc_max2));
+            }
+        }
+    }
+    return loc_max2 > 0.0 ? std::sqrt(loc_max2) : 0.0;
+}
+
 // ============================================================================
 // Remap indices after partition
 // ============================================================================

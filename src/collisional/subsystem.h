@@ -159,6 +159,9 @@ struct SubsystemManager {
     // Update subsystem_id field in Particles based on active subsystems
     void update_particle_flags(Particles& p);
 
+    // Exact maximum intra-subsystem member separation across active subsystems (0 when none; collective max under DOMAIN_DECOMP)
+    double max_member_separation(Particles& p);
+
     // cvx, cvy, cvz <- velocities on [lo, hi), except that subsystem members get their subsystem's
     // centre-of-mass velocity (fly-by time-step criterion with FLYBY_CM_VELOCITY, FROST-CLUSTERS II sec. 2.1)
     // With tol > 0 (FLYBY_CM_EPS x |E0|) also ck <- tidal-sampling constants (PairVelocities::k): 1e30 for

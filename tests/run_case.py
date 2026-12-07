@@ -2494,6 +2494,14 @@ def fmm_potential_and_preset(exe):
     same_traj = (dumps_on == dumps_off)
     print(f"{'ok  ' if same_traj else 'FAIL'} FMM_POTENTIAL=on vs off keeps particle trajectory bit-identical")
     ok &= same_traj
+    # 3. Verify auto FMM_MIN_FAR_SEP_PC = -1.0 (exact active-subsystem span) + SSE_ENABLED=true with FMM_POTENTIAL=on vs off
+    sse_base = dict(base, FMM_MIN_FAR_SEP_PC="-1.0", SSE_ENABLED="true", PLUMMER_MASS_DIST="kroupa",
+                    TOTAL_TIME_MYR="1e-2", DT_MAX_MYR="5e-3", FLYBY_CM_EPS="0", PROFILING="false")
+    rows_sse_on = run(exe, dict(sse_base, USE_FMM="true", FMM_HHS_MODE="all_depths", FMM_POTENTIAL="on"))
+    rows_sse_off = run(exe, dict(sse_base, USE_FMM="true", FMM_HHS_MODE="all_depths", FMM_POTENTIAL="off"))
+    ok &= check("SSE + FMM_POTENTIAL=on + auto min_far_sep max|dE/E|", max(r[0] for r in rows_sse_on), 5e-6)
+    ok &= check("SSE + FMM_POTENTIAL=off + auto min_far_sep max|dE/E|", max(r[0] for r in rows_sse_off), 5e-6)
+    ok &= check("SSE + auto min_far_sep max|dP|/M [km/s]", max(r[1] for r in rows_sse_on), 1e-13)
     return ok
 
 

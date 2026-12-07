@@ -3,6 +3,8 @@
 #include "constants.h"
 #include "diagnostics.h"
 #include "collisional_config.h"
+#include "integrator.h"
+#include "n2_driver.h"
 #include "mpi_comm.h"
 #include "profiling.h"
 #include <algorithm>
@@ -63,49 +65,88 @@ void natal_kick(int pid, int seed, int kw_new, double fbfac, bool ecsn, double d
 
 }  // namespace
 
+namespace {
+
+// Exact O(nT * N) LDS-tiled unsoftened potential sum for touched stars [i0_t, i0_t + n_t):
+//   out(ii) = sum_{j != idx(i0_t + ii)} mbar(j) * fast_rsqrt(|x_j - x_{idx(i0_t + ii)}|^2).
+struct SseDuK {
+    static constexpr int NSRC = 4, NS = 1, NM = 0;
+    RawView x, y, z, mbar, out;
+    const int* idx;
+    int i0_t;
+    struct Sink { double x, y, z; int orig; };
+    KOKKOS_INLINE_FUNCTION Sink sink(int ii) const {
+        const int orig = idx[i0_t + ii];
+        return {x(orig), y(orig), z(orig), orig};
+    }
+    KOKKOS_INLINE_FUNCTION void source(int j, double* s) const {
+        s[0] = x(j); s[1] = y(j); s[2] = z(j); s[3] = mbar(j);
+    }
+    KOKKOS_INLINE_FUNCTION void pair(const Sink& a, int, const double* s, int j, double* sum, double*) const {
+        const bool w = (j != a.orig);
+        const double dx = s[0] - a.x, dy = s[1] - a.y, dz = s[2] - a.z;
+        const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+        sum[0] += (w ? s[3] : 0.0) * fast_rsqrt(r2);
+    }
+    KOKKOS_INLINE_FUNCTION void finish(int ii, const Sink&, const double* sum, const double*) const {
+        out(ii) = sum[0];
+    }
+};
+
+}  // namespace
+
 // Potential-energy change of a mass update m -> m' that touches the stars T (d_i = m'_i - m_i, zero elsewhere):
 //   U' - U = -G sum_{i<j} (m'_i m'_j - m_i m_j) / r_ij,   m'_i m'_j - m_i m_j = d_i mbar_j + mbar_i d_j  (exact),
 // mbar = (m + m') / 2, hence
-//   dU = -G sum_{i in T} d_i sum_{j != i} mbar_j / r_ij,
-// one pass over T x N instead of two full triangles (N^2), and no cancellation of two O(|U|) sums. Each rank sums a
-// contiguous slice of T on its device; the per-star terms are allreduced (one nonzero contribution per entry, so the
-// reduction is exact) and added on the host in T order: every rank count gives the same bits. Unsoftened, as the
-// energy books (E_sse) always were.
+//   dU = -G sum_{i in T} d_i sum_{j != i} mbar_j / r_ij = sum_{i in T} d_i phi_i(mbar),
+// one pass over T x N instead of two full triangles (N^2), and no cancellation of two O(|U|) sums. When conservative
+// FMM potential is enabled (use_fmm_potential_for(N)) and NBODY_SSE_CHECK is off, phi(mbar) is evaluated in O(N) via
+// unsoftened fmm_potential_mbar_range on each rank's contiguous particle slice; otherwise each rank sums its contiguous
+// slice of T on its device via the LDS-tiled run_n2 driver. The per-star terms are allreduced (one nonzero contribution
+// per entry, so the reduction is exact) and added on the host in T order: every rank count gives the same bits.
+// Unsoftened, as the energy books (E_sse) always were.
 double potential_change(const Particles& p, const std::vector<int>& touched, const std::vector<double>& d,
                         const std::vector<double>& mbar_t, double G) {
     const int nT = (int)touched.size(), N = p.N;
-    if (nT == 0) return 0.0;
-    int k0 = 0, k1 = nT;
+    if (nT == 0 || N <= 1) return 0.0;
+    static const bool sse_check = std::getenv("NBODY_SSE_CHECK") != nullptr;
+    int n_ranks = 1, r = 0;
 #ifdef USE_MPI
-    const int n_ranks = MPIComm::size(), r = MPIComm::rank();
-    if (n_ranks > 1) { k0 = (int)((long long)r * nT / n_ranks); k1 = (int)((long long)(r + 1) * nT / n_ranks); }
+    n_ranks = MPIComm::size(); r = MPIComm::rank();
 #endif
     std::vector<double> term(nT, 0.0);
-    if (k1 > k0) {
-        Kokkos::View<int*> idx("sse_du_idx", nT);
-        Kokkos::View<double*> mbt("sse_du_mbt", nT), out("sse_du_out", k1 - k0);
-        Kokkos::deep_copy(idx, Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(touched.data(), nT));
-        Kokkos::deep_copy(mbt, Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(mbar_t.data(), nT));
-        Kokkos::View<double*> mbar("sse_du_mbar", N);
-        Kokkos::deep_copy(mbar, Kokkos::subview(p.mass, std::make_pair(0, N)));   // the new masses (views hold capacity >= N)
-        Kokkos::parallel_for("sse_du_mbar_set", nT, KOKKOS_LAMBDA(int k) { mbar(idx(k)) = mbt(k); });
-        auto px = p.x; auto py = p.y; auto pz = p.z;
-        using team_policy = Kokkos::TeamPolicy<>;
-        using member_type = team_policy::member_type;
-        Kokkos::parallel_for("sse_du", team_policy(k1 - k0, Kokkos::AUTO),
-            KOKKOS_LAMBDA(const member_type& team) {
-                const int i = idx(k0 + team.league_rank());
-                const double xi = px(i), yi = py(i), zi = pz(i);
-                double phi = 0.0;
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, N), [&](int j, double& s) {
-                    if (j == i) return;
-                    const double dx = px(j) - xi, dy = py(j) - yi, dz = pz(j) - zi;
-                    s += mbar(j) * fast_rsqrt(dx*dx + dy*dy + dz*dz);
-                }, phi);
-                Kokkos::single(Kokkos::PerTeam(team), [&]() { out(team.league_rank()) = phi; });
-            });
-        auto h_out = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), out);
-        for (int k = k0; k < k1; k++) term[k] = -G * d[k] * h_out(k - k0);
+
+    Kokkos::View<int*> idx("sse_du_idx", nT);
+    Kokkos::View<double*> mbt("sse_du_mbt", nT);
+    Kokkos::deep_copy(idx, Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(touched.data(), nT));
+    Kokkos::deep_copy(mbt, Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(mbar_t.data(), nT));
+    Kokkos::View<double*> mbar("sse_du_mbar", N);
+    Kokkos::deep_copy(mbar, Kokkos::subview(p.mass, std::make_pair(0, N)));   // the new masses (views hold capacity >= N)
+    Kokkos::parallel_for("sse_du_mbar_set", nT, KOKKOS_LAMBDA(int k) { mbar(idx(k)) = mbt(k); });
+
+    if (!sse_check && use_fmm_potential_for(N)) {
+        const int s_lo = (int)((long long)r * N / n_ranks);
+        const int s_hi = (int)((long long)(r + 1) * N / n_ranks);
+        Kokkos::View<double*> phi("sse_du_phi", N);
+        fmm_potential_mbar_range(p, mbar, 0, N, G, phi, s_lo, s_hi - s_lo);
+        if (s_hi > s_lo) {
+            auto h_phi = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), Kokkos::subview(phi, Kokkos::make_pair(s_lo, s_hi)));
+            for (int k = 0; k < nT; k++) {
+                const int i = touched[k];
+                if (i >= s_lo && i < s_hi) term[k] = d[k] * h_phi(i - s_lo);
+            }
+        }
+    } else {
+        const int k0 = (int)((long long)r * nT / n_ranks);
+        const int k1 = (int)((long long)(r + 1) * nT / n_ranks);
+        if (k1 > k0) {
+            Kokkos::View<double*> out("sse_du_out", k1 - k0);
+            SseDuK kern{{p.x.data()}, {p.y.data()}, {p.z.data()}, {mbar.data()}, {out.data()}, idx.data(), k0};
+            run_n2("sse_du", 0, k1 - k0, 0, N, kern);
+            auto h_out = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), out);
+            for (int k = k0; k < k1; k++) term[k] = -G * d[k] * h_out(k - k0);
+        }
     }
 #ifdef USE_MPI
     if (n_ranks > 1) MPI_Allreduce(MPI_IN_PLACE, term.data(), nT, MPI_DOUBLE, MPI_SUM, MPIComm::comm());

@@ -153,14 +153,62 @@ inline void launch_fmm_p2p_pot(
             }
         });
     } else {
+        constexpr int TEAM_SZ = 64;
+        constexpr int CHUNK = 64;
         using team_policy = Kokkos::TeamPolicy<>;
         using member = team_policy::member_type;
-        Kokkos::parallel_for("fmm_p2p_pot", team_policy(nl, Kokkos::AUTO), KOKKOS_LAMBDA(const member& t) {
+        using scratch = Kokkos::DefaultExecutionSpace::scratch_memory_space;
+        using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
+        const size_t shmem = 4 * SD::shmem_size(CHUNK);
+        const Softening soft{1, 0.0, h};
+        Kokkos::parallel_for("fmm_p2p_pot",
+            team_policy(nl, TEAM_SZ).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+            KOKKOS_LAMBDA(const member& t) {
             const int c = leaves(t.league_rank());
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(t, cbeg(c), cend(c)), [&](int i) {
-                if (sorig(i) < s_i0 || sorig(i) >= s_i1) return;
-                sphi(i) = p2p_sink_pot(i, c, G, h, h2, is_spline, sx, sy, sz, sm, cbeg, cend, near_ptr, near_idx);
-            });
+            const int ib0 = cbeg(c), ib1 = cend(c), ni = ib1 - ib0;
+            const int tr = t.team_rank();
+            if (ni > TEAM_SZ) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(t, ib0, ib1), [&](int i) {
+                    if (sorig(i) < s_i0 || sorig(i) >= s_i1) return;
+                    sphi(i) = p2p_sink_pot(i, c, G, h, h2, is_spline, sx, sy, sz, sm, cbeg, cend, near_ptr, near_idx);
+                });
+                return;
+            }
+            const int i = ib0 + tr;
+            const bool active = (tr < ni) && (sorig(i) >= s_i0) && (sorig(i) < s_i1);
+            const double xi = active ? sx(i) : 0.0;
+            const double yi = active ? sy(i) : 0.0;
+            const double zi = active ? sz(i) : 0.0;
+            double spa = 0.0, cpa = 0.0;
+            SD tx(t.team_scratch(0), CHUNK), ty(t.team_scratch(0), CHUNK);
+            SD tz(t.team_scratch(0), CHUNK), tm(t.team_scratch(0), CHUNK);
+            for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
+                const int sc = near_idx(q), jb0 = cbeg(sc), jb1 = cend(sc);
+                double bp = 0.0;
+                for (int base = jb0; base < jb1; base += CHUNK) {
+                    const int cnt = (jb1 - base < CHUNK) ? (jb1 - base) : CHUNK;
+                    if (tr < cnt) {
+                        const int j = base + tr;
+                        tx(tr) = sx(j); ty(tr) = sy(j); tz(tr) = sz(j); tm(tr) = sm(j);
+                    }
+                    t.team_barrier();
+                    if (active) {
+                        for (int k = 0; k < cnt; k++) {
+                            const int j = base + k;
+                            const bool w = (j != i);
+                            const double dx = tx(k) - xi, dy = ty(k) - yi, dz = tz(k) - zi;
+                            const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                            const double wpot = (!is_spline || r2 >= h2) ? (1.0 / Kokkos::sqrt(r2)) : soft.spline_w(r2);
+                            bp += (w ? tm(k) : 0.0) * wpot;
+                        }
+                    }
+                    t.team_barrier();
+                }
+                if (active) {
+                    double yv = bp - cpa, tv = spa + yv; cpa = (tv - spa) - yv; spa = tv;
+                }
+            }
+            if (active) sphi(i) = -G * (spa - cpa);
         });
     }
 }
@@ -230,15 +278,76 @@ inline void launch_fmm_p2p_acc(
             }
         });
     } else {
+        constexpr int TEAM_SZ = 64;
+        constexpr int CHUNK = 64;
         using team_policy = Kokkos::TeamPolicy<>;
         using member = team_policy::member_type;
-        Kokkos::parallel_for("fmm_p2p", team_policy(nl, Kokkos::AUTO), KOKKOS_LAMBDA(const member& t) {
+        using scratch = Kokkos::DefaultExecutionSpace::scratch_memory_space;
+        using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
+        using SI = Kokkos::View<int*, scratch, Kokkos::MemoryUnmanaged>;
+        const size_t shmem = 4 * SD::shmem_size(CHUNK) + 3 * SI::shmem_size(CHUNK);
+        Kokkos::parallel_for("fmm_p2p",
+            team_policy(nl, TEAM_SZ).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+            KOKKOS_LAMBDA(const member& t) {
             const int c = leaves(t.league_rank());
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(t, cbeg(c), cend(c)), [&](int i) {
-                if (sorig(i) < s_i0 || sorig(i) >= s_i1) return;
-                p2p_sink_acc(i, c, G, ktype, h, h2, is_spline, cross_mode, sx, sy, sz, sm, ssid, scid, sgrp,
-                             cbeg, cend, near_ptr, near_idx, ax(i), ay(i), az(i));
-            });
+            const int ib0 = cbeg(c), ib1 = cend(c), ni = ib1 - ib0;
+            const int tr = t.team_rank();
+            if (ni > TEAM_SZ) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(t, ib0, ib1), [&](int i) {
+                    if (sorig(i) < s_i0 || sorig(i) >= s_i1) return;
+                    p2p_sink_acc(i, c, G, ktype, h, h2, is_spline, cross_mode, sx, sy, sz, sm, ssid, scid, sgrp,
+                                 cbeg, cend, near_ptr, near_idx, ax(i), ay(i), az(i));
+                });
+                return;
+            }
+            const int i = ib0 + tr;
+            const bool active = (tr < ni) && (sorig(i) >= s_i0) && (sorig(i) < s_i1);
+            const double xi = active ? sx(i) : 0.0;
+            const double yi = active ? sy(i) : 0.0;
+            const double zi = active ? sz(i) : 0.0;
+            const int si = active ? ssid(i) : -1;
+            const int ci = active ? scid(i) : -1;
+            const int gi = active ? sgrp(i) : 0;
+            double sxa = 0.0, sya = 0.0, sza = 0.0, cx = 0.0, cy = 0.0, cz2 = 0.0;
+            SD tx(t.team_scratch(0), CHUNK), ty(t.team_scratch(0), CHUNK);
+            SD tz(t.team_scratch(0), CHUNK), tm(t.team_scratch(0), CHUNK);
+            SI tsid(t.team_scratch(0), CHUNK), tcid(t.team_scratch(0), CHUNK), tgrp(t.team_scratch(0), CHUNK);
+            for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
+                const int sc = near_idx(q), jb0 = cbeg(sc), jb1 = cend(sc);
+                double bx = 0.0, by = 0.0, bz = 0.0;
+                for (int base = jb0; base < jb1; base += CHUNK) {
+                    const int cnt = (jb1 - base < CHUNK) ? (jb1 - base) : CHUNK;
+                    if (tr < cnt) {
+                        const int j = base + tr;
+                        tx(tr) = sx(j); ty(tr) = sy(j); tz(tr) = sz(j); tm(tr) = sm(j);
+                        tsid(tr) = has_sid ? ssid(j) : -1;
+                        tcid(tr) = has_cid ? scid(j) : -1;
+                        tgrp(tr) = cross_mode ? sgrp(j) : 0;
+                    }
+                    t.team_barrier();
+                    if (active) {
+                        for (int k = 0; k < cnt; k++) {
+                            const int j = base + k;
+                            const bool w = (j != i) && (!cross_mode || (tgrp(k) != gi)) &&
+                                           !((si >= 0) && (tsid(k) == si)) && !((ci >= 0) && (tcid(k) == ci));
+                            const double dx = tx(k) - xi, dy = ty(k) - yi, dz = tz(k) - zi;
+                            const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                            const double g = (w ? tm(k) : 0.0) * ((!is_spline || r2 >= h2) ? (1.0 / (r2 * Kokkos::sqrt(r2)))
+                                                                                           : kernel_g(r2, ktype, h));
+                            bx += g * dx; by += g * dy; bz += g * dz;
+                        }
+                    }
+                    t.team_barrier();
+                }
+                if (active) {
+                    double yv = bx - cx, tv = sxa + yv; cx = (tv - sxa) - yv; sxa = tv;
+                    yv = by - cy; tv = sya + yv; cy = (tv - sya) - yv; sya = tv;
+                    yv = bz - cz2; tv = sza + yv; cz2 = (tv - sza) - yv; sza = tv;
+                }
+            }
+            if (active) {
+                ax(i) = G * (sxa - cx); ay(i) = G * (sya - cy); az(i) = G * (sza - cz2);
+            }
         });
     }
 }
@@ -292,27 +401,106 @@ inline void launch_fmm_p2p_grad(
             }
         });
     } else {
+        constexpr int TEAM_SZ = 64;
+        constexpr int CHUNK = 64;
         using team_policy = Kokkos::TeamPolicy<>;
         using member = team_policy::member_type;
-        Kokkos::parallel_for("fmm_grad_p2p", team_policy(nl, Kokkos::AUTO), KOKKOS_LAMBDA(const member& t) {
+        using scratch = Kokkos::DefaultExecutionSpace::scratch_memory_space;
+        using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
+        using SI = Kokkos::View<int*, scratch, Kokkos::MemoryUnmanaged>;
+        const size_t shmem = 7 * SD::shmem_size(CHUNK) + 3 * SI::shmem_size(CHUNK);
+        Kokkos::parallel_for("fmm_grad_p2p",
+            team_policy(nl, TEAM_SZ).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+            KOKKOS_LAMBDA(const member& t) {
             const int c = leaves(t.league_rank());
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(t, cbeg(c), cend(c)), [&](int i) {
-                if (sorig(i) < s_i0 || sorig(i) >= s_i1) return;
-                double sxa = 0.0, sya = 0.0, sza = 0.0, cx = 0.0, cy = 0.0, cz2 = 0.0;
-                const double xi = sx(i), yi = sy(i), zi = sz(i);
-                const double wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
-                const int si = ssid(i), ci = scid(i), gi = sgrp(i);
-                for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
-                    const int sc = near_idx(q);
-                    double bx = 0.0, by = 0.0, bz = 0.0;
-                    p2p_sink_grad_pair(i, c, sc, ktype, h, h2, is_spline, cross_mode, xi, yi, zi, axi, ayi, azi,
-                                       si, ci, gi, sx, sy, sz, sm, sw, sax, say, saz, ssid, scid, sgrp, cbeg, cend, bx, by, bz);
+            const int ib0 = cbeg(c), ib1 = cend(c), ni = ib1 - ib0;
+            const int tr = t.team_rank();
+            if (ni > TEAM_SZ) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(t, ib0, ib1), [&](int i) {
+                    if (sorig(i) < s_i0 || sorig(i) >= s_i1) return;
+                    double sxa = 0.0, sya = 0.0, sza = 0.0, cx = 0.0, cy = 0.0, cz2 = 0.0;
+                    const double xi = sx(i), yi = sy(i), zi = sz(i);
+                    const double wi = sw(i), axi = wi * sax(i), ayi = wi * say(i), azi = wi * saz(i);
+                    const int si = ssid(i), ci = scid(i), gi = sgrp(i);
+                    for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
+                        const int sc = near_idx(q);
+                        double bx = 0.0, by = 0.0, bz = 0.0;
+                        p2p_sink_grad_pair(i, c, sc, ktype, h, h2, is_spline, cross_mode, xi, yi, zi, axi, ayi, azi,
+                                           si, ci, gi, sx, sy, sz, sm, sw, sax, say, saz, ssid, scid, sgrp, cbeg, cend, bx, by, bz);
+                        double yv = bx - cx, tv = sxa + yv; cx = (tv - sxa) - yv; sxa = tv;
+                        yv = by - cy; tv = sya + yv; cy = (tv - sya) - yv; sya = tv;
+                        yv = bz - cz2; tv = sza + yv; cz2 = (tv - sza) - yv; sza = tv;
+                    }
+                    gx(i) += G * (sxa - cx); gy(i) += G * (sya - cy); gz(i) += G * (sza - cz2);
+                });
+                return;
+            }
+            const int i = ib0 + tr;
+            const bool active = (tr < ni) && (sorig(i) >= s_i0) && (sorig(i) < s_i1);
+            const double xi = active ? sx(i) : 0.0;
+            const double yi = active ? sy(i) : 0.0;
+            const double zi = active ? sz(i) : 0.0;
+            const double wi = active ? sw(i) : 0.0;
+            const double axi = active ? wi * sax(i) : 0.0;
+            const double ayi = active ? wi * say(i) : 0.0;
+            const double azi = active ? wi * saz(i) : 0.0;
+            const int si = active ? ssid(i) : -1;
+            const int ci = active ? scid(i) : -1;
+            const int gi = active ? sgrp(i) : 0;
+            double sxa = 0.0, sya = 0.0, sza = 0.0, cx = 0.0, cy = 0.0, cz2 = 0.0;
+            SD tx(t.team_scratch(0), CHUNK), ty(t.team_scratch(0), CHUNK), tz(t.team_scratch(0), CHUNK), tm(t.team_scratch(0), CHUNK);
+            SD twax(t.team_scratch(0), CHUNK), tway(t.team_scratch(0), CHUNK), twaz(t.team_scratch(0), CHUNK);
+            SI tsid(t.team_scratch(0), CHUNK), tcid(t.team_scratch(0), CHUNK), tgrp(t.team_scratch(0), CHUNK);
+            for (int q = near_ptr(c); q < near_ptr(c + 1); q++) {
+                const int sc = near_idx(q), jb0 = cbeg(sc), jb1 = cend(sc);
+                double bx = 0.0, by = 0.0, bz = 0.0;
+                for (int base = jb0; base < jb1; base += CHUNK) {
+                    const int cnt = (jb1 - base < CHUNK) ? (jb1 - base) : CHUNK;
+                    if (tr < cnt) {
+                        const int j = base + tr;
+                        const double wj = sw(j);
+                        tx(tr) = sx(j); ty(tr) = sy(j); tz(tr) = sz(j); tm(tr) = sm(j);
+                        twax(tr) = wj * sax(j); tway(tr) = wj * say(j); twaz(tr) = wj * saz(j);
+                        tsid(tr) = has_sid ? ssid(j) : -1;
+                        tcid(tr) = has_cid ? scid(j) : -1;
+                        tgrp(tr) = cross_mode ? sgrp(j) : 0;
+                    }
+                    t.team_barrier();
+                    if (active) {
+                        for (int k = 0; k < cnt; k++) {
+                            const int j = base + k;
+                            const bool w = (j != i) && (!cross_mode || (tgrp(k) != gi)) &&
+                                           !((si >= 0) && (tsid(k) == si)) && !((ci >= 0) && (tcid(k) == ci));
+                            const double dx = tx(k) - xi, dy = ty(k) - yi, dz = tz(k) - zi;
+                            const double dax = w ? (twax(k) - axi) : 0.0;
+                            const double day = w ? (tway(k) - ayi) : 0.0;
+                            const double daz = w ? (twaz(k) - azi) : 0.0;
+                            const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                            double g = 0.0, kv = 0.0;
+                            if (!is_spline || r2 >= h2) {
+                                const double ir = 1.0 / Kokkos::sqrt(r2), ir2 = ir * ir;
+                                g = ir2 * ir; kv = -3.0 * g * ir2;
+                            } else {
+                                kernel_gk(r2, ktype, h, g, kv);
+                            }
+                            const double mj = w ? tm(k) : 0.0;
+                            const double rda = dx * dax + dy * day + dz * daz;
+                            bx += mj * (g * dax + kv * rda * dx);
+                            by += mj * (g * day + kv * rda * dy);
+                            bz += mj * (g * daz + kv * rda * dz);
+                        }
+                    }
+                    t.team_barrier();
+                }
+                if (active) {
                     double yv = bx - cx, tv = sxa + yv; cx = (tv - sxa) - yv; sxa = tv;
                     yv = by - cy; tv = sya + yv; cy = (tv - sya) - yv; sya = tv;
                     yv = bz - cz2; tv = sza + yv; cz2 = (tv - sza) - yv; sza = tv;
                 }
+            }
+            if (active) {
                 gx(i) += G * (sxa - cx); gy(i) += G * (sya - cy); gz(i) += G * (sza - cz2);
-            });
+            }
         });
     }
 }
