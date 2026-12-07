@@ -910,16 +910,16 @@ int hhs_fsi_recursive_impl(
                     static const bool merge_check = std::getenv("NBODY_MERGE_CHECK") != nullptr;   // debug
                     double e_chk0 = 0.0;
                     if (merge_check)
-                        e_chk0 = compute_diagnostics(p, G, soft2).E_total + g_energy_books.total_sink();
+                        e_chk0 = compute_full_system_energy_for_merge_check(p, G, soft2) + g_energy_books.total_sink();
                     execute_merger(ev, p, g_subsystem_mgr, g_energy_books,
                                    G, g_collisional.c_code);
                     if (merge_check && MPIComm::rank() == 0) {
-                        const double e_chk1 = compute_diagnostics(p, G, soft2).E_total + g_energy_books.total_sink();
+                        const double e_chk1 = compute_full_system_energy_for_merge_check(p, G, soft2) + g_energy_books.total_sink();
                         std::printf("MERGE_CHECK depth %d pids %d %d dE(total+books) %.6e E_merge %.9e E_pn %.9e\n",
                                     depth, ev.pid1, ev.pid2, e_chk1 - e_chk0, g_energy_books.E_merge,
                                     g_energy_books.E_pn);
                     } else if (merge_check) {
-                        compute_diagnostics(p, G, soft2);   // collective under MPI
+                        compute_full_system_energy_for_merge_check(p, G, soft2);   // collective under MPI
                     }
                 }
                 g_subsystem_mgr.step_mergers += (int)mergers.size();
@@ -1424,7 +1424,7 @@ void hhs_fsi_step_distributed(DistributedParticles& dp, double pivot_dt,
 // =============================================================================
 namespace {
 
-FmmParams make_let_hhs_fmm_params(const Particles& p, double G, double soft2) {
+FmmParams make_let_hhs_fmm_params(Particles& p, double G, double soft2) {
     FmmParams prm;
     prm.p = fmm_order;
     prm.theta = fmm_theta;
@@ -1435,7 +1435,19 @@ FmmParams make_let_hhs_fmm_params(const Particles& p, double G, double soft2) {
     prm.G = G;
     prm.min_far_sep = std::max(prm.min_far_sep, fmm_min_far_sep);
 #ifdef ENABLE_COLLISIONAL
-    if (p.collisional) prm.min_far_sep = std::max(prm.min_far_sep, g_collisional.r_ngb_max);
+    if (p.collisional) {
+        double sub_sep = 1.05 * g_subsystem_mgr.max_member_separation(p);
+#ifdef USE_MPI
+        if (MPIComm::is_distributed()) {
+            double glob_sep = sub_sep;
+            MPI_CHECK(MPI_Allreduce(&sub_sep, &glob_sep, 1, MPI_DOUBLE, MPI_MAX, MPIComm::comm()));
+            sub_sep = glob_sep;
+        }
+#endif
+        prm.min_far_sep = std::max(prm.min_far_sep, sub_sep);
+    }
+#else
+    (void)p;
 #endif
     return prm;
 }
@@ -1641,6 +1653,9 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
             ~ScopedReplMode() { MPIComm::set_domain_local_mode(prev); }
         } repl_mode_guard_;
 
+#ifdef ENABLE_COLLISIONAL
+        SubtreeExternalScope ext_scope(p_loc, start_loc, count_loc, true);
+#endif
         const int n_rem_sub = hhs_fsi_recursive(dp_sub.local, &dp_sub, 0, tot_sub, pivot_dt, G, soft2, dt_min, eta, false, false, depth);
         int n_after = tot_sub - n_rem_sub;
 #ifdef ENABLE_COLLISIONAL
@@ -1710,9 +1725,63 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
         dp_sub.local.deallocate();
     } else {
         std::vector<std::vector<DomSubPod>> ret_by_rank(R);
+        std::vector<SubtreeExternalPod> r0_ext_pods;
+#ifdef ENABLE_COLLISIONAL
+        if (coll) {
+            std::vector<SubtreeExternalPod> my_ext;
+            if (p_loc.N > count_loc) {
+                my_ext.reserve((size_t)(p_loc.N - count_loc));
+                auto hx  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.x);
+                auto hy  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.y);
+                auto hz  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.z);
+                auto hvx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vx);
+                auto hvy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vy);
+                auto hvz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.vz);
+                auto hm  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p_loc.mass);
+                for (int k = 0; k < p_loc.N; k++) {
+                    if (k >= start_loc && k < start_loc + count_loc) continue;
+                    if (hm(k) <= 0.0) continue;
+                    my_ext.push_back({hx(k), hy(k), hz(k), hvx(k), hvy(k), hvz(k), hm(k)});
+                }
+            }
+            int my_b = (int)(my_ext.size() * sizeof(SubtreeExternalPod));
+            std::vector<int> eb_cnt(R, 0), eb_dsp(R, 0);
+            MPI_CHECK(MPI_Gather(&my_b, 1, MPI_INT, eb_cnt.data(), 1, MPI_INT, 0, MPIComm::comm()));
+            int tot_eb = 0;
+            if (my_rank == 0) {
+                for (int r = 0; r < R; r++) { eb_dsp[r] = tot_eb; tot_eb += eb_cnt[r]; }
+                r0_ext_pods.resize((size_t)tot_eb / sizeof(SubtreeExternalPod));
+            }
+            MPI_CHECK(MPI_Gatherv(my_ext.data(), my_b, MPI_BYTE,
+                                  r0_ext_pods.data(), eb_cnt.data(), eb_dsp.data(), MPI_BYTE, 0, MPIComm::comm()));
+        }
+#endif
         if (my_rank == 0) {
             Particles p_sub;
             populate_p_sub(p_sub);
+            Particles p_ext_r0;
+#ifdef ENABLE_COLLISIONAL
+            if (coll && !r0_ext_pods.empty()) {
+                const int ne = (int)r0_ext_pods.size();
+                p_ext_r0.allocate(ne, false);
+                p_ext_r0.N = ne;
+                auto hx  = Kokkos::create_mirror_view(p_ext_r0.x);
+                auto hy  = Kokkos::create_mirror_view(p_ext_r0.y);
+                auto hz  = Kokkos::create_mirror_view(p_ext_r0.z);
+                auto hvx = Kokkos::create_mirror_view(p_ext_r0.vx);
+                auto hvy = Kokkos::create_mirror_view(p_ext_r0.vy);
+                auto hvz = Kokkos::create_mirror_view(p_ext_r0.vz);
+                auto hm  = Kokkos::create_mirror_view(p_ext_r0.mass);
+                for (int i = 0; i < ne; i++) {
+                    hx(i) = r0_ext_pods[(size_t)i].x; hy(i) = r0_ext_pods[(size_t)i].y; hz(i) = r0_ext_pods[(size_t)i].z;
+                    hvx(i) = r0_ext_pods[(size_t)i].vx; hvy(i) = r0_ext_pods[(size_t)i].vy; hvz(i) = r0_ext_pods[(size_t)i].vz;
+                    hm(i) = r0_ext_pods[(size_t)i].m;
+                }
+                Kokkos::deep_copy(p_ext_r0.x, hx); Kokkos::deep_copy(p_ext_r0.y, hy); Kokkos::deep_copy(p_ext_r0.z, hz);
+                Kokkos::deep_copy(p_ext_r0.vx, hvx); Kokkos::deep_copy(p_ext_r0.vy, hvy); Kokkos::deep_copy(p_ext_r0.vz, hvz);
+                Kokkos::deep_copy(p_ext_r0.mass, hm);
+            }
+#endif
 
             std::unordered_map<int, int> uid_to_owner;
             uid_to_owner.reserve(tot_sub * 2);
@@ -1729,6 +1798,7 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
                 g_subsystem_mgr.allocate_ngb_buffers(std::max(1000, tot_sub));
                 g_subsystem_mgr.rebuild_pid_to_idx(p_sub);
             }
+            SubtreeExternalScope ext_scope_r0(p_ext_r0, 0, 0);
 #endif
             // Run exact single-rank HHS recursion on `p_sub` (`dt_valid = false` recomputes fresh subsystems + exact dt on `p_sub`!)
             const int n_rem_sub = hhs_fsi_recursive(p_sub, nullptr, 0, tot_sub, pivot_dt, G, soft2, dt_min, eta, false, false, depth);
@@ -1990,7 +2060,6 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
 
     if (depth == 0) g_dt_root = pivot_dt;
     bool forces_valid = false;
-    const FmmParams prm = make_let_hhs_fmm_params(p, G, soft2);
 
     // Compute adaptive timesteps + subsystem detection on `[start_loc, start_loc + count_loc)`
     if (!dt_valid) {
@@ -2040,12 +2109,13 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
         }
 
         // Collective LET-FMM Pass-1 acceleration (+ Pass-2 `GRAD_FRESH` at depth == 0 when enabled!)
+        const FmmParams prm_dt = make_let_hhs_fmm_params(p, G, soft2);
         bool want_fresh = false;
 #ifdef ENABLE_COLLISIONAL
         want_fresh = (depth == 0 && p.collisional && g_collisional.grad_fresh && g_collisional.eta_grad > 0.0);
 #endif
         if (want_fresh) {
-            fmm_let_subset_accelerations_and_gradient(dom, start_loc, count_loc, prm, GRAD_COEFF,
+            fmm_let_subset_accelerations_and_gradient(dom, start_loc, count_loc, prm_dt, GRAD_COEFF,
                                                       p.scratch1, p.scratch2, p.scratch3);
 #ifdef ENABLE_COLLISIONAL
             if (p.collisional && count_loc > 0) {
@@ -2059,7 +2129,7 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
             }
 #endif
         } else {
-            fmm_let_subset_accelerations(dom, start_loc, count_loc, prm);
+            fmm_let_subset_accelerations(dom, start_loc, count_loc, prm_dt);
         }
         forces_valid = can_reuse_slow_forces(p);
 
@@ -2180,8 +2250,9 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
 #endif
 
     // Step 1: Cross-force S <-> F then kick (dt / 6)
+    const FmmParams prm1 = make_let_hhs_fmm_params(p, G, soft2);
     g_profiler.start();
-    fmm_let_cross_accelerations(dom, slow_start_loc, slow_loc, fast_loc, prm);
+    fmm_let_cross_accelerations(dom, slow_start_loc, slow_loc, fast_loc, prm1);
     g_profiler.stop(StepProfiler::CROSS_FORCE);
     if (count_loc > 0) {
         g_profiler.start();
@@ -2221,8 +2292,9 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
 
     // Step 4: Midpoint modified cross-kick S <-> F with Pass-2 analytical Rantala gradient (2 dt / 3)
     if (N_fast_glob > 0) {
+        const FmmParams prm4 = make_let_hhs_fmm_params(p, G, soft2);
         g_profiler.start();
-        fmm_let_cross_accelerations_and_gradient(dom, slow_start_loc, slow_loc, fast_loc, prm,
+        fmm_let_cross_accelerations_and_gradient(dom, slow_start_loc, slow_loc, fast_loc, prm4,
                                                  pivot_dt * pivot_dt * GRAD_COEFF,
                                                  p.scratch1, p.scratch2, p.scratch3);
         if (count_loc > 0) {
@@ -2286,8 +2358,9 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
 
     // Step 7: Closing cross-force S <-> F then kick (dt / 6)
     if (N_fast_glob > 0) {
+        const FmmParams prm7 = make_let_hhs_fmm_params(p, G, soft2);
         g_profiler.start();
-        fmm_let_cross_accelerations(dom, slow_start_loc, slow_loc, fast_loc, prm);
+        fmm_let_cross_accelerations(dom, slow_start_loc, slow_loc, fast_loc, prm7);
         g_profiler.stop(StepProfiler::CROSS_FORCE);
         if (count_loc > 0) {
             g_profiler.start();

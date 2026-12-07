@@ -12,10 +12,129 @@
 #include "integrator.h"
 #include "small_for.h"
 #include "device_staging.h"
+#include "mpi_comm.h"
 #include <vector>
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
+#ifdef USE_MPI
+#include <mpi.h>
+#endif
+
+namespace {
+std::vector<SubtreeExternalFrame>& subtree_ext_stack() {
+    static std::vector<SubtreeExternalFrame> st;
+    return st;
+}
+}  // namespace
+
+SubtreeExternalScope::SubtreeExternalScope(const Particles& parent, int excl_start, int excl_count,
+                                           bool mpi_domain_allgather) {
+    if (parent.N > excl_count || mpi_domain_allgather) {
+        subtree_ext_stack().push_back({&parent, excl_start, excl_count, mpi_domain_allgather});
+        active = true;
+    }
+}
+
+SubtreeExternalScope::~SubtreeExternalScope() {
+    if (active && !subtree_ext_stack().empty()) subtree_ext_stack().pop_back();
+}
+
+void collect_external_particles(std::vector<SubtreeExternalPod>& out) {
+    out.clear();
+    const auto& st = subtree_ext_stack();
+    if (st.empty()) return;
+    HostExecScope host_off(false);
+    for (const auto& fr : st) {
+        if (!fr.parent) continue;
+        const Particles& par = *fr.parent;
+        const int n = par.N;
+        std::vector<SubtreeExternalPod> loc;
+        if (n > fr.excl_count) {
+            loc.reserve((size_t)(n - fr.excl_count));
+            auto hx  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), par.x);
+            auto hy  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), par.y);
+            auto hz  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), par.z);
+            auto hvx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), par.vx);
+            auto hvy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), par.vy);
+            auto hvz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), par.vz);
+            auto hm  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), par.mass);
+            const int hi = fr.excl_start + fr.excl_count;
+            for (int k = 0; k < n; k++) {
+                if (k >= fr.excl_start && k < hi) continue;
+                if (hm(k) <= 0.0) continue;
+                loc.push_back({hx(k), hy(k), hz(k), hvx(k), hvy(k), hvz(k), hm(k)});
+            }
+        }
+#ifdef USE_MPI
+        if (fr.mpi_domain_allgather && MPIComm::is_distributed() && MPIComm::size() > 1) {
+            const int R = MPIComm::size();
+            int my_bytes = (int)(loc.size() * sizeof(SubtreeExternalPod));
+            std::vector<int> rcnt(R, 0), rdisp(R, 0);
+            MPI_Allgather(&my_bytes, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPIComm::comm());
+            int tot_bytes = 0;
+            for (int r = 0; r < R; r++) {
+                rdisp[r] = tot_bytes;
+                tot_bytes += rcnt[r];
+            }
+            if (tot_bytes > 0) {
+                std::vector<SubtreeExternalPod> all((size_t)tot_bytes / sizeof(SubtreeExternalPod));
+                MPI_Allgatherv(loc.data(), my_bytes, MPI_BYTE, all.data(), rcnt.data(), rdisp.data(),
+                               MPI_BYTE, MPIComm::comm());
+                out.insert(out.end(), all.begin(), all.end());
+            }
+            continue;
+        }
+#endif
+        out.insert(out.end(), loc.begin(), loc.end());
+    }
+}
+
+double compute_full_system_energy_for_merge_check(const Particles& p, double G, double soft2) {
+    if (subtree_ext_stack().empty() && !host_exec()) {
+        return compute_diagnostics(p, G, soft2).E_total;
+    }
+    auto copy_host = [&](const auto& v, int n) {
+        std::vector<double> buf((size_t)n, 0.0);
+        if (n <= 0) return buf;
+        if (host_exec()) {
+            std::memcpy(buf.data(), v.data(), (size_t)n * sizeof(double));
+        } else {
+            auto hv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                                                          Kokkos::subview(v, Kokkos::make_pair(0, n)));
+            for (int i = 0; i < n; i++) buf[(size_t)i] = hv(i);
+        }
+        return buf;
+    };
+    const int n = p.N;
+    const auto hx = copy_host(p.x, n), hy = copy_host(p.y, n), hz = copy_host(p.z, n);
+    const auto hvx = copy_host(p.vx, n), hvy = copy_host(p.vy, n), hvz = copy_host(p.vz, n);
+    const auto hm = copy_host(p.mass, n);
+
+    std::vector<SubtreeExternalPod> all;
+    all.reserve((size_t)n);
+    for (int i = 0; i < n; i++) {
+        if (hm[(size_t)i] <= 0.0) continue;
+        all.push_back({hx[(size_t)i], hy[(size_t)i], hz[(size_t)i],
+                       hvx[(size_t)i], hvy[(size_t)i], hvz[(size_t)i], hm[(size_t)i]});
+    }
+    std::vector<SubtreeExternalPod> ext;
+    collect_external_particles(ext);
+    all.insert(all.end(), ext.begin(), ext.end());
+
+    double ke = 0.0, pe = 0.0;
+    const size_t tot = all.size();
+    for (size_t i = 0; i < tot; i++) {
+        const auto& a = all[i];
+        ke += 0.5 * a.m * (a.vx * a.vx + a.vy * a.vy + a.vz * a.vz);
+        for (size_t j = i + 1; j < tot; j++) {
+            const auto& b = all[j];
+            const double dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+            pe -= G * a.m * b.m / std::sqrt(dx * dx + dy * dy + dz * dz + soft2);
+        }
+    }
+    return ke + pe;
+}
 
 // ============================================================================
 // Peters (1964) GW coalescence timescale (Peters Eq. 5.14)
@@ -358,6 +477,20 @@ void execute_merger(const MergerEvent& event, Particles& p,
         double rc = dist(k, cx, cy, cz);
         E_after -= G * h_m(k) * (m_rem / rc - m1 / r1 - m2 / r2);
     }
+    {
+        std::vector<SubtreeExternalPod> ext;
+        collect_external_particles(ext);
+        auto dist_pt = [](const SubtreeExternalPod& q, double px, double py, double pz) {
+            const double ex = q.x - px, ey = q.y - py, ez = q.z - pz;
+            return std::sqrt(ex * ex + ey * ey + ez * ez);
+        };
+        for (const auto& q : ext) {
+            const double r1 = dist_pt(q, h_x(idx1), h_y(idx1), h_z(idx1));
+            const double r2 = dist_pt(q, h_x(idx2), h_y(idx2), h_z(idx2));
+            const double rc = dist_pt(q, cx, cy, cz);
+            E_after -= G * q.m * (m_rem / rc - m1 / r1 - m2 / r2);
+        }
+    }
     books.E_merge += E_before - E_after;
     {
         double r1[3] = {h_x(idx1), h_y(idx1), h_z(idx1)}, v1[3] = {h_vx(idx1), h_vy(idx1), h_vz(idx1)};
@@ -523,11 +656,21 @@ void finalize_subsystem_collision(const SubsystemCollision& c, Particles& p, Sub
     //    E_after - E_before, from the integrator (exact, with the other members at their positions then)
     books.E_merge -= c.dE_int;
     // 2. Potential with the bodies outside the subsystem: m_keep, m_gone at the frozen offsets become M at the
-    //    centre of mass (quadrupole order), evaluated at the remnant's final position
+    //    centre of mass (quadrupole order), evaluated at the remnant's final position (including frozen particles
+    //    outside an active HostSubtree / domain subset!)
+    std::vector<SubtreeExternalPod> ext_bodies;
+    collect_external_particles(ext_bodies);
+    auto dist_ext = [](const SubtreeExternalPod& q, const double pos[3]) {
+        const double ex = q.x - pos[0], ey = q.y - pos[1], ez = q.z - pos[2];
+        return std::sqrt(ex * ex + ey * ey + ez * ez);
+    };
     double dU_ext = 0.0;
     for (int k = 0; k < p.N; k++) {
         if (h_m(k) <= 0.0 || is_member(k)) continue;
         dU_ext -= G * h_m(k) * (M / dist(k, xr) - c.m_keep / dist(k, x1) - c.m_gone / dist(k, x2));
+    }
+    for (const auto& q : ext_bodies) {
+        dU_ext -= G * q.m * (M / dist_ext(q, xr) - c.m_keep / dist_ext(q, x1) - c.m_gone / dist_ext(q, x2));
     }
     books.E_merge -= dU_ext;
     // 3. Orbital momentum and angular momentum of the pair (PN subsystems: booked by the caller's P / L books)
@@ -561,11 +704,15 @@ void finalize_subsystem_collision(const SubsystemCollision& c, Particles& p, Sub
     const double u[3] = {vr[0] + kick[0], vr[1] + kick[1], vr[2] + kick[2]};
     double E_before = 0.5 * M * (vr[0]*vr[0] + vr[1]*vr[1] + vr[2]*vr[2]);
     double E_after = 0.5 * m_rem * (u[0]*u[0] + u[1]*u[1] + u[2]*u[2]);
-    if (m_rem != M)
+    if (m_rem != M) {
         for (int k = 0; k < p.N; k++) {
             if (k == ik || k == ig || h_m(k) <= 0.0) continue;
             E_after -= G * h_m(k) * (m_rem - M) / dist(k, xr);
         }
+        for (const auto& q : ext_bodies) {
+            E_after -= G * q.m * (m_rem - M) / dist_ext(q, xr);
+        }
+    }
     books.E_merge += E_before - E_after;
     books.sink_PL(M, xr, vr);
     books.sink_PL(m_rem, xr, u, -1.0);

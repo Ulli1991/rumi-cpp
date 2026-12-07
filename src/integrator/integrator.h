@@ -49,6 +49,10 @@ bool use_fmm_potential_for(int n);
 // (defaults to full [start, start + count) when sink_i0 < 0). Includes all j != i (intra-subsystem pairs in exact P2P).
 void fmm_potential_range(const Particles& p, int start, int count, double G, double soft2,
                          Kokkos::View<double*> phi, int sink_i0 = -1, int sink_n = -1);
+
+// Unsoftened gravitational potential phi(i) = -G sum_{j != i} mbar(j) / r_ij via conservative solid-harmonic FMM
+void fmm_potential_mbar_range(const Particles& p, const Kokkos::View<double*>& mbar, int start, int count, double G,
+                              Kokkos::View<double*> phi, int sink_i0 = -1, int sink_n = -1);
 // Forward declaration for distributed & domain-decomposed particles
 struct DistributedParticles;
 struct DomainParticles;

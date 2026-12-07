@@ -91,6 +91,38 @@ struct SubsystemCollision {
 void finalize_subsystem_collision(const SubsystemCollision& c, Particles& p, SubsystemManager& mgr,
                                   EnergyBookkeeping& books, double G, double c_code);
 
+// Ambient external-particle context when advancing a sliced subset `q` of a larger parent `Particles` array
+// (e.g. `hhs_fsi_host_subtree` slicing `[start, start + count)` out of `p`, or `DOMAIN_DECOMP`'s
+// `run_small_active_subset_exact` slicing `[start_loc, start_loc + count_loc)` out of `dom.local`).
+// Zero overhead during normal steps: parent particle coordinates & masses are mirrored/gathered lazily ONLY when
+// a merger/collision (`execute_merger`, `finalize_subsystem_collision`) or `NBODY_MERGE_CHECK` actually runs!
+struct SubtreeExternalPod {
+    double x, y, z, vx, vy, vz, m;
+};
+
+struct SubtreeExternalFrame {
+    const Particles* parent = nullptr;
+    int excl_start = 0;
+    int excl_count = 0;
+    bool mpi_domain_allgather = false;  // true when `parent` is `dom.local` distributed across MPI ranks
+};
+
+struct SubtreeExternalScope {
+    bool active = false;
+    SubtreeExternalScope(const Particles& parent, int excl_start, int excl_count,
+                         bool mpi_domain_allgather = false);
+    ~SubtreeExternalScope();
+    SubtreeExternalScope(const SubtreeExternalScope&) = delete;
+    SubtreeExternalScope& operator=(const SubtreeExternalScope&) = delete;
+};
+
+// Lazily materialize all live (`m > 0`) external particles outside the active sliced subset (empty if at root).
+void collect_external_particles(std::vector<SubtreeExternalPod>& out);
+
+// Total Newtonian energy (KE + PE) of `p` PLUS all ambient external particles (including cross-PE and external-PE),
+// for `NBODY_MERGE_CHECK=1` verification at arbitrary recursion depth (including inside `HostSubtree`).
+double compute_full_system_energy_for_merge_check(const Particles& p, double G, double soft2);
+
 // Escaper removal: remove particles beyond escape radius
 // Returns number of particles removed
 int remove_escapers(Particles& p, double G, double R_escape,

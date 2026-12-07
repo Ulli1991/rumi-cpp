@@ -34,8 +34,10 @@ int g_fail = 0;
 int g_mpi_rank = 0;
 
 void check(const char* label, bool ok, double val = 0.0, double bound = 0.0) {
-    if (g_mpi_rank == 0)
+    if (g_mpi_rank == 0) {
         std::printf("  %s %-64s %.3e (bound %.3e)\n", ok ? "ok  " : "FAIL", label, val, bound);
+        std::fflush(stdout);
+    }
     if (!ok) g_fail++;
 }
 
@@ -700,6 +702,121 @@ int main(int argc, char** argv) {
         unsetenv("NBODY_MSTAR");
     }
 #endif
+
+    // 11. HostSubtree (HOST_SUBTREE_MAX = 4 vs 0) TDE & GW-merger external-potential energy booking regression test:
+    //     When a 4-body fast subset slices out of a 5-body cluster (leaving a 5000 Msun background mass at 0.5 pc
+    //     frozen outside the HostSubtree), both a subsystem TDE (15 Msun BH + 6 Msun star -> 18 Msun, losing 3 Msun)
+    //     and a direct/subsystem BH-BH GW merger (losing GW radiated mass + recoil kick) MUST book the change in
+    //     gravitational potential energy with the external cluster mass, matching HOST_SUBTREE_MAX = 0!
+    {
+        auto run_hostsub_tde = [&](int hs_max, double& rel_dE_out, double& dE_merge_out, int& n_merg_out) {
+            const fs::path hs_cfg = work / ("hostsub_tde_" + std::to_string(hs_max) + ".cfg");
+            const std::string extra = "ETA_GRAD = 0.1\nETA_JERK = 0.1\nHOST_SUBTREE_MAX = " + std::to_string(hs_max) + "\n";
+            write_cfg(hs_cfg, extra.c_str());
+            check("configure accepts HostSubtree TDE test", rumi_lib::configure(hs_cfg.string().c_str(), 0) == 0);
+
+            const long long ids5[5] = {5000, 5001, 5002, 5003, 5004};
+            const double m5[5]   = {15.0, 6.0, 2.0, 1.5, 5000.0};
+            const int kw5[5]     = {14, 1, 1, 1, 14};
+            const double rad5[5] = {0.0, 3.0, 1.0, 1.0, 0.0};
+            // Bodies 0 & 1: 15 Msun BH + 6 Msun (3 Rsun) star on a TDE orbit inside LogH; bodies 2 & 3: nearby stars
+            // sharing the 4-body fast bin (entering hhs_fsi_host_subtree when HOST_SUBTREE_MAX = 4), while
+            // body 4 (5000 Msun at 0.5 pc) stays slow outside the HostSubtree!
+            const double x5[15] = {
+                -1.414285714285714e-7, 0.0, 0.0,
+                 3.535714285714286e-7, 0.0, 0.0,
+                 2.0e-4,               0.0, 0.0,
+                 2.0e-3,               0.0, 0.0,
+                 0.5,                  0.0, 0.0
+            };
+            const double v5[15] = {
+                0.0, -41.0,  0.0,
+                0.0, 102.5,  0.0,
+                0.0,  18.0,  0.0,
+                0.0,   5.0,  0.0,
+                0.0,   0.0,  0.0
+            };
+            const double dt_tde = 9.778e-5;
+            rumi_lib::set_particles(5, ids5, m5, x5, v5, kw5, rad5, G, dt_tde);
+            double Eb0 = 0.0, Ebk0 = 0.0;
+            rumi_lib::energy(G, &Eb0, &Ebk0);
+            double bk0[7] = {};
+            rumi_lib::books(bk0);
+            check("HostSubtree TDE advance succeeds", rumi_lib::advance(dt_tde, G) == 0);
+            std::vector<double> mf(5), xf(15), vf(15);
+            rumi_lib::get_state(mf.data(), xf.data(), vf.data());
+            double Eb1 = 0.0, Ebk1 = 0.0;
+            rumi_lib::energy(G, &Eb1, &Ebk1);
+            double bk1[7] = {};
+            rumi_lib::books(bk1);
+            rel_dE_out = std::fabs(((Eb1 + Ebk1) - (Eb0 + Ebk0)) / Eb0);
+            dE_merge_out = bk1[2] - bk0[2];
+            n_merg_out = rumi_lib::n_mergers();
+        };
+
+        double dE_hs4 = 1.0, em_hs4 = 0.0, dE_hs0 = 1.0, em_hs0 = 0.0;
+        int nm_hs4 = 0, nm_hs0 = 0;
+        run_hostsub_tde(4, dE_hs4, em_hs4, nm_hs4);
+        run_hostsub_tde(0, dE_hs0, em_hs0, nm_hs0);
+        check("HostSubtree TDE (HOST_SUBTREE_MAX=4) triggers 1 TDE merger", nm_hs4 == 1, (double)nm_hs4, 1.0);
+        check("HostSubtree TDE (HOST_SUBTREE_MAX=4) |dE/E0| <= 1e-8 (was 1.74e-4 before fix)",
+              dE_hs4 <= 1e-8, dE_hs4, 1e-8);
+        const double em_rel_diff = std::fabs(em_hs4 - em_hs0) / std::max(1.0, std::fabs(em_hs0));
+        check("HostSubtree TDE E_merge matches HOST_SUBTREE_MAX=0 to <= 1e-12",
+              em_rel_diff <= 1e-12, em_rel_diff, 1e-12);
+
+        // Also test direct execute_merger path (ISCO BH-BH merger sharing a 4-body HostSubtree
+        // with a second fast binary, in the potential of a 5000 Msun cluster center at 0.5 pc!)
+        auto run_hostsub_direct_gw = [&](int hs_max, double& rel_dE_out, double& dE_bk_out, int& n_merg_out) {
+            const fs::path gw_cfg = work / ("hostsub_gw_" + std::to_string(hs_max) + ".cfg");
+            const std::string extra = "HOST_SUBTREE_MAX = " + std::to_string(hs_max) + "\n";
+            write_cfg(gw_cfg, extra.c_str());
+            rumi_lib::configure(gw_cfg.string().c_str(), 0);
+
+            const long long ids5[5] = {6000, 6001, 6002, 6003, 6004};
+            const double m5[5]   = {20.0, 15.0, 2.0, 2.0, 5000.0};
+            const int kw5[5]     = {14, 14, 1, 1, 1};
+            const double rad5[5] = {0.0, 0.0, 1.0, 1.0, 1.0};
+            const double M01 = m5[0] + m5[1], r01 = 2.0e-11;
+            const double v01 = std::sqrt(G * M01 / r01);
+            const double x5[15] = {
+                -r01 * (m5[1] / M01), 0.0, 0.0,
+                 r01 * (m5[0] / M01), 0.0, 0.0,
+                 0.005,               0.0, 0.0,
+                 0.005003,            0.0, 0.0,
+                 0.5,                 0.0, 0.0
+            };
+            const double v5[15] = {
+                0.0, -v01 * (m5[1] / M01), 0.0,
+                0.0,  v01 * (m5[0] / M01), 0.0,
+                0.0,  0.0,                 0.0,
+                0.0,  53.5,                0.0,
+                0.0,  6.0,                 0.0
+            };
+            const double dt_gw = 1.0e-6;
+            rumi_lib::set_particles(5, ids5, m5, x5, v5, kw5, rad5, G, dt_gw);
+            double Eb0 = 0.0, Ebk0 = 0.0;
+            rumi_lib::energy(G, &Eb0, &Ebk0);
+            rumi_lib::advance(dt_gw, G);
+            std::vector<double> mf(5), xf(15), vf(15);
+            rumi_lib::get_state(mf.data(), xf.data(), vf.data());
+            double Eb1 = 0.0, Ebk1 = 0.0;
+            rumi_lib::energy(G, &Eb1, &Ebk1);
+            rel_dE_out = std::fabs(((Eb1 + Ebk1) - (Eb0 + Ebk0)) / Eb0);
+            dE_bk_out = Ebk1 - Ebk0;
+            n_merg_out = rumi_lib::n_mergers();
+        };
+
+        double dE_gw4 = 1.0, ebk_gw4 = 0.0, dE_gw0 = 1.0, ebk_gw0 = 0.0;
+        int nmg4 = 0, nmg0 = 0;
+        run_hostsub_direct_gw(4, dE_gw4, ebk_gw4, nmg4);
+        run_hostsub_direct_gw(0, dE_gw0, ebk_gw0, nmg0);
+        check("HostSubtree direct BH-BH merger triggers 1 merger", nmg4 == 1, (double)nmg4, 1.0);
+        check("HostSubtree direct BH-BH merger |dE/E0| <= 1e-9", dE_gw4 <= 1e-9, dE_gw4, 1e-9);
+        const double gw_rel_diff = std::fabs(ebk_gw4 - ebk_gw0) / std::max(1.0, std::fabs(ebk_gw0));
+        check("HostSubtree direct BH-BH merger sink matches HOST_SUBTREE_MAX=0 to <= 1e-12",
+              gw_rel_diff <= 1e-12, gw_rel_diff, 1e-12);
+    }
 
     rumi_lib::kokkos_finalize();
 #ifdef USE_MPI

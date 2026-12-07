@@ -5,6 +5,7 @@
 #ifdef ENABLE_COLLISIONAL
 #include "subsystem.h"
 #include "stellar_cache.h"
+#include "mergers.h"
 #endif
 #include <Kokkos_Core.hpp>
 #include <algorithm>
@@ -290,6 +291,9 @@ int hhs_fsi_host_subtree(Particles& p, DistributedParticles* dp, int start, int 
     if (p.collisional) pids_in.assign(q.particle_id.data(), q.particle_id.data() + count);
     int n_removed = 0;
     {
+#ifdef ENABLE_COLLISIONAL
+        SubtreeExternalScope ext_scope(p, start, count);
+#endif
         HostExecScope on;
         n_removed = hhs_fsi_recursive(q, nullptr, 0, count, pivot_dt, G, soft2, dt_min, eta, dt_valid, false, depth);
     }

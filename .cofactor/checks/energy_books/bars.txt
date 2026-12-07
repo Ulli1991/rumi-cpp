@@ -1,0 +1,8 @@
+# Pass thresholds fixed before running: double-precision round-off on exact E_total + books.total_sink() == E_initial
+# and exact AD sensitivities d(E_total + books.total_sink()) / d(dm, dv_kick, x_ext, sd_J, pn_J, hdt) == 0.
+1e-13 (a) execute_merger (E_merge, P_sink, L_sink) + HostSubtree external potential + AD d(E+sink)/d(m_rem,v_kick,x_ext) == 0
+1e-13 (b) finalize_subsystem_collision (TDE/BH-BH dE_int, dU_ext, m_rem, kick) + HostSubtree external potential + AD == 0
+1e-13 (c) subsystem_advance coupled E_sd + E_pn + E_merge (LogH-PN, MSTAR-PN, SDAR) + AD d(E+sink)/d(sd_J,coll_J,pn_J) == 0
+1e-13 (d) global_pn1_kick (E_pn, P_sink, L_sink) & secular binary/triple (E_gw, P_sink, L_sink) + AD d(E+sink)/d(dv,a_post) == 0
+1e-13 (e) runtime_sse (E_sse, P_sink, L_sink, mbar potential_change) + AD d(E+sink)/d(dm,dv_natal) == 0
+1e-13 (f) remove_escapers (E_escape, P_sink, L_sink) & tidal_kick (E_tidal, P_sink, L_sink) + AD d(E+sink)/d(m_esc,hdt) == 0

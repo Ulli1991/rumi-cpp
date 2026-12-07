@@ -839,11 +839,12 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
         logh_integrate_batch_gpu(g_logh_batch, G, g_collisional.eta_gbs);
         g_subsys_phase.add(SubsystemPhaseTimes::LOGH_RUN, phase_clock.lap());
 
-        // Check per-subsystem energy errors
+        // Check per-subsystem energy errors and non-converged (step-limit) integrations
         std::vector<int> failed;
         for (int si = 0; si < n_sub; si++) {
             double dE = g_logh_batch.energy_error[si];
-            if (eta_restart > 0 && (dE > eta_restart || std::isnan(dE))) {
+            const bool conv = g_logh_batch.converged[si] != 0;
+            if (!conv || (eta_restart > 0 && (dE > eta_restart || std::isnan(dE)))) {
                 failed.push_back(si);
             }
         }
@@ -895,14 +896,20 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
         g_subsys_phase.add(SubsystemPhaseTimes::LOGH_UNPACK, phase_clock.lap());
         g_subsys_phase.take_batch_prof();
 
-        // Accumulate LogH stats into step-level counters
+        // Accumulate LogH stats into step-level counters (failed items' dE / cap_hit are updated after retry)
         g_subsystem_mgr.step_logh_calls += n_sub;
         for (int si = 0; si < n_sub; si++) adv_check.advanced(logh_idx[si], g_logh_batch.t_reached[si], "LogH");
         g_subsystem_mgr.step_logh_gbs_total += g_logh_batch.stat_total_gbs;
-        if (g_logh_batch.stat_worst_dE > g_subsystem_mgr.step_logh_worst_dE)
-            g_subsystem_mgr.step_logh_worst_dE = g_logh_batch.stat_worst_dE;
-        if (g_logh_batch.stat_best_dE < g_subsystem_mgr.step_logh_best_dE)
-            g_subsystem_mgr.step_logh_best_dE = g_logh_batch.stat_best_dE;
+        {
+            std::vector<char> is_failed(n_sub, 0);
+            for (int si : failed) is_failed[si] = 1;
+            for (int si = 0; si < n_sub; si++) {
+                if (is_failed[si]) continue;
+                const double dE = g_logh_batch.energy_error[si];
+                if (dE > g_subsystem_mgr.step_logh_worst_dE) g_subsystem_mgr.step_logh_worst_dE = dE;
+                if (dE < g_subsystem_mgr.step_logh_best_dE)  g_subsystem_mgr.step_logh_best_dE  = dE;
+            }
+        }
         g_subsystem_mgr.step_logh_cap_hit += g_logh_batch.stat_cap_hit;
 
         // Retry failed subsystems with subdivided timestep (Rantala et al. 2023, §3.19)
@@ -985,8 +992,9 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
 
                     for (int r = 0; r < (int)retry_mgr.active.size(); r++) {
                         double dE = retry_batch.energy_error[r];
-                        if (dE > eta_restart || std::isnan(dE)) all_passed = false;
-                        worst_dE = std::max(worst_dE, std::isnan(dE) ? 1e30 : dE);
+                        const bool conv = retry_batch.converged[r] != 0;
+                        if (!conv || (eta_restart > 0 && dE > eta_restart) || std::isnan(dE)) all_passed = false;
+                        worst_dE = std::max(worst_dE, (!conv || std::isnan(dE)) ? 1e30 : dE);
                     }
 
                     retry_batch.unpack(retry_mgr, p);
@@ -1011,7 +1019,11 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
                     // and stopping early would leave the members short of dt (frozen for the rest of the step)
                     if (!all_passed && !last_try) break;
                 }
-                if (all_passed || last_try)
+                if (all_passed || last_try) {
+                    if (worst_dE > g_subsystem_mgr.step_logh_worst_dE)
+                        g_subsystem_mgr.step_logh_worst_dE = worst_dE;
+                    if (worst_dE < g_subsystem_mgr.step_logh_best_dE)
+                        g_subsystem_mgr.step_logh_best_dE = worst_dE;
                     for (size_t r = 0; r < failed.size(); r++) {
                         adv_check.set_time(logh_idx[failed[r]], t_sum[r]);
                         sd_J[failed[r]] = j_sum[r];
@@ -1020,6 +1032,7 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
                         ext_J[failed[r]] = x_sum[r];
                         sub_colls[failed[r]] = c_list[r];
                     }
+                }
 
                 if (all_passed) {
                     std::printf("  LogH restart: OK with %d sub-steps (worst dE=%.2e)\n",
@@ -1184,9 +1197,32 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
     std::vector<SubsystemCollision> colls = std::move(g_pending_collisions);
     g_pending_collisions.clear();
     if (!colls.empty()) {
+        static const bool merge_check = std::getenv("NBODY_MERGE_CHECK") != nullptr;
+        double e_chk0 = 0.0;
+        // Note: during LogH, the colliding pair was already merged to mass M = m_keep + m_gone at its CoM inside
+        // LogH (booking nothing yet; c.dE_int = E_sub_after - E_sub_before), and finalize_subsystem_collision now
+        // books -c.dE_int - dU_ext PLUS applies & books the remnant mass loss (m_rem - M) and GW recoil kick.
+        // Thus across finalize_subsystem_collision itself, Δ(E_full + books) equals (-c.dE_int - dU_ext), whereas
+        // across the whole advance + finalize, E_full + books is conserved to the GBS + quadrupole tolerance!
         g_subsystem_mgr.rebuild_pid_to_idx(p);
-        for (const auto& c : colls)
+        for (const auto& c : colls) {
+            if (merge_check)
+                e_chk0 = compute_full_system_energy_for_merge_check(p, G, 0.0) + g_energy_books.total_sink();
+            const double em0 = g_energy_books.E_merge;
             finalize_subsystem_collision(c, p, g_subsystem_mgr, g_energy_books, G, g_collisional.c_code);
+            if (merge_check && MPIComm::rank() == 0) {
+                const double e_chk1 = compute_full_system_energy_for_merge_check(p, G, 0.0) + g_energy_books.total_sink();
+                // Subtract the (-c.dE_int - dU_ext) part that happened during LogH before `e_chk0` was sampled,
+                // leaving the exact remnant-physics & external-potential booking residual (must be 0 to roundoff!):
+                const double d_rem_balance = (e_chk1 - e_chk0) + c.dE_int;
+                std::printf("SUBSYS_MERGE_CHECK depth %d pids %d %d type %d m %.4g+%.4g->%.4g dE_rem+dU_ext %.6e dE_int %.6e dE_merge %.9e\n",
+                            g_profiler.cur_depth, c.pid_keep, c.pid_gone, (int)c.type, c.m_keep, c.m_gone,
+                            collision_remnant_mass(c.type, c.kw_keep, c.m_keep, c.kw_gone, c.m_gone),
+                            d_rem_balance, c.dE_int, g_energy_books.E_merge - em0);
+            } else if (merge_check) {
+                compute_full_system_energy_for_merge_check(p, G, 0.0);
+            }
+        }
         g_subsystem_mgr.step_subsys_collisions += (int)colls.size();
         g_subsystem_mgr.update_particle_flags(p);
     }
