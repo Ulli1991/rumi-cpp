@@ -111,31 +111,19 @@ ClusterDiag compute_cluster_diag(const Particles& p, double G, double t_myr, dou
         while (l < ClusterDiag::NLAG && cum >= ClusterDiag::LAG_FRAC[l] * d.M_total) d.r_lag[l++] = std::sqrt(rm[i].first);
     }
 
-    // 4. Velocity centre and 1D dispersion inside the 10 % Lagrangian radius
-    {
-        const double r10 = d.r_lag[2] * d.r_lag[2];
-        double mv[3] = {0, 0, 0}, mm = 0.0;
-        for (const auto& q : b) if (dist2(q.x, c) <= r10) { for (int k = 0; k < 3; k++) mv[k] += q.m * q.v[k]; mm += q.m; }
-        if (mm > 0.0) {
-            for (int k = 0; k < 3; k++) d.vcenter[k] = mv[k] / mm;
-            double s = 0.0;
-            for (const auto& q : b)
-                if (dist2(q.x, c) <= r10) s += q.m * dist2(q.v, d.vcenter);
-            d.sigma_c = std::sqrt(s / (3.0 * mm));
-        }
-    }
-
-    // 5. Bound pairs: every particle's most bound partner within r_pair_max (spatial hash, cell = r_pair_max); a
-    // binary is a mutual most-bound pair with E < 0. Hard: |E_b| > <m> sigma_c^2
-    {
+    // 4. Bound pairs: every particle's most bound partner within r_pair_max (spatial hash, cell = r_pair_max); a
+    // binary is a mutual most-bound pair with E < 0. Computed BEFORE sigma_c so tight binary members contribute
+    // their binary centre-of-mass position and velocity (rather than internal orbital velocities up to ~10^3 km/s!)
+    // to the cluster velocity dispersion sigma_c and hard-binary threshold |E_b| > <m> sigma_c^2.
+    std::vector<int> best(N, -1);
+    std::vector<double> bestE(N, 0.0);
+    if (r_pair_max > 0.0) {
         const double h = r_pair_max;
         auto key = [&](long long ix, long long iy, long long iz) { return (ix * 73856093LL) ^ (iy * 19349663LL) ^ (iz * 83492791LL); };
         auto cell = [&](double x) { return (long long)std::floor(x / h); };
         std::unordered_map<long long, std::vector<int>> grid;
         grid.reserve(N);
         for (int i = 0; i < N; i++) grid[key(cell(b[i].x[0]), cell(b[i].x[1]), cell(b[i].x[2]))].push_back(i);
-        std::vector<int> best(N, -1);
-        std::vector<double> bestE(N, 0.0);
         Kokkos::parallel_for("cluster_diag_pairs", Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, N),
                              [&](int i) {
             const long long cx = cell(b[i].x[0]), cy = cell(b[i].x[1]), cz = cell(b[i].x[2]);
@@ -152,14 +140,55 @@ ClusterDiag compute_cluster_diag(const Particles& p, double G, double t_myr, dou
                 }
             }
         });
-        const double m_mean = d.M_total / N, e_hard = m_mean * d.sigma_c * d.sigma_c;
+    }
+
+    // 5. Velocity centre and 1D centre-of-mass velocity dispersion inside the 10 % Lagrangian radius
+    // (mutual bound pairs enter as single CoM objects; unbound particles enter individually)
+    {
+        struct KinUnit { double m, v[3]; };
+        std::vector<KinUnit> kin;
+        kin.reserve(N);
+        const double r10 = d.r_lag[2] * d.r_lag[2];
+        double mv[3] = {0, 0, 0}, mm = 0.0;
         for (int i = 0; i < N; i++) {
             const int j = best[i];
-            if (j > i && best[j] == i) {
-                d.n_bin++;
-                d.E_bin += bestE[i];
-                if (-bestE[i] > e_hard) d.n_bin_hard++;
+            const bool is_mutual_pair = (j >= 0 && best[j] == i);
+            if (is_mutual_pair) {
+                if (j > i) {
+                    const double mt = b[i].m + b[j].m;
+                    const double xcm[3] = {(b[i].m * b[i].x[0] + b[j].m * b[j].x[0]) / mt,
+                                           (b[i].m * b[i].x[1] + b[j].m * b[j].x[1]) / mt,
+                                           (b[i].m * b[i].x[2] + b[j].m * b[j].x[2]) / mt};
+                    if (dist2(xcm, c) <= r10) {
+                        KinUnit u{mt, {(b[i].m * b[i].v[0] + b[j].m * b[j].v[0]) / mt,
+                                       (b[i].m * b[i].v[1] + b[j].m * b[j].v[1]) / mt,
+                                       (b[i].m * b[i].v[2] + b[j].m * b[j].v[2]) / mt}};
+                        kin.push_back(u);
+                        for (int k = 0; k < 3; k++) mv[k] += mt * u.v[k];
+                        mm += mt;
+                    }
+                }
+            } else if (dist2(b[i].x, c) <= r10) {
+                kin.push_back({b[i].m, {b[i].v[0], b[i].v[1], b[i].v[2]}});
+                for (int k = 0; k < 3; k++) mv[k] += b[i].m * b[i].v[k];
+                mm += b[i].m;
             }
+        }
+        if (mm > 0.0) {
+            for (int k = 0; k < 3; k++) d.vcenter[k] = mv[k] / mm;
+            double s = 0.0;
+            for (const auto& u : kin) s += u.m * dist2(u.v, d.vcenter);
+            d.sigma_c = std::sqrt(s / (3.0 * mm));
+        }
+    }
+
+    const double m_mean = d.M_total / N, e_hard = m_mean * d.sigma_c * d.sigma_c;
+    for (int i = 0; i < N; i++) {
+        const int j = best[i];
+        if (j > i && best[j] == i) {
+            d.n_bin++;
+            d.E_bin += bestE[i];
+            if (-bestE[i] > e_hard) d.n_bin_hard++;
         }
     }
     return d;

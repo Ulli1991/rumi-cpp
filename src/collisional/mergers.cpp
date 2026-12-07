@@ -136,6 +136,67 @@ double compute_full_system_energy_for_merge_check(const Particles& p, double G, 
     return ke + pe;
 }
 
+double compute_pair_focus_energy_for_merge_check(const Particles& p, const int* focus_idx, int n_focus,
+                                                 double G, double soft2) {
+    if (n_focus <= 0 || !focus_idx) return 0.0;
+    auto copy_host = [&](const auto& v, int n) {
+        std::vector<double> buf((size_t)n, 0.0);
+        if (n <= 0) return buf;
+        if (host_exec()) {
+            std::memcpy(buf.data(), v.data(), (size_t)n * sizeof(double));
+        } else {
+            HostExecScope host_off(false);
+            auto hv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                                                          Kokkos::subview(v, Kokkos::make_pair(0, n)));
+            for (int i = 0; i < n; i++) buf[(size_t)i] = hv(i);
+        }
+        return buf;
+    };
+    const int n = p.N;
+    const auto hx = copy_host(p.x, n), hy = copy_host(p.y, n), hz = copy_host(p.z, n);
+    const auto hvx = copy_host(p.vx, n), hvy = copy_host(p.vy, n), hvz = copy_host(p.vz, n);
+    const auto hm = copy_host(p.mass, n);
+
+    std::vector<int> foc;
+    foc.reserve((size_t)n_focus);
+    for (int q = 0; q < n_focus; q++) {
+        const int idx = focus_idx[q];
+        if (idx >= 0 && idx < n && std::find(foc.begin(), foc.end(), idx) == foc.end())
+            foc.push_back(idx);
+    }
+    auto is_foc = [&](int k) { return std::find(foc.begin(), foc.end(), k) != foc.end(); };
+
+    std::vector<SubtreeExternalPod> ext;
+    collect_external_particles(ext);
+
+    double ke = 0.0, pe = 0.0;
+    for (size_t a = 0; a < foc.size(); a++) {
+        const int i = foc[a];
+        const double mi = hm[(size_t)i];
+        if (mi <= 0.0) continue;
+        const double xi = hx[(size_t)i], yi = hy[(size_t)i], zi = hz[(size_t)i];
+        const double vxi = hvx[(size_t)i], vyi = hvy[(size_t)i], vzi = hvz[(size_t)i];
+        ke += 0.5 * mi * (vxi * vxi + vyi * vyi + vzi * vzi);
+        for (size_t b = a + 1; b < foc.size(); b++) {
+            const int j = foc[b];
+            const double mj = hm[(size_t)j];
+            if (mj <= 0.0) continue;
+            const double dx = hx[(size_t)j] - xi, dy = hy[(size_t)j] - yi, dz = hz[(size_t)j] - zi;
+            pe -= G * mi * mj / std::sqrt(dx * dx + dy * dy + dz * dz + soft2);
+        }
+        for (int k = 0; k < n; k++) {
+            if (hm[(size_t)k] <= 0.0 || is_foc(k)) continue;
+            const double dx = hx[(size_t)k] - xi, dy = hy[(size_t)k] - yi, dz = hz[(size_t)k] - zi;
+            pe -= G * mi * hm[(size_t)k] / std::sqrt(dx * dx + dy * dy + dz * dz + soft2);
+        }
+        for (const auto& q : ext) {
+            const double dx = q.x - xi, dy = q.y - yi, dz = q.z - zi;
+            pe -= G * mi * q.m / std::sqrt(dx * dx + dy * dy + dz * dz + soft2);
+        }
+    }
+    return ke + pe;
+}
+
 // ============================================================================
 // Peters (1964) GW coalescence timescale (Peters Eq. 5.14)
 // ============================================================================

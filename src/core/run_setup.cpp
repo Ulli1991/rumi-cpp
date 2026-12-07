@@ -69,6 +69,7 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     use_fmm = cfg.get_bool("USE_FMM");
     fmm_threshold = cfg.get_int("FMM_THRESHOLD");
     fmm_order = cfg.get_int("FMM_ORDER");
+    fmm_grad_order = cfg.get_int("FMM_GRAD_ORDER");
     fmm_theta = cfg.get_double("FMM_THETA");
     fmm_n_leaf = cfg.get_int("FMM_N_LEAF");
     fmm_grid_rotations = cfg.get_int("FMM_GRID_ROTATIONS");
@@ -119,9 +120,10 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
                 std::fprintf(stderr, "ERROR: USE_FMM requires INTEGRATOR = fsi (or INTEGRATOR = hhs with FMM_HHS_MODE = depth0_slow|depth0_all|all_depths)\n");
             return 1;
         }
-        if (fmm_order < 1 || fmm_order > 20 || !(fmm_theta > 0.0 && fmm_theta < 1.0) || fmm_n_leaf < 1) {
+        if (fmm_order < 1 || fmm_order > 20 || fmm_grad_order == 0 || fmm_grad_order < -1 || fmm_grad_order > fmm_order ||
+            !(fmm_theta > 0.0 && fmm_theta < 1.0) || fmm_n_leaf < 1) {
             if (MPIComm::rank() == 0)
-                std::fprintf(stderr, "ERROR: invalid FMM parameters (require 1 <= FMM_ORDER <= 20, 0 < FMM_THETA < 1, FMM_N_LEAF >= 1)\n");
+                std::fprintf(stderr, "ERROR: invalid FMM parameters (require 1 <= FMM_ORDER <= 20, FMM_GRAD_ORDER in {-1, 1..FMM_ORDER}, 0 < FMM_THETA < 1, FMM_N_LEAF >= 1)\n");
             return 1;
         }
     }
@@ -158,7 +160,10 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     if (g_collisional.enabled) {
         g_collisional.r_ngb           = cfg.get_double("R_NGB");
         g_collisional.r_ngb_max       = cfg.get_double("R_NGB_MAX");
-        if (fmm_sep_pc < 0.0)
+        if (fmm_sep_pc <= -1.5)
+            fmm_min_far_sep = std::max(2.0 * std::max(g_collisional.r_ngb, g_collisional.r_ngb_max),
+                                       0.2 * g_units.pc_in_code);
+        else if (fmm_sep_pc < 0.0)
             fmm_min_far_sep = 2.0 * g_collisional.r_ngb;
         g_collisional.eta_grad        = cfg.get_double("ETA_GRAD");
         g_collisional.eta_jerk        = cfg.get_double("ETA_JERK");

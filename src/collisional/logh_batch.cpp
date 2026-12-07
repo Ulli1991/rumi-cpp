@@ -56,17 +56,24 @@ static int gbs_step_limit(const LogHState& st, double dt, double G) {
     double P_min = std::numeric_limits<double>::max();
     for (int i = 0; i < st.n_bodies; i++)
         for (int j = i + 1; j < st.n_bodies; j++) {
-            double r2 = 0.0, v2 = 0.0;
+            double r[3], v[3], r2 = 0.0, v2 = 0.0;
             for (int k = 0; k < 3; k++) {
-                const double dx = st.pos[j*3+k] - st.pos[i*3+k], dv = st.vel[j*3+k] - st.vel[i*3+k];
-                r2 += dx * dx;
-                v2 += dv * dv;
+                r[k] = st.pos[j*3+k] - st.pos[i*3+k];
+                v[k] = st.vel[j*3+k] - st.vel[i*3+k];
+                r2 += r[k] * r[k];
+                v2 += v[k] * v[k];
             }
             const double mu = G * (st.mass[i] + st.mass[j]);
             const double eps = 0.5 * v2 - mu / std::sqrt(r2);   // specific two-body energy
             if (eps >= 0.0) continue;
             const double a = -mu / (2.0 * eps);
-            double P = 2.0 * M_PI * std::sqrt(a * a * a / mu);
+            const double hx = r[1]*v[2] - r[2]*v[1], hy = r[2]*v[0] - r[0]*v[2], hz = r[0]*v[1] - r[1]*v[0];
+            const double e2 = 1.0 + 2.0 * eps * (hx*hx + hy*hy + hz*hz) / (mu * mu);
+            const double e = std::sqrt(std::max(0.0, e2));
+            // Eccentric bound pairs require ~1 / sqrt(1 - e) more LogH GBS steps per orbit near pericentre
+            // (e = 0.9: ~140 steps vs ~17 at low e; e = 0.95..0.985 in unslowed/C21 multiplets: ~120..300 steps/orbit),
+            // matching the eccentricity scaling in logh_sd_update (logh.cpp:378).
+            double P = 2.0 * M_PI * std::sqrt(a * a * a / mu) * std::sqrt(std::max(1e-4, 1.0 - e));
             for (int k = 0; k < st.n_sd; k++)
                 if (st.sd_a[k] == i && st.sd_b[k] == j) P *= st.sd_kappa[k];
             P_min = std::min(P_min, P);

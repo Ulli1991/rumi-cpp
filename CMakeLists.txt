@@ -615,7 +615,7 @@ if(ENABLE_COLLISIONAL)
 
     # Direct C++ API test for rumi_lib.h (tests/rumi_lib_test.cpp; ctest rumi_lib_unit)
     add_executable(rumi-lib-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/rumi_lib_test.cpp)
-    target_include_directories(rumi-lib-test PRIVATE ${SRC_DIR}/lib ${SRC_DIR}/core)
+    target_include_directories(rumi-lib-test PRIVATE ${SRC_DIR}/lib ${SRC_DIR}/core ${SRC_DIR}/io ${SRC_DIR}/collisional)
     target_compile_definitions(rumi-lib-test PRIVATE ENABLE_COLLISIONAL)
     if(ENABLE_MSTAR)
         target_compile_definitions(rumi-lib-test PRIVATE ENABLE_MSTAR)

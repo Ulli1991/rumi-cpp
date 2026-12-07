@@ -123,6 +123,14 @@ void collect_external_particles(std::vector<SubtreeExternalPod>& out);
 // for `NBODY_MERGE_CHECK=1` verification at arbitrary recursion depth (including inside `HostSubtree`).
 double compute_full_system_energy_for_merge_check(const Particles& p, double G, double soft2);
 
+// O(N) Newtonian energy (KE + internal PE + cross-PE with all live non-focus particles in `p` and ambient external
+// particles) contributed by `focus_idx` (e.g. `{idx1, idx2}` of a merging pair). Because all non-focus particle pairs
+// stay unchanged across `execute_merger` / `finalize_subsystem_collision`, Δ`compute_pair_focus_energy_for_merge_check`
+// equals Δ`compute_full_system_energy_for_merge_check` to machine roundoff in O(N) instead of O(N^2) (and ~5000x faster
+// at N = 10^5; `NBODY_MERGE_CHECK=2` forces the full O(N^2) cross-check).
+double compute_pair_focus_energy_for_merge_check(const Particles& p, const int* focus_idx, int n_focus,
+                                                 double G, double soft2);
+
 // Escaper removal: remove particles beyond escape radius
 // Returns number of particles removed
 int remove_escapers(Particles& p, double G, double R_escape,

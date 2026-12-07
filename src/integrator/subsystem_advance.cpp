@@ -530,7 +530,7 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
             h_x(idx1 - start) = p2[0]; h_y(idx1 - start) = p2[1]; h_z(idx1 - start) = p2[2];
             h_vx(idx1 - start) = v2[0]; h_vy(idx1 - start) = v2[1]; h_vz(idx1 - start) = v2[2];
         };
-        // With replicated MPI (`!MPIComm::domain_local_mode()`), partition large secular batches (`>= 64`)
+        // With replicated MPI (`!MPIComm::domain_local_mode()`), partition secular batches (`>= 8`)
         // across all `n_ranks` MPI processes so each rank's OpenMP threads evolve only `1 / n_ranks` of the
         // binaries, then `MPI_Allgatherv` the trivially copyable per-binary results (0-ulp identical to 1 rank!).
         // Within each rank, batches `< 8` run serially on 1 core to avoid OpenMP fork/join overhead at deep levels.
@@ -544,7 +544,7 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
         int k_beg = 0, k_end = n_sec;
 #ifdef USE_MPI
         const int sec_nr = (MPIComm::is_distributed() && !MPIComm::domain_local_mode() && !host_exec() &&
-                            n_sec >= 64 && g_collisional.subsys_err_tol <= 0.0) ? MPIComm::size() : 1;
+                            n_sec >= 8 && g_collisional.subsys_err_tol <= 0.0) ? MPIComm::size() : 1;
         const int sec_rk = sec_nr > 1 ? MPIComm::rank() : 0;
         auto sec_slice = [&](int r) { return (int)((long long)r * n_sec / sec_nr); };
         if (sec_nr > 1) { k_beg = sec_slice(sec_rk); k_end = sec_slice(sec_rk + 1); }
@@ -1197,7 +1197,10 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
     std::vector<SubsystemCollision> colls = std::move(g_pending_collisions);
     g_pending_collisions.clear();
     if (!colls.empty()) {
-        static const bool merge_check = std::getenv("NBODY_MERGE_CHECK") != nullptr;
+        static const int merge_check = []() {
+            const char* e = std::getenv("NBODY_MERGE_CHECK");
+            return (e && e[0]) ? std::max(1, std::atoi(e)) : (e ? 1 : 0);
+        }();
         double e_chk0 = 0.0;
         // Note: during LogH, the colliding pair was already merged to mass M = m_keep + m_gone at its CoM inside
         // LogH (booking nothing yet; c.dE_int = E_sub_after - E_sub_before), and finalize_subsystem_collision now
@@ -1206,12 +1209,18 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
         // across the whole advance + finalize, E_full + books is conserved to the GBS + quadrupole tolerance!
         g_subsystem_mgr.rebuild_pid_to_idx(p);
         for (const auto& c : colls) {
-            if (merge_check)
+            const int f_idx[2] = {g_subsystem_mgr.safe_pid_to_idx(c.pid_keep),
+                                  g_subsystem_mgr.safe_pid_to_idx(c.pid_gone)};
+            if (merge_check == 1)
+                e_chk0 = compute_pair_focus_energy_for_merge_check(p, f_idx, 2, G, 0.0) + g_energy_books.total_sink();
+            else if (merge_check >= 2)
                 e_chk0 = compute_full_system_energy_for_merge_check(p, G, 0.0) + g_energy_books.total_sink();
             const double em0 = g_energy_books.E_merge;
             finalize_subsystem_collision(c, p, g_subsystem_mgr, g_energy_books, G, g_collisional.c_code);
             if (merge_check && MPIComm::rank() == 0) {
-                const double e_chk1 = compute_full_system_energy_for_merge_check(p, G, 0.0) + g_energy_books.total_sink();
+                const double e_chk1 = ((merge_check == 1)
+                    ? compute_pair_focus_energy_for_merge_check(p, f_idx, 2, G, 0.0)
+                    : compute_full_system_energy_for_merge_check(p, G, 0.0)) + g_energy_books.total_sink();
                 // Subtract the (-c.dE_int - dU_ext) part that happened during LogH before `e_chk0` was sampled,
                 // leaving the exact remnant-physics & external-potential booking residual (must be 0 to roundoff!):
                 const double d_rem_balance = (e_chk1 - e_chk0) + c.dE_int;
@@ -1219,7 +1228,9 @@ void advance_subsystems_in_range_impl(Particles& p, int start, int count,
                             g_profiler.cur_depth, c.pid_keep, c.pid_gone, (int)c.type, c.m_keep, c.m_gone,
                             collision_remnant_mass(c.type, c.kw_keep, c.m_keep, c.kw_gone, c.m_gone),
                             d_rem_balance, c.dE_int, g_energy_books.E_merge - em0);
-            } else if (merge_check) {
+            } else if (merge_check == 1) {
+                compute_pair_focus_energy_for_merge_check(p, f_idx, 2, G, 0.0);
+            } else if (merge_check >= 2) {
                 compute_full_system_energy_for_merge_check(p, G, 0.0);
             }
         }

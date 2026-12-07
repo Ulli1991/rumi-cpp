@@ -408,6 +408,51 @@ int run_suite() {
                   st_ag.n_imported_particles < (N_tot - dom.N_owned) && st_ag.n_imported_cells > 0);
         }
 
+        // 3a-bis. Mixed-order LET-FMM (p = 12, p_grad = 6): 0-ulp Pass-1 accelerations, exact global momentum
+        //         conservation |sum_i m_i g_i| <= 1e-13 across ranks, and rms grad error < 5e-4!
+        {
+            FmmParams prm_mix = prm;
+            prm_mix.p_grad = 6;
+            Kokkos::View<double*> d_gxm("test_let_gxm", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_gym("test_let_gym", std::max(1, dom.N_owned));
+            Kokkos::View<double*> d_gzm("test_let_gzm", std::max(1, dom.N_owned));
+            fmm_let_accelerations_and_gradient(dom, prm_mix, coeff_dt2, d_gxm, d_gym, d_gzm);
+            auto h_axm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.ax);
+            auto h_aym = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.ay);
+            auto h_azm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.az);
+            auto h_gxm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gxm);
+            auto h_gym = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gym);
+            auto h_gzm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_gzm);
+            auto h_mm  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dom.local.mass);
+            int loc_bad_a = 0;
+            double loc_px = 0.0, loc_py = 0.0, loc_pz = 0.0, loc_ps = 0.0, loc_dgm2 = 0.0;
+            for (int i = 0; i < dom.N_owned; i++) {
+                if (std::memcmp(&h_ax(i), &h_axm(i), sizeof(double)) != 0 ||
+                    std::memcmp(&h_ay(i), &h_aym(i), sizeof(double)) != 0 ||
+                    std::memcmp(&h_az(i), &h_azm(i), sizeof(double)) != 0) loc_bad_a++;
+                loc_px += h_mm(i) * h_gxm(i); loc_py += h_mm(i) * h_gym(i); loc_pz += h_mm(i) * h_gzm(i);
+                loc_ps += h_mm(i) * std::hypot(h_gxm(i), std::hypot(h_gym(i), h_gzm(i)));
+                const int ti = pid_to_t[h_orig(i)];
+                loc_dgm2 += std::pow(h_gxm(i) - ref_gx[ti], 2) +
+                            std::pow(h_gym(i) - ref_gy[ti], 2) +
+                            std::pow(h_gzm(i) - ref_gz[ti], 2);
+            }
+#ifdef USE_MPI
+            if (MPIComm::is_distributed()) {
+                MPI_Allreduce(MPI_IN_PLACE, &loc_bad_a, 1, MPI_INT,    MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_px,    1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_py,    1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_pz,    1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_ps,    1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+                MPI_Allreduce(MPI_IN_PLACE, &loc_dgm2,  1, MPI_DOUBLE, MPI_SUM, MPIComm::comm());
+            }
+#endif
+            const double dPg_mix = std::hypot(loc_px, std::hypot(loc_py, loc_pz)) / std::max(1e-30, loc_ps);
+            const double rms_g_mix = std::sqrt(loc_dgm2 / N_tot) / (g_rms + 1e-30);
+            check("LET-FMM mixed-order (p=12,p_grad=6): 0-ulp Pass-1 acc & exact momentum |sum m g| <= 1e-13",
+                  loc_bad_a == 0 && dPg_mix <= 1e-13 && rms_g_mix < 5e-4);
+        }
+
         // 3b. Bipartite S <-> F Cross LET-FMM Pass-1 acceleration + Pass-2 analytical Rantala gradient across ranks!
         //     Split each rank's owned slice at `slow_loc = (2 * dom.N_owned) / 3` (leaving rank 1 with fast_loc == 0
         //     if we stress asymmetric splits!) and verify against exact O(N_slow * N_fast) reference!

@@ -180,6 +180,7 @@ uint64_t g_fmm_rot_call = 0;
 FmmParams make_fmm_params(Particles& p, double G, double soft2) {
     FmmParams prm;
     prm.p = fmm_order;
+    prm.p_grad = fmm_grad_order;
     prm.theta = fmm_theta;
     prm.n_leaf = fmm_n_leaf;
     prm.grid_rotations = fmm_grid_rotations;

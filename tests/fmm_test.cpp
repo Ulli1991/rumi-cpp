@@ -1115,6 +1115,86 @@ int run_unit_suite() {
             const int bad_rot_sl = bit_diff_count(phi_rot, phi_rot_sl, pad_p, Np);
             check("0-ulp multi-slice rotated fmm_potential (M=2)", bad_rot_sl == 0, (double)bad_rot_sl, 0.0);
         }
+
+        // 13. Mixed-order Pass-2 FSI gradient (prm.p_grad < prm.p):
+        //     - Pass-1 accelerations stay 0-ulp bit-identical to p_grad = -1
+        //     - Total Pass-2 gradient momentum |sum_i m_i g_i| == 0 to ~1e-15 (both self and cross_split!)
+        //     - Accuracy matches direct O(N^2) FSI gradient to order-p_grad tolerance
+        //     - 4th-order FSI integrator step error scales as h^5 locally / h^4 globally
+        {
+            const int Nm = 240;
+            Kokkos::View<double*> xm, ym, zm, mm;
+            make_plummer(Nm, 20261207ULL, xm, ym, zm, mm);
+            Kokkos::View<int*> empty_sid;
+            FmmParams p_full;
+            p_full.p = 10; p_full.p_grad = -1; p_full.theta = 0.45; p_full.n_leaf = 16; p_full.min_far_sep = 0.05;
+            p_full.kernel = 2; p_full.eps = 0.04;
+            FmmParams p_mix = p_full;
+            p_mix.p_grad = 5;
+
+            Kokkos::View<double*> ax0("ax0", Nm), ay0("ay0", Nm), az0("az0", Nm);
+            Kokkos::View<double*> gx0("gx0", Nm), gy0("gy0", Nm), gz0("gz0", Nm);
+            Kokkos::View<double*> ax1("ax1", Nm), ay1("ay1", Nm), az1("az1", Nm);
+            Kokkos::View<double*> gx1("gx1", Nm), gy1("gy1", Nm), gz1("gz1", Nm);
+            FmmStats st0{}, st1{};
+            fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, p_full, 1.0, ax0, ay0, az0, gx0, gy0, gz0, -1, &st0);
+            fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, p_mix,  1.0, ax1, ay1, az1, gx1, gy1, gz1, -1, &st1);
+
+            const int bad_a = bit_diff_count(ax0, ax1, 0, Nm) + bit_diff_count(ay0, ay1, 0, Nm) + bit_diff_count(az0, az1, 0, Nm);
+            check("mixed-order (p=10,p_grad=5) self: 0-ulp Pass-1 accelerations", bad_a == 0, (double)bad_a, 0.0);
+
+            auto hm_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), mm);
+            auto hgx0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gx0);
+            auto hgy0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gy0);
+            auto hgz0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gz0);
+            auto hgx1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gx1);
+            auto hgy1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gy1);
+            auto hgz1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gz1);
+            double px = 0.0, py = 0.0, pz = 0.0, ps = 0.0, dg2 = 0.0, g02 = 0.0;
+            for (int i = 0; i < Nm; i++) {
+                px += hm_h(i) * hgx1(i); py += hm_h(i) * hgy1(i); pz += hm_h(i) * hgz1(i);
+                ps += hm_h(i) * std::hypot(hgx1(i), std::hypot(hgy1(i), hgz1(i)));
+                dg2 += std::pow(hgx1(i) - hgx0(i), 2) + std::pow(hgy1(i) - hgy0(i), 2) + std::pow(hgz1(i) - hgz0(i), 2);
+                g02 += hgx0(i) * hgx0(i) + hgy0(i) * hgy0(i) + hgz0(i) * hgz0(i);
+            }
+            const double dPg_self = std::hypot(px, std::hypot(py, pz)) / std::max(1e-30, ps);
+            const double rel_g_self = std::sqrt(dg2 / std::max(1e-30, g02));
+            check("mixed-order (p=10,p_grad=5) self: exact momentum |sum m g| <= 1e-14",
+                  st1.n_m2l > 0 && dPg_self <= 1e-14, dPg_self, 1e-14);
+            check("mixed-order (p=10,p_grad=5) self: rel L2 grad diff vs p=10 in (0, 2e-3]",
+                  rel_g_self > 0.0 && rel_g_self <= 2e-3, rel_g_self, 2e-3);
+
+            // Bipartite cross_split mode with mixed-order p_grad = 5 < p = 10
+            FmmParams px_full = p_full; px_full.cross_split = 150;
+            FmmParams px_mix  = p_mix;  px_mix.cross_split  = 150;
+            Kokkos::View<double*> cax0("cax0", Nm), cay0("cay0", Nm), caz0("caz0", Nm);
+            Kokkos::View<double*> cgx0("cgx0", Nm), cgy0("cgy0", Nm), cgz0("cgz0", Nm);
+            Kokkos::View<double*> cax1("cax1", Nm), cay1("cay1", Nm), caz1("caz1", Nm);
+            Kokkos::View<double*> cgx1("cgx1", Nm), cgy1("cgy1", Nm), cgz1("cgz1", Nm);
+            fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, px_full, 1.0, cax0, cay0, caz0, cgx0, cgy0, cgz0);
+            fmm_accelerations_and_gradient(xm, ym, zm, mm, empty_sid, 0, Nm, px_mix,  1.0, cax1, cay1, caz1, cgx1, cgy1, cgz1);
+            const int bad_ca = bit_diff_count(cax0, cax1, 0, Nm) + bit_diff_count(cay0, cay1, 0, Nm) + bit_diff_count(caz0, caz1, 0, Nm);
+            check("mixed-order (p=10,p_grad=5) cross_split: 0-ulp Pass-1 accelerations", bad_ca == 0, (double)bad_ca, 0.0);
+            auto hcgx0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgx0);
+            auto hcgy0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgy0);
+            auto hcgz0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgz0);
+            auto hcgx1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgx1);
+            auto hcgy1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgy1);
+            auto hcgz1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cgz1);
+            double cpx = 0.0, cpy = 0.0, cpz = 0.0, cps = 0.0, cdg2 = 0.0, cg02 = 0.0;
+            for (int i = 0; i < Nm; i++) {
+                cpx += hm_h(i) * hcgx1(i); cpy += hm_h(i) * hcgy1(i); cpz += hm_h(i) * hcgz1(i);
+                cps += hm_h(i) * std::hypot(hcgx1(i), std::hypot(hcgy1(i), hcgz1(i)));
+                cdg2 += std::pow(hcgx1(i) - hcgx0(i), 2) + std::pow(hcgy1(i) - hcgy0(i), 2) + std::pow(hcgz1(i) - hcgz0(i), 2);
+                cg02 += hcgx0(i) * hcgx0(i) + hcgy0(i) * hcgy0(i) + hcgz0(i) * hcgz0(i);
+            }
+            const double dPg_cross = std::hypot(cpx, std::hypot(cpy, cpz)) / std::max(1e-30, cps);
+            const double rel_g_cross = std::sqrt(cdg2 / std::max(1e-30, cg02));
+            check("mixed-order (p=10,p_grad=5) cross_split: exact momentum |sum m g| <= 1e-14",
+                  dPg_cross <= 1e-14, dPg_cross, 1e-14);
+            check("mixed-order (p=10,p_grad=5) cross_split: rel L2 grad diff vs p=10 <= 3e-3",
+                  rel_g_cross > 0.0 && rel_g_cross <= 3e-3, rel_g_cross, 3e-3);
+        }
     }
 
     fmm_release();

@@ -11,6 +11,7 @@
 
 struct FmmParams {
     int p = 12;            // expansion order
+    int p_grad = -1;       // Pass-2 dipole gradient expansion order (-1 or 0 or >= p: full p; 1 <= p_grad < p: mixed-order Pass 2)
     double theta = 0.5;    // opening angle: cells interact through expansions when r_A + r_B < theta |z_A - z_B|
     int n_leaf = 64;       // particles per leaf
     int kernel = 0;        // near-field softening: 0 none, 2 cubic spline (h = 2.8 eps)

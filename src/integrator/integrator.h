@@ -35,6 +35,7 @@ extern int tree_n_group;                // Particles per traversal group (defaul
 extern bool use_fmm;                    // USE_FMM config toggle
 extern int fmm_threshold;               // Particle count above which FMM is used
 extern int fmm_order;                   // Solid-harmonic expansion order p (1..20)
+extern int fmm_grad_order;              // FMM_GRAD_ORDER: Pass-2 dipole gradient order (-1: full FMM_ORDER; 1..FMM_ORDER: mixed order)
 extern double fmm_theta;                // Opening angle
 extern int fmm_n_leaf;                  // Max particles per leaf
 extern int fmm_grid_rotations;          // FMM_GRID_ROTATIONS: randomized domain rotations/shifts per evaluation (0: off)

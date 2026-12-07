@@ -12,6 +12,9 @@
 #include "rumi_lib.h"
 #include "collisional_config.h"
 #include "constants.h"
+#include "cluster_diag.h"
+#include "logh_batch.h"
+#include "mergers.h"
 #ifdef USE_MPI
 #include <mpi.h>
 #endif
@@ -816,6 +819,170 @@ int main(int argc, char** argv) {
         const double gw_rel_diff = std::fabs(ebk_gw4 - ebk_gw0) / std::max(1.0, std::fabs(ebk_gw0));
         check("HostSubtree direct BH-BH merger sink matches HOST_SUBTREE_MAX=0 to <= 1e-12",
               gw_rel_diff <= 1e-12, gw_rel_diff, 1e-12);
+    }
+
+    // 12. High-eccentricity (e = 0.97) unslowed triple in `logh_integrate_batch_gpu`:
+    //     Before the `sqrt(1 - e)` pericentre step-density factor in `gbs_step_limit` (`logh_batch.cpp`),
+    //     12 inner orbits received `max_steps = 1000` (`64 * 12 = 768 < 1000`) and aborted at 1000 GBS steps
+    //     (`stat_cap_hit == 1, converged == 0`); with `sqrt(1 - e)`, `gbs_step_limit` budgets ~4400 steps
+    //     and converges cleanly in a single pass!
+    {
+        const bool prev_sdar = g_collisional.sdar;
+        const bool prev_mstar = g_collisional.mstar;
+        g_collisional.sdar = false;
+        g_collisional.mstar = false;
+
+        SubsystemBatch b;
+        b.allocate(1, 3);
+        b.n_bodies[0] = 3;
+        b.offset[0] = 0;
+        const double m1 = 5.0, m2 = 5.0, m3 = 1.0;
+        const double M12 = m1 + m2, Mtot = M12 + m3;
+        const double a_in = 1.0e-5, e_hi = 0.9975;
+        const double P_in = 2.0 * M_PI * std::sqrt(a_in * a_in * a_in / (G * M12));
+        // 15 inner orbits at e = 0.9975 require ~1200 GBS steps (> 1000), whereas old gbs_step_limit gave
+        // max(1000, 64 * 15 = 960) = 1000 and aborted at ~12.5 orbits (`stat_cap_hit == 1, converged == 0`)!
+        b.dt_target[0] = 15.0 * P_in;
+        const double r_in = a_in * (1.0 + e_hi);
+        const double v_in = std::sqrt(G * M12 / a_in * (1.0 - e_hi) / (1.0 + e_hi));
+        const double a_out = 5.0e-4, v_out = std::sqrt(G * Mtot / a_out);
+        b.flat_mass = {m1, m2, m3};
+        b.flat_pos = {
+            -0.5 * r_in, 0.0, 0.0,
+             0.5 * r_in, 0.0, 0.0,
+             a_out,      0.0, 0.0
+        };
+        b.flat_vel = {
+            0.0, -0.5 * v_in, 0.0,
+            0.0,  0.5 * v_in, 0.0,
+            0.0,  v_out,      0.0
+        };
+        b.stored_aux_vel_offsets = {0};
+        b.has_stored_aux_vel = {0};
+        b.stored_aux_vel.assign(9, 0.0);
+        b.has_stored_spins = {0};
+        b.stored_spins.assign(6, 0.0);
+        b.stored_stellar_type = {1, 1};
+        b.stored_V_scale = {0.0};
+        b.stored_R_scale = {0.0};
+        b.stored_T_scale = {0.0};
+        b.stored_E_scale = {0.0};
+        b.stored_scales_set = {0};
+        b.ext_tidal = {0.0};
+        b.flat_radius = {0.0, 0.0, 0.0};
+        b.flat_stype = {1, 1, 1};
+        b.flat_pid = {1, 2, 3};
+
+        logh_integrate_batch_gpu(b, G, 1e-11);
+        g_collisional.sdar = prev_sdar;
+        g_collisional.mstar = prev_mstar;
+
+        check("LogH e=0.9975 unslowed triple (15 orbits): 0 cap hits & >1000 GBS steps",
+              b.stat_cap_hit == 0 && b.converged[0] == 1 && b.stat_total_gbs > 1000,
+              (double)b.stat_total_gbs, 1001.0);
+        check("LogH e=0.9975 unslowed triple (15 orbits): |dE/E| <= 1e-7",
+              b.energy_error[0] <= 1e-7, b.energy_error[0], 1e-7);
+    }
+
+    // 13. `compute_cluster_diag` CoM velocity dispersion (`sigma_c`) & `n_bin_hard`, plus O(N) pair-focus
+    //     `compute_pair_focus_energy_for_merge_check` exact equivalence to O(N^2) `compute_full_system_energy_for_merge_check`:
+    //     A cold cluster (sigma_1D ~ 2 km/s) containing one tight central binary (a = 2e-6 pc, v_orb ~ 46 km/s)
+    //     and two moderately hard binaries (|E_b| ~ 8 <m> sigma_1D^2) must report CoM sigma_c ~ 2 km/s (NOT spiked
+    //     to >7 km/s by the tight binary's internal orbital motion!) and count all 3 binaries as hard!
+    {
+        const int Nc = 86;
+        Particles pc;
+        pc.allocate(Nc, true);
+        auto hx  = Kokkos::create_mirror_view(pc.x);
+        auto hy  = Kokkos::create_mirror_view(pc.y);
+        auto hz  = Kokkos::create_mirror_view(pc.z);
+        auto hvx = Kokkos::create_mirror_view(pc.vx);
+        auto hvy = Kokkos::create_mirror_view(pc.vy);
+        auto hvz = Kokkos::create_mirror_view(pc.vz);
+        auto hm  = Kokkos::create_mirror_view(pc.mass);
+        auto hpid = Kokkos::create_mirror_view(pc.particle_id);
+
+        // Deterministic 80 single stars inside r <= 1.0 pc with 1D velocity dispersion ~ 2.0 km/s
+        uint64_t sd = 0x51a7c0de20261207ULL;
+        auto u01 = [&]() {
+            sd ^= sd << 13; sd ^= sd >> 7; sd ^= sd << 17;
+            return (double)(sd >> 11) * 0x1.0p-53;
+        };
+        const double kms = 1.0;   // 1 km/s in astro code units
+        for (int i = 0; i < 80; i++) {
+            // Concentrate first 45 stars inside r < 0.08 pc so Casertano-Hut 6-NN density centre stays at (0,0,0)
+            // and r_lag(10%) covers ~9 cold core stars + Binary 1!
+            const double rmax = (i < 45) ? 0.08 : 1.0;
+            const double r = (i < 45) ? (rmax * std::cbrt(0.05 + 0.95 * u01()))
+                                      : (0.35 + 0.65 * u01());
+            const double ct = 2.0 * u01() - 1.0, st = std::sqrt(std::max(0.0, 1.0 - ct * ct));
+            const double ph = 2.0 * M_PI * u01();
+            hx(i) = r * st * std::cos(ph);
+            hy(i) = r * st * std::sin(ph);
+            hz(i) = r * ct;
+            // Core stars (r < 0.08 pc, inside r_10) have cold 2 km/s dispersion; outer halo stars (r >= 0.35 pc)
+            // have hot 9 km/s dispersion so flipping `<= r10` to `> r10` immediately spikes sigma_c!
+            const double s_v = ((i < 45) ? 2.0 : 9.0) * kms;
+            hvx(i) = s_v * (2.0 * u01() - 1.0) * 1.732;
+            hvy(i) = s_v * (2.0 * u01() - 1.0) * 1.732;
+            hvz(i) = s_v * (2.0 * u01() - 1.0) * 1.732;
+            hm(i) = 1.0;
+            hpid(i) = i + 1;
+        }
+        // Binary 1 (slots 80, 81) right at the density center: ultra-tight a = 2e-7 pc -> v_orb ~ 147 km/s!
+        {
+            const double r_sep = 2.0e-7, m_b = 1.0;
+            const double v_rel = std::sqrt(G * (2.0 * m_b) / r_sep);
+            hx(80) = -0.5 * r_sep; hy(80) = 0.0; hz(80) = 0.0;
+            hx(81) =  0.5 * r_sep; hy(81) = 0.0; hz(81) = 0.0;
+            hvx(80) = 0.0; hvy(80) = -0.5 * v_rel; hvz(80) = 0.0;
+            hvx(81) = 0.0; hvy(81) =  0.5 * v_rel; hvz(81) = 0.0;
+            hm(80) = m_b; hm(81) = m_b; hpid(80) = 81; hpid(81) = 82;
+        }
+        // Binaries 2 & 3 (slots 82..85) at r = 0.35 pc and 0.45 pc: moderately hard (|E_b| = 12 Msun (km/s)^2,
+        // so hard against CoM sigma_c ~ 2 km/s where <m> sigma_c^2 ~ 4, but falsely soft if sigma_c spiked > 4 km/s!)
+        for (int b_idx = 0; b_idx < 2; b_idx++) {
+            const int i1 = 82 + 2 * b_idx, i2 = i1 + 1;
+            const double xc = 0.35 + 0.12 * b_idx;
+            const double target_Eb = 12.0 * kms * kms;   // |E_b| = G m^2 / (2 a) => a = G / (2 target_Eb)
+            const double a_b = G * 1.0 * 1.0 / (2.0 * target_Eb);   // ~1.8e-4 pc (< r_pair_max = 0.02 pc)
+            const double v_rel = std::sqrt(G * 2.0 / a_b);
+            const double v_cm_x = (b_idx == 1) ? (25.0 * kms) : 0.0;   // outer binary has high CoM drift outside r_10!
+            hx(i1) = xc - 0.5 * a_b; hy(i1) = 0.0; hz(i1) = 0.0;
+            hx(i2) = xc + 0.5 * a_b; hy(i2) = 0.0; hz(i2) = 0.0;
+            hvx(i1) = v_cm_x; hvy(i1) = -0.5 * v_rel; hvz(i1) = 0.0;
+            hvx(i2) = v_cm_x; hvy(i2) =  0.5 * v_rel; hvz(i2) = 0.0;
+            hm(i1) = 1.0; hm(i2) = 1.0; hpid(i1) = i1 + 1; hpid(i2) = i2 + 1;
+        }
+        Kokkos::deep_copy(pc.x, hx); Kokkos::deep_copy(pc.y, hy); Kokkos::deep_copy(pc.z, hz);
+        Kokkos::deep_copy(pc.vx, hvx); Kokkos::deep_copy(pc.vy, hvy); Kokkos::deep_copy(pc.vz, hvz);
+        Kokkos::deep_copy(pc.mass, hm); Kokkos::deep_copy(pc.particle_id, hpid);
+
+        const ClusterDiag cd = compute_cluster_diag(pc, G, 0.0, 0.002);
+        check("ClusterDiag CoM vcenter unpolluted by 25 km/s outer binary (|vx| <= 2.5 km/s)",
+              std::fabs(cd.vcenter[0]) <= 2.5 * kms, std::fabs(cd.vcenter[0]), 2.5 * kms);
+        check("ClusterDiag CoM sigma_c unpolluted by 150 km/s central binary (<= 3.5 km/s)",
+              cd.sigma_c > 0.8 && cd.sigma_c <= 3.5, cd.sigma_c, 3.5);
+        check("ClusterDiag n_bin == 3 and n_bin_hard == 3 (unpolluted e_hard threshold)",
+              cd.n_bin == 3 && cd.n_bin_hard == 3, (double)cd.n_bin_hard, 3.0);
+
+        // Also verify O(N) pair-focus merge check ΔE equals full O(N^2) ΔE to machine precision!
+        const int foc[2] = {80, 81};
+        const double e_full_0 = compute_full_system_energy_for_merge_check(pc, G, 0.0);
+        const double e_foc_0  = compute_pair_focus_energy_for_merge_check(pc, foc, 2, G, 0.0);
+        // Simulate merging (80, 81) -> remnant of mass 1.92 at CoM with recoil kick (3, -2, 1) km/s
+        hx(80) = 0.0; hy(80) = 0.0; hz(80) = 0.0;
+        hvx(80) = 3.0 * kms; hvy(80) = -2.0 * kms; hvz(80) = 1.0 * kms;
+        hm(80) = 1.92; hm(81) = 0.0;
+        Kokkos::deep_copy(pc.x, hx); Kokkos::deep_copy(pc.y, hy); Kokkos::deep_copy(pc.z, hz);
+        Kokkos::deep_copy(pc.vx, hvx); Kokkos::deep_copy(pc.vy, hvy); Kokkos::deep_copy(pc.vz, hvz);
+        Kokkos::deep_copy(pc.mass, hm);
+        const double dE_full = compute_full_system_energy_for_merge_check(pc, G, 0.0) - e_full_0;
+        const double dE_foc  = compute_pair_focus_energy_for_merge_check(pc, foc, 2, G, 0.0) - e_foc_0;
+        const double focus_err = std::fabs(dE_foc - dE_full) / std::max(1.0, std::fabs(dE_full));
+        check("O(N) pair-focus NBODY_MERGE_CHECK ΔE matches full O(N^2) ΔE to <= 1e-14",
+              focus_err <= 1e-14, focus_err, 1e-14);
+        pc.deallocate();
     }
 
     rumi_lib::kokkos_finalize();

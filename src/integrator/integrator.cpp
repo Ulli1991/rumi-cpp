@@ -65,6 +65,7 @@ int tree_n_group = 64;
 bool use_fmm = false;
 int fmm_threshold = 10000;
 int fmm_order = 8;
+int fmm_grad_order = -1;
 double fmm_theta = 0.5;
 int fmm_n_leaf = 64;
 int fmm_grid_rotations = 0;
@@ -907,18 +908,29 @@ int hhs_fsi_recursive_impl(
                 auto mergers = detect_mergers(g_subsystem_mgr, p, G,
                                                g_collisional.c_code, pivot_dt);
                 for (const auto& ev : mergers) {   // execute_merger records the event in the merger tree
-                    static const bool merge_check = std::getenv("NBODY_MERGE_CHECK") != nullptr;   // debug
+                    static const int merge_check = []() {
+                        const char* e = std::getenv("NBODY_MERGE_CHECK");
+                        return (e && e[0]) ? std::max(1, std::atoi(e)) : (e ? 1 : 0);
+                    }();
                     double e_chk0 = 0.0;
-                    if (merge_check)
+                    const int f_idx[2] = {g_subsystem_mgr.safe_pid_to_idx(ev.pid1),
+                                          g_subsystem_mgr.safe_pid_to_idx(ev.pid2)};
+                    if (merge_check == 1)
+                        e_chk0 = compute_pair_focus_energy_for_merge_check(p, f_idx, 2, G, soft2) + g_energy_books.total_sink();
+                    else if (merge_check >= 2)
                         e_chk0 = compute_full_system_energy_for_merge_check(p, G, soft2) + g_energy_books.total_sink();
                     execute_merger(ev, p, g_subsystem_mgr, g_energy_books,
                                    G, g_collisional.c_code);
                     if (merge_check && MPIComm::rank() == 0) {
-                        const double e_chk1 = compute_full_system_energy_for_merge_check(p, G, soft2) + g_energy_books.total_sink();
+                        const double e_chk1 = ((merge_check == 1)
+                            ? compute_pair_focus_energy_for_merge_check(p, f_idx, 2, G, soft2)
+                            : compute_full_system_energy_for_merge_check(p, G, soft2)) + g_energy_books.total_sink();
                         std::printf("MERGE_CHECK depth %d pids %d %d dE(total+books) %.6e E_merge %.9e E_pn %.9e\n",
                                     depth, ev.pid1, ev.pid2, e_chk1 - e_chk0, g_energy_books.E_merge,
                                     g_energy_books.E_pn);
-                    } else if (merge_check) {
+                    } else if (merge_check == 1) {
+                        compute_pair_focus_energy_for_merge_check(p, f_idx, 2, G, soft2);   // collective under DOMAIN_DECOMP MPI
+                    } else if (merge_check >= 2) {
                         compute_full_system_energy_for_merge_check(p, G, soft2);   // collective under MPI
                     }
                 }
@@ -1427,6 +1439,7 @@ namespace {
 FmmParams make_let_hhs_fmm_params(Particles& p, double G, double soft2) {
     FmmParams prm;
     prm.p = fmm_order;
+    prm.p_grad = fmm_grad_order;
     prm.theta = fmm_theta;
     prm.n_leaf = fmm_n_leaf;
     prm.grid_rotations = fmm_grid_rotations;

@@ -205,11 +205,12 @@ Levels:
 | `USE_FMM` | bool | `false` | internal |  | Spherical-harmonics FMM self-forces above FMM_THRESHOLD (INTEGRATOR = fsi on 1 rank, or INTEGRATOR = hhs with FMM_HHS_MODE != off on 1 or multiple MPI ranks; not with USE_TREE) |
 | `FMM_THRESHOLD` | int | `10000` | internal |  | FMM self/cross-forces above this count |
 | `FMM_ORDER` | int | `8` | internal |  | FMM solid-harmonic expansion order p (1..20) |
+| `FMM_GRAD_ORDER` | int | `-1` | internal |  | FMM Pass-2 dipole force-gradient expansion order p_grad (-1: full FMM_ORDER; 2..FMM_ORDER: mixed-order Pass 2) |
 | `FMM_THETA` | double | `0.5` | internal |  | FMM opening angle: r_A + r_B < theta \|z_A - z_B\| |
 | `FMM_N_LEAF` | int | `64` | internal |  | Particles per FMM leaf cell |
 | `FMM_GRID_ROTATIONS` | int | `0` | internal |  | Randomized FMM domain rotations + octave origin shifts: 0 = fixed lab octree; M >= 1 = average M rotated/shifted trees |
 | `FMM_HHS_MODE` | string | `off` | **experiment** | off\|depth0_slow\|depth0_all\|all_depths | Hybrid FMM + N^2 in HHS-FSI: depth0_slow = FMM on depth-0 slow bulk & dt_sums only (S<->F and depth >= 1 stay exact N^2; single-rank & MPI); depth0_all = also FMM on depth-0 S<->F cross kicks (single-rank & MPI); all_depths = FMM on slow bulk, S<->F cross, and HHS_CC inter-component kicks at any depth >= 0 whenever set size >= FMM_THRESHOLD (near-field < FMM_MIN_FAR_SEP_PC, subsystems, and intra-component pairs stay exact fp64 N^2; single-rank & MPI) |
-| `FMM_MIN_FAR_SEP_PC` | double | `-1.0` | **experiment** |  | Hard near-field P2P radius (pc) for FMM: any cell pair closer than this uses exact fp64 P2P (-1: max(2 * R_NGB, 1.05 * max_subsystem_span) when COLLISIONAL, 0 otherwise) |
+| `FMM_MIN_FAR_SEP_PC` | double | `-1.0` | **experiment** |  | Hard near-field P2P radius (pc) for FMM: any cell pair closer than this uses exact fp64 P2P (-1: max(2 * R_NGB, 1.05 * max_subsystem_span) when COLLISIONAL; -2: conservative angular-momentum preset max(2 * R_NGB_MAX, 0.2 pc, 1.05 * max_subsystem_span); 0 otherwise) |
 | `FMM_POTENTIAL` | string | `auto` | **experiment** | off\|auto\|on | Potential energy & snapshot potential via O(N) conservative FMM when USE_FMM is enabled: off = always exact O(N^2); auto = FMM for N >= 100000, exact O(N^2) below; on = FMM whenever N >= FMM_THRESHOLD |
 | `DOMAIN_DECOMP` | bool | `false` | **experiment** |  | Spatial 3D Morton domain decomposition + Locally Essential Tree (LET-FMM) with O(N_total / R) RAM per MPI rank (INTEGRATOR = fsi or hhs with USE_FMM = true) |
 | `TREE_DT_MIN_N` | int | `-1` | internal |  | Exact device-tree time-step search for sets of at least this many (0: off; -1: host builds 2048, GPU 65536, 300000 with FLYBY_CM_VELOCITY) |
