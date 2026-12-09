@@ -52,7 +52,7 @@ void cross_gradient_correction(Particles& p,
 // skip_acc_sums: when true, exact tree min-dt (dt_tree) skips the O(N^2) partner-free acceleration sum so the caller
 // can evaluate p.ax..az via FMM instead (falls back to standard dt_range if dt_tree is inactive or eta_jerk > 0).
 bool compute_timestep_min_only(Particles& p, int start, int count, double G, double soft2, double eta,
-                               int sink_i0 = -1, int sink_ni = -1);
+                               int sink_i0 = -1, int sink_ni = -1, bool allow_jerk = false);
 void compute_timestep_subset(Particles& p, int start, int count,
                           double G, double soft2, double eta);
 

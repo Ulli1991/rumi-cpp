@@ -52,6 +52,12 @@ void fmm_let_subset_accelerations_and_gradient(DomainParticles& dom, int i0_loc,
                                                double coeff_dt2,
                                                Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
                                                FmmLetStats* stats = nullptr);
+// Fused Pass-1 LET-FMM accelerations + optional Pass-2A gradient (if gx non-empty) + Pass-2B Newtonian jerk (from dom.local.vx..vz)
+void fmm_let_subset_accelerations_grad_and_jerk(DomainParticles& dom, int i0_loc, int n_loc, const FmmParams& prm,
+                                                double coeff_dt2,
+                                                Kokkos::View<double*> gx, Kokkos::View<double*> gy, Kokkos::View<double*> gz,
+                                                Kokkos::View<double*> jx, Kokkos::View<double*> jy, Kokkos::View<double*> jz,
+                                                FmmLetStats* stats = nullptr);
 void fmm_let_cross_accelerations(DomainParticles& dom, int slow_start_loc, int slow_count_loc, int fast_count_loc,
                                  const FmmParams& prm, FmmLetStats* stats = nullptr);
 void fmm_let_cross_accelerations_and_gradient(DomainParticles& dom, int slow_start_loc, int slow_count_loc, int fast_count_loc,

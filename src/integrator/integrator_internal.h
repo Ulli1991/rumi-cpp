@@ -67,7 +67,7 @@ void cross_acceleration_and_gradient_distributed(DistributedParticles& dp,
 void compute_timestep_distributed(DistributedParticles& dp, int start, int count,
                                   double G, double soft2, double eta);
 bool compute_timestep_min_only_distributed(DistributedParticles& dp, int start, int count,
-                                           double G, double soft2, double eta);
+                                           double G, double soft2, double eta, bool allow_jerk = false);
 void cross_acceleration_global_tree(Particles& p,
                                     int slow_start, int slow_count,
                                     int fast_start, int fast_count,
@@ -83,6 +83,10 @@ void fmm_self_acceleration_distributed(DistributedParticles& dp, int start, int 
 void fmm_self_acceleration_and_grad_mag(Particles& p, int start, int count, double G, double soft2);
 void fmm_self_acceleration_and_grad_mag_distributed(DistributedParticles& dp, int start, int count,
                                                     double G, double soft2);
+void fmm_self_acceleration_and_jerk(Particles& p, int start, int count, double G, double soft2,
+                                    bool want_grad_mag, double eta_jerk);
+void fmm_self_acceleration_and_jerk_distributed(DistributedParticles& dp, int start, int count, double G, double soft2,
+                                                bool want_grad_mag, double eta_jerk);
 void fmm_self_acceleration_and_gradient_distributed(DistributedParticles& dp, int start, int count,
                                                     double G, double soft2, double dt);
 void fmm_cross_acceleration(Particles& p, int slow_start, int slow_count, int fast_count, double G, double soft2);

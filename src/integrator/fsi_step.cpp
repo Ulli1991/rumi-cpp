@@ -58,8 +58,13 @@ void compute_global_acceleration_and_timestep(Particles& p, double G, double sof
     const int N = p.N;
     if (N <= 0) return;
     if (use_fmm && N >= fmm_threshold) {
-        if (compute_timestep_min_only(p, 0, N, G, soft2, eta)) {
-            fmm_self_acceleration_range(p, 0, N, G, soft2);
+        double eta_j = 0.0;
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional) eta_j = g_collisional.eta_jerk;
+#endif
+        if (compute_timestep_min_only(p, 0, N, G, soft2, eta, -1, -1, eta_j > 0.0)) {
+            if (eta_j > 0.0) fmm_self_acceleration_and_jerk(p, 0, N, G, soft2, false, eta_j);
+            else             fmm_self_acceleration_range(p, 0, N, G, soft2);
             apply_va_timestep_clamp(p, 0, N, eta);
             return;
         }
@@ -80,8 +85,13 @@ void compute_acceleration_and_timestep_distributed(DistributedParticles& dp,
     const int my_count = dp.my_count;
 
     if (use_fmm && N >= fmm_threshold) {
-        if (compute_timestep_min_only_distributed(dp, 0, N, G, soft2, eta)) {
-            fmm_self_acceleration_distributed(dp, 0, N, G, soft2);
+        double eta_j = 0.0;
+#ifdef ENABLE_COLLISIONAL
+        if (dp.local.collisional) eta_j = g_collisional.eta_jerk;
+#endif
+        if (compute_timestep_min_only_distributed(dp, 0, N, G, soft2, eta, eta_j > 0.0)) {
+            if (eta_j > 0.0) fmm_self_acceleration_and_jerk_distributed(dp, 0, N, G, soft2, false, eta_j);
+            else             fmm_self_acceleration_distributed(dp, 0, N, G, soft2);
             apply_va_timestep_clamp(dp.local, 0, N, eta);
             Kokkos::fence();
             return;
@@ -313,6 +323,105 @@ void fmm_self_acceleration_and_grad_mag_distributed(DistributedParticles& dp, in
         dp.allgather_fields(&start, &count, 1, f, 1);
     }
 #endif
+}
+
+void fmm_self_acceleration_and_jerk(Particles& p, int start, int count, double G, double soft2,
+                                    bool want_grad_mag, double eta_jerk) {
+    if (count <= 0) return;
+    const FmmParams prm = make_fmm_params(p, G, soft2);
+    Kokkos::View<double*> empty_v;
+    fmm_accelerations_grad_and_jerk(p.x, p.y, p.z, p.mass, fmm_sid_view(p),
+                                    p.vx, p.vy, p.vz, start, count, prm, GRAD_COEFF,
+                                    p.ax, p.ay, p.az,
+                                    want_grad_mag ? p.scratch1 : empty_v,
+                                    want_grad_mag ? p.scratch2 : empty_v,
+                                    want_grad_mag ? p.scratch3 : empty_v,
+                                    p.scratch4, p.scratch5, p.scratch6);
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        RawView ax{p.ax.data()}, ay{p.ay.data()}, az{p.az.data()};
+        RawView jx{p.scratch4.data()}, jy{p.scratch5.data()}, jz{p.scratch6.data()};
+        RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+        RawView gm{p.grad_mag.data()}, pdt{p.dt_adapt.data()};
+        small_for("fmm_jerk_dt_clamp", count, KOKKOS_LAMBDA(int ii) {
+            const int i = start + ii;
+            if (want_grad_mag) {
+                const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+                gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz);
+            }
+            if (eta_jerk > 0.0) {
+                const double a_mag = Kokkos::sqrt(ax(i) * ax(i) + ay(i) * ay(i) + az(i) * az(i));
+                const double j_mag = Kokkos::sqrt(jx(i) * jx(i) + jy(i) * jy(i) + jz(i) * jz(i));
+                if (j_mag > EPS && a_mag > EPS) pdt(i) = Kokkos::fmin(pdt(i), eta_jerk * a_mag / j_mag);
+            }
+        });
+    }
+#else
+    (void)want_grad_mag; (void)eta_jerk;
+#endif
+}
+
+void fmm_self_acceleration_and_jerk_distributed(DistributedParticles& dp, int start, int count, double G, double soft2,
+                                                bool want_grad_mag, double eta_jerk) {
+    if (count <= 0) return;
+    Particles& p = dp.local;
+    const FmmParams prm = make_fmm_params(p, G, soft2);
+    int slice_start = start, slice_count = count;
+    dp.get_force_slice(start, count, slice_start, slice_count);
+    auto sync_pass1 = [&]() {
+        if (use_nonblocking_mpi) {
+            dp.iallgather_accelerations_subset(start, count, 0);
+            dp.wait_and_unpack_accelerations(start, count, 0);
+        } else {
+            dp.allgather_accelerations_subset(start, count);
+        }
+    };
+    Kokkos::View<double*> empty_v;
+    fmm_accelerations_grad_and_jerk(p.x, p.y, p.z, p.mass, fmm_sid_view(p),
+                                    p.vx, p.vy, p.vz, start, count, prm, GRAD_COEFF,
+                                    p.ax, p.ay, p.az,
+                                    want_grad_mag ? p.scratch1 : empty_v,
+                                    want_grad_mag ? p.scratch2 : empty_v,
+                                    want_grad_mag ? p.scratch3 : empty_v,
+                                    p.scratch4, p.scratch5, p.scratch6,
+                                    nullptr, slice_start, slice_count,
+                                    want_grad_mag ? std::function<void()>(sync_pass1) : std::function<void()>());
+#ifdef ENABLE_COLLISIONAL
+    if (p.collisional) {
+        if (slice_count > 0) {
+            RawView ax{p.ax.data()}, ay{p.ay.data()}, az{p.az.data()};
+            RawView jx{p.scratch4.data()}, jy{p.scratch5.data()}, jz{p.scratch6.data()};
+            RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+            RawView gm{p.grad_mag.data()}, pdt{p.dt_adapt.data()};
+            small_for("fmm_jerk_dt_clamp_dist", slice_count, KOKKOS_LAMBDA(int ii) {
+                const int i = slice_start + ii;
+                if (want_grad_mag) {
+                    const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+                    gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz);
+                }
+                if (eta_jerk > 0.0) {
+                    const double a_mag = Kokkos::sqrt(ax(i) * ax(i) + ay(i) * ay(i) + az(i) * az(i));
+                    const double j_mag = Kokkos::sqrt(jx(i) * jx(i) + jy(i) * jy(i) + jz(i) * jz(i));
+                    if (j_mag > EPS && a_mag > EPS) pdt(i) = Kokkos::fmin(pdt(i), eta_jerk * a_mag / j_mag);
+                }
+            });
+            Kokkos::fence();
+        }
+        if (want_grad_mag) {
+            // ax..az were already allgathered inside sync_pass1; now sync grad_mag + updated dt_adapt
+            const int f[1] = {4};
+            dp.allgather_fields(&start, &count, 1, f, 1);
+            dp.allgather_timestep_subset(start, count);
+        } else {
+            // Sync both dt_adapt and ax..az in one collective!
+            dp.allgather_dt_acc_subset(start, count);
+        }
+        return;
+    }
+#else
+    (void)want_grad_mag; (void)eta_jerk;
+#endif
+    if (!want_grad_mag) sync_pass1();
 }
 
 void fmm_self_acceleration_distributed(DistributedParticles& dp, int start, int count, double G, double soft2) {

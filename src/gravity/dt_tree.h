@@ -101,6 +101,10 @@ KOKKOS_INLINE_FUNCTION uint64_t spread20(uint64_t v) {
     return spread21(v & 0xfffffULL);
 }
 
+KOKKOS_INLINE_FUNCTION uint64_t spread19(uint64_t v) {
+    return spread21(v & 0x7ffffULL);
+}
+
 // Optional arena allocator helpers (uses ScratchArena on default device space when arena != nullptr)
 template <class Exec, class T>
 inline void arena_or_alloc_1d(Kokkos::View<T*, typename Exec::memory_space>& v, size_t n, const char* name,
@@ -449,6 +453,7 @@ struct PointTree {
         const double* KZ = by_velocity ? VZ : Z;
         double lo[3], hi[3];
         double mv[3] = {0, 0, 0}, s2 = 0, s2c = 0, ncore = 0;
+        double logm_s = 0, logm_c = 0, m_min_g = 1e300, m_max_g = 0.0;
         if (vclass) {
             // Fused 1-pass bbox + velocity mean/variance reduction
             Kokkos::parallel_reduce("dtt_bbox_vmean", Kokkos::RangePolicy<Exec>(0, n),
@@ -465,12 +470,20 @@ struct PointTree {
             for (double& v : mv) v /= n;
             s2 = std::fmax(0.0, s2 / n - (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]));
             const double cut2 = 9.0 * s2, c0 = mv[0], c1 = mv[1], c2 = mv[2];
+            // Fused core velocity dispersion + geometric-mean mass & mass span for 0-ULP mass-class separation
             Kokkos::parallel_reduce("dtt_vcore", Kokkos::RangePolicy<Exec>(0, n),
-                KOKKOS_LAMBDA(int k, double& q, double& c) {
+                KOKKOS_LAMBDA(int k, double& q, double& c, double& lms, double& lmc, double& mlo, double& mhi) {
                     const int j = j0 + k;
                     const double ux = VX[j] - c0, uy = VY[j] - c1, uz = VZ[j] - c2, u2 = ux * ux + uy * uy + uz * uz;
                     if (u2 <= cut2) { q += u2; c += 1.0; }
-                }, s2c, ncore);
+                    const double mj = M[j];
+                    if (mj > 0.0) {
+                        lms += Kokkos::log(mj);
+                        lmc += 1.0;
+                        if (mj < mlo) mlo = mj;
+                        if (mj > mhi) mhi = mj;
+                    }
+                }, s2c, ncore, logm_s, logm_c, Kokkos::Min<double>(m_min_g), Kokkos::Max<double>(m_max_g));
         } else {
             Kokkos::parallel_reduce("dtt_bbox", Kokkos::RangePolicy<Exec>(0, n),
                 KOKKOS_LAMBDA(int k, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2) {
@@ -484,6 +497,14 @@ struct PointTree {
         vsig = std::sqrt(s2);
         const double m0 = mv[0], m1 = mv[1], m2 = mv[2];
         const double inv_core = s2c > 0 ? 1.0 / (3.0 * std::sqrt(s2c / ncore)) : 0.0;
+        const bool use_mclass = vclass && (logm_c > 0.0) && (m_max_g > 4.0 * m_min_g);
+        const double inv_mgeo = use_mclass ? std::exp(-logm_s / logm_c) : 0.0;
+        // Layout when vclass=true:
+        //   top 4 bits (bits 60..63):
+        //     vcls == 0 (bulk/slow stars): 4 mass classes (0..3) at [0, 4), [4, 24), [24, 120), >= 120 * m_geo
+        //       -> ~88% of Kroupa stars stay in one spatially-coherent class 0 (m <= ~1 Msun, 150x tighter m_max!)
+        //     vcls >= 1 (fast stars, 1..7): unfragmented speed classes 4..10 (preserves BENCH_CM=0 coherence!)
+        //   bottom 60 bits (bits 0..59): full 20-bit spatial Morton key
         const double kmax = vclass ? 1048575.0 : 2097151.0;
         double sc[3];
         for (int d = 0; d < 3; d++) sc[d] = hi[d] > lo[d] ? kmax / (hi[d] - lo[d]) : 0.0;
@@ -494,13 +515,24 @@ struct PointTree {
             const uint64_t a = (uint64_t)Kokkos::fmin(kmax, (KX[j] - l0) * s0);
             const uint64_t b = (uint64_t)Kokkos::fmin(kmax, (KY[j] - l1) * s1);
             const uint64_t c = (uint64_t)Kokkos::fmin(kmax, (KZ[j] - l2) * sz);
-            uint64_t kk = spread21(a) | spread21(b) << 1 | spread21(c) << 2;
+            uint64_t kk = vclass ? (spread20(a) | (spread20(b) << 1) | (spread20(c) << 2))
+                                 : (spread21(a) | (spread21(b) << 1) | (spread21(c) << 2));
             if (vclass) {
                 const double ux = VX[j] - m0, uy = VY[j] - m1, uz = VZ[j] - m2;
                 const double q = Kokkos::sqrt(ux * ux + uy * uy + uz * uz) * inv_core;
-                uint64_t cls = 0;
-                for (double t = 1.0; cls < 7 && q >= t; t *= 2.0) cls++;
-                kk |= cls << 60;
+                uint64_t vcls = 0;
+                for (double t = 1.0; vcls < 7 && q >= t; t *= 2.0) vcls++;
+                uint64_t top_cls = 0;
+                if (vcls > 0) {
+                    top_cls = 3 + vcls;   // 4..10
+                } else if (use_mclass && M[j] > 0.0) {
+                    const double mr = M[j] * inv_mgeo;
+                    if (mr >= 120.0)     top_cls = 3;
+                    else if (mr >= 24.0) top_cls = 2;
+                    else if (mr >= 4.0)  top_cls = 1;
+                    else                 top_cls = 0;
+                }
+                kk |= top_cls << 60;
             }
             key_(k) = kk;
             perm_(k) = k;
@@ -900,7 +932,8 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
         const float* __restrict__ tn_p = tn.data();
         const float* __restrict__ vn_p = vn.data();
 
-        // 1. Nearest spatial leaf in T.pos: tightens mn immediately (including tidal if K)
+        // 1. Nearest spatial leaf in T.pos (top_cls=0, ~88% of stars): gives cluster-scale mn for V_c without
+        //    binary-scale mn collapsing rc and inflating V_c into V.vel!
         int c = 1;
         while (c < TP) {
             const float* cL = tn_p + (size_t)(2 * c) * NB;
@@ -916,16 +949,28 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
                       tidx.data(), tsid_v.data(), use_tsid, l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF), K != nullptr);
         }
 
-        // 2. V_c split between velocity tree and position tree
+        // 2. V_c split between velocity tree and position tree:
+        //    Clamp V_c to [0.05*vsig, 0.35*vsig] (strict 0-ULP exact for any V_c >= 0):
+        //      - floor prevents halo/large-mn outlier sinks from collapsing V_c -> 0 and stalling T.pos via h_lo ~ V_c
+        //      - cap prevents tight-binary/small-mn sinks from inflating V_c -> vsig and flooding V.vel
         const double ux = ui - vmx, uy = vi - vmy, uz = wi - vmz;
         const double vtyp = Kokkos::sqrt(ux * ux + uy * uy + uz * uz) + 2.0 * vsig;
-        double Vc = vsig;
+        double Vc = 0.35 * vsig;
         if (mn < 1e29 && vtyp > 0.0) {
             const double rc = mn * (2.0 + efb) * vtyp / efb;
             Vc = Kokkos::fmin(Vc, vcf * 2.0 * G * (mi + (double)tn_p[NB + 12]) * mn / (rc * rc));
         }
+        Vc = Kokkos::fmax(Vc, 0.05 * vsig);
         const float Vc_f = d2f_dn(Vc);
         const float VcB_f = d2f_up(Vc * (1.0 + 1e-5));
+
+        // Now tighten mn with own leaf (if distinct from leaf0) before descending V.vel and T.pos
+        const int leaf1 = same ? (TP + ii / LEAF) : leaf0;
+        if (leaf1 != leaf0) {
+            const int l = leaf1 - TP;
+            eval_pair(tpx.data(), tpy.data(), tpz.data(), tvx.data(), tvy.data(), tvz.data(), tm.data(),
+                      tidx.data(), tsid_v.data(), use_tsid, l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF), K != nullptr);
+        }
         int stack[STACK];
         float stack_lb[STACK];
 
@@ -1000,7 +1045,7 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
             };
             int sp = 0;
             float r_root;
-            int c2 = (1 != leaf0 && (double)lb_pos(tn_p + (size_t)1 * NB, r_root) < mn) ? 1 : 0;
+            int c2 = (1 != leaf0 && 1 != leaf1 && (double)lb_pos(tn_p + (size_t)1 * NB, r_root) < mn) ? 1 : 0;
             while (c2 > 0) {
                 if (c2 >= TP) {
                     const int l = c2 - TP;
@@ -1015,14 +1060,14 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
                 }
                 const int cL = 2 * c2, cR = cL + 1;
                 float rL = FLT_MAX, rR = FLT_MAX;
-                const float lbL = (cL == leaf0) ? FLT_MAX : lb_pos(tn_p + (size_t)cL * NB, rL);
-                const float lbR = (cR == leaf0) ? FLT_MAX : lb_pos(tn_p + (size_t)cR * NB, rR);
+                const float lbL = (cL == leaf0 || cL == leaf1) ? FLT_MAX : lb_pos(tn_p + (size_t)cL * NB, rL);
+                const float lbR = (cR == leaf0 || cR == leaf1) ? FLT_MAX : lb_pos(tn_p + (size_t)cR * NB, rR);
                 const bool okL = (double)lbL < mn;
                 const bool okR = (double)lbR < mn;
                 if (okL && okR) {
                     if (sp >= STACK) Kokkos::abort("dt_tree: stack overflow");
-                    if (rL <= rR) { stack[sp] = cR; stack_lb[sp] = lbR; sp++; c2 = cL; }
-                    else          { stack[sp] = cL; stack_lb[sp] = lbL; sp++; c2 = cR; }
+                    if (rL < rR || (rL == rR && lbL <= lbR)) { stack[sp] = cR; stack_lb[sp] = lbR; sp++; c2 = cL; }
+                    else                                     { stack[sp] = cL; stack_lb[sp] = lbL; sp++; c2 = cR; }
                 } else if (okL) {
                     c2 = cL;
                 } else if (okR) {

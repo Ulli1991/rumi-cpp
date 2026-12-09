@@ -269,11 +269,11 @@ void compute_timestep_distributed(DistributedParticles& dp, int start, int count
 }
 
 bool compute_timestep_min_only_distributed(DistributedParticles& dp, int start, int count,
-                                           double G, double soft2, double eta) {
+                                           double G, double soft2, double eta, bool allow_jerk) {
     if (count <= 1) return true;
     int slice_start, slice_count;
     dp.get_force_slice(start, count, slice_start, slice_count);
-    if (!compute_timestep_min_only(dp.local, start, count, G, soft2, eta, slice_start, slice_count))
+    if (!compute_timestep_min_only(dp.local, start, count, G, soft2, eta, slice_start, slice_count, allow_jerk))
         return false;
     Kokkos::fence();
     dp.allgather_timestep_subset(start, count);

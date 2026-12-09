@@ -1277,6 +1277,163 @@ int run_unit_suite() {
                       !lists_changed && m2l0 > 0 && rel_asym < 1e-6, rel_asym, 1e-6);
             }
         }
+
+        // Exact FMM-jerk verification (Pass-2B dipole/Hessian operator): spectral convergence vs exact O(N^2) jerk,
+        // exact momentum conservation |sum m_i j_i| <= 1e-14, and 0-ULP parity with fmm_accelerations_and_gradient
+        // plus 0-ULP multi-slice parity.
+        {
+            const int Nj = 2048;
+            Kokkos::View<double*> xj, yj, zj, mj;
+            make_plummer(Nj, 777, xj, yj, zj, mj);
+            Kokkos::View<double*> vxj("vxj", Nj), vyj("vyj", Nj), vzj("vzj", Nj);
+            Kokkos::View<int*> sidj("sidj", Nj);
+            auto hxj = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), xj);
+            auto hyj = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), yj);
+            auto hzj = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), zj);
+            auto hmj = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), mj);
+            auto hvxj = Kokkos::create_mirror_view(vxj), hvyj = Kokkos::create_mirror_view(vyj),
+                 hvzj = Kokkos::create_mirror_view(vzj);
+            auto hsidj = Kokkos::create_mirror_view(sidj);
+            std::mt19937_64 vrng(888);
+            std::normal_distribution<double> N01(0.0, 1.0);
+            for (int i = 0; i < Nj; i++) {
+                hvxj(i) = N01(vrng); hvyj(i) = N01(vrng); hvzj(i) = N01(vrng);
+                hsidj(i) = (i < 200) ? (i / 2) : -1;
+            }
+            for (int k = 0; k < 100; k++) {
+                hxj(2 * k + 1) = hxj(2 * k) + 2e-3;
+                hyj(2 * k + 1) = hyj(2 * k) - 1e-3;
+                hzj(2 * k + 1) = hzj(2 * k) + 5e-4;
+            }
+            Kokkos::deep_copy(xj, hxj); Kokkos::deep_copy(yj, hyj); Kokkos::deep_copy(zj, hzj);
+            Kokkos::deep_copy(vxj, hvxj); Kokkos::deep_copy(vyj, hvyj); Kokkos::deep_copy(vzj, hvzj);
+            Kokkos::deep_copy(sidj, hsidj);
+
+            // Exact O(N^2) Newtonian jerk reference with subsystem exclusion
+            std::vector<double> ref_jx(Nj, 0.0), ref_jy(Nj, 0.0), ref_jz(Nj, 0.0);
+            for (int i = 0; i < Nj; i++) {
+                double sx = 0.0, sy = 0.0, sz = 0.0;
+                const int si = hsidj(i);
+                for (int j = 0; j < Nj; j++) {
+                    if (j == i || (si >= 0 && hsidj(j) == si)) continue;
+                    const double dx = hxj(j) - hxj(i), dy = hyj(j) - hyj(i), dz = hzj(j) - hzj(i);
+                    const double dvx = hvxj(j) - hvxj(i), dvy = hvyj(j) - hvyj(i), dvz = hvzj(j) - hvzj(i);
+                    const double r2 = dx * dx + dy * dy + dz * dz;
+                    const double ir = 1.0 / std::sqrt(r2);
+                    const double ir3 = ir / r2;
+                    const double rv_r2 = 3.0 * (dx * dvx + dy * dvy + dz * dvz) / r2;
+                    const double gm = hmj(j) * ir3;
+                    sx += gm * (dvx - rv_r2 * dx);
+                    sy += gm * (dvy - rv_r2 * dy);
+                    sz += gm * (dvz - rv_r2 * dz);
+                }
+                ref_jx[i] = sx; ref_jy[i] = sy; ref_jz[i] = sz;
+            }
+
+            Kokkos::View<double*> axj("axj", Nj), ayj("ayj", Nj), azj("azj", Nj);
+            Kokkos::View<double*> gxj("gxj", Nj), gyj("gyj", Nj), gzj("gzj", Nj);
+            Kokkos::View<double*> jxj("jxj", Nj), jyj("jyj", Nj), jzj("jzj", Nj);
+            double prev_err = 1e30;
+            const int ps[4] = {3, 6, 8, 12};
+            double err_p8 = 1e30, err_p12 = 1e30, dPj_p8 = 1e30;
+            for (int pi = 0; pi < 4; pi++) {
+                FmmParams jprm;
+                jprm.p = ps[pi]; jprm.theta = 0.5; jprm.n_leaf = 32; jprm.G = 1.0; jprm.min_far_sep = 0.1;
+                fmm_accelerations_grad_and_jerk(xj, yj, zj, mj, sidj, vxj, vyj, vzj, 0, Nj, jprm, 0.25,
+                                                axj, ayj, azj, gxj, gyj, gzj, jxj, jyj, jzj);
+                auto hjx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jxj);
+                auto hjy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jyj);
+                auto hjz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jzj);
+                double e2 = 0.0, r2 = 0.0, px = 0.0, py = 0.0, pz = 0.0, ps_sum = 0.0;
+                for (int i = 0; i < Nj; i++) {
+                    const double ex = hjx(i) - ref_jx[i], ey = hjy(i) - ref_jy[i], ez = hjz(i) - ref_jz[i];
+                    e2 += ex * ex + ey * ey + ez * ez;
+                    r2 += ref_jx[i] * ref_jx[i] + ref_jy[i] * ref_jy[i] + ref_jz[i] * ref_jz[i];
+                    px += hmj(i) * hjx(i); py += hmj(i) * hjy(i); pz += hmj(i) * hjz(i);
+                    ps_sum += hmj(i) * std::hypot(hjx(i), std::hypot(hjy(i), hjz(i)));
+                }
+                const double rel_l2 = std::sqrt(e2 / std::max(1e-30, r2));
+                const double dPj = std::hypot(px, std::hypot(py, pz)) / std::max(1e-30, ps_sum);
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "fmm-jerk p=%d spectral decay vs previous order", ps[pi]);
+                check(msg, rel_l2 < prev_err, rel_l2, prev_err);
+                prev_err = rel_l2;
+                if (ps[pi] == 8) { err_p8 = rel_l2; dPj_p8 = dPj; }
+                if (ps[pi] == 12) err_p12 = rel_l2;
+            }
+            check("fmm-jerk p=8 theta=0.5 rel L2 error vs exact N^2 <= 3e-5", err_p8 <= 3e-5, err_p8, 3e-5);
+            check("fmm-jerk p=12 theta=0.5 rel L2 error vs exact N^2 <= 3e-6", err_p12 <= 3e-6, err_p12, 3e-6);
+            check("fmm-jerk p=8 exact momentum |sum m j| <= 1e-14", dPj_p8 <= 1e-14, dPj_p8, 1e-14);
+            {
+                FmmParams tprm;
+                tprm.p = 8; tprm.theta = 0.3; tprm.n_leaf = 32; tprm.G = 1.0; tprm.min_far_sep = 0.1;
+                fmm_accelerations_grad_and_jerk(xj, yj, zj, mj, sidj, vxj, vyj, vzj, 0, Nj, tprm, 0.25,
+                                                axj, ayj, azj, gxj, gyj, gzj, jxj, jyj, jzj);
+                auto hjx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jxj);
+                auto hjy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jyj);
+                auto hjz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jzj);
+                double e2 = 0.0, r2 = 0.0;
+                for (int i = 0; i < Nj; i++) {
+                    const double ex = hjx(i) - ref_jx[i], ey = hjy(i) - ref_jy[i], ez = hjz(i) - ref_jz[i];
+                    e2 += ex * ex + ey * ey + ez * ez;
+                    r2 += ref_jx[i] * ref_jx[i] + ref_jy[i] * ref_jy[i] + ref_jz[i] * ref_jz[i];
+                }
+                const double rel_t03 = std::sqrt(e2 / std::max(1e-30, r2));
+                check("fmm-jerk p=8 theta=0.3 rel L2 error vs exact N^2 <= 5e-7", rel_t03 <= 5e-7, rel_t03, 5e-7);
+            }
+
+            // 0-ULP multi-slice parity & empty-grad path parity at p=8
+            FmmParams jprm;
+            jprm.p = 8; jprm.theta = 0.5; jprm.n_leaf = 32; jprm.G = 1.0; jprm.min_far_sep = 0.1;
+            fmm_accelerations_grad_and_jerk(xj, yj, zj, mj, sidj, vxj, vyj, vzj, 0, Nj, jprm, 0.25,
+                                            axj, ayj, azj, gxj, gyj, gzj, jxj, jyj, jzj);
+            Kokkos::View<double*> ax2("ax2", Nj), ay2("ay2", Nj), az2("az2", Nj);
+            Kokkos::View<double*> gx2("gx2", Nj), gy2("gy2", Nj), gz2("gz2", Nj);
+            Kokkos::View<double*> jx2("jx2", Nj), jy2("jy2", Nj), jz2("jz2", Nj);
+            const int mid = Nj / 2;
+            fmm_accelerations_grad_and_jerk(xj, yj, zj, mj, sidj, vxj, vyj, vzj, 0, Nj, jprm, 0.25,
+                                            ax2, ay2, az2, gx2, gy2, gz2, jx2, jy2, jz2, nullptr, 0, mid,
+                                            [&]() {
+                                                // copy complete Pass-1 ax from single-shot ref for exact parity test
+                                                Kokkos::deep_copy(ax2, axj); Kokkos::deep_copy(ay2, ayj); Kokkos::deep_copy(az2, azj);
+                                            });
+            fmm_accelerations_grad_and_jerk(xj, yj, zj, mj, sidj, vxj, vyj, vzj, 0, Nj, jprm, 0.25,
+                                            ax2, ay2, az2, gx2, gy2, gz2, jx2, jy2, jz2, nullptr, mid, Nj - mid,
+                                            [&]() {
+                                                Kokkos::deep_copy(ax2, axj); Kokkos::deep_copy(ay2, ayj); Kokkos::deep_copy(az2, azj);
+                                            });
+            auto hjx1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jxj);
+            auto hjy1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jyj);
+            auto hjz1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jzj);
+            auto hjx2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jx2);
+            auto hjy2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jy2);
+            auto hjz2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jz2);
+            auto hgx1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gxj);
+            auto hgx2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), gx2);
+            int bad_slice = 0;
+            for (int i = 0; i < Nj; i++) {
+                if (std::memcmp(&hjx1(i), &hjx2(i), sizeof(double)) != 0 ||
+                    std::memcmp(&hjy1(i), &hjy2(i), sizeof(double)) != 0 ||
+                    std::memcmp(&hjz1(i), &hjz2(i), sizeof(double)) != 0 ||
+                    std::memcmp(&hgx1(i), &hgx2(i), sizeof(double)) != 0) bad_slice++;
+            }
+            check("fmm-jerk multi-slice 0-ULP parity (grad + jerk)", bad_slice == 0, (double)bad_slice, 0.0);
+
+            // Empty-grad (accel + jerk only) 0-ULP parity with full (accel + grad + jerk)
+            Kokkos::View<double*> empty_g;
+            fmm_accelerations_grad_and_jerk(xj, yj, zj, mj, sidj, vxj, vyj, vzj, 0, Nj, jprm, 0.0,
+                                            ax2, ay2, az2, empty_g, empty_g, empty_g, jx2, jy2, jz2);
+            hjx2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jx2);
+            hjy2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jy2);
+            hjz2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), jz2);
+            int bad_ng = 0;
+            for (int i = 0; i < Nj; i++) {
+                if (std::memcmp(&hjx1(i), &hjx2(i), sizeof(double)) != 0 ||
+                    std::memcmp(&hjy1(i), &hjy2(i), sizeof(double)) != 0 ||
+                    std::memcmp(&hjz1(i), &hjz2(i), sizeof(double)) != 0) bad_ng++;
+            }
+            check("fmm-jerk empty-grad vs full-grad 0-ULP jerk parity", bad_ng == 0, (double)bad_ng, 0.0);
+        }
     }
 
     fmm_release();

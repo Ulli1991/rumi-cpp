@@ -508,14 +508,14 @@ void timestep_range(Particles& p, int i0, int ni, int j0, int nj, double G, doub
 }
 
 bool compute_timestep_min_only(Particles& p, int start, int count, double G, double soft2, double eta,
-                               int sink_i0, int sink_ni) {
+                               int sink_i0, int sink_ni, bool allow_jerk) {
     if (count <= 1) return true;
     const int s0 = sink_i0 < 0 ? start : sink_i0;
     const int sc = sink_i0 < 0 ? count : std::max(0, sink_ni);
 #ifdef ENABLE_COLLISIONAL
     if (p.collisional) {
         Etas e = etas(eta);
-        if (e.jerk > 0.0 || check_tree()) return false;
+        if ((!allow_jerk && e.jerk > 0.0) || check_tree()) return false;
         const TreeMode mode = tree_mode(count, std::min(tree_dt_min_n > 0 ? tree_dt_min_n : 2048, 2048));
         if (mode == TreeMode::None) return false;
         if (sc > 0) {

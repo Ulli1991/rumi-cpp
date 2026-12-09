@@ -767,12 +767,18 @@ int hhs_fsi_recursive_impl(
             tree_built_for_subset = true;
         } else if (fmm_depth_ok && count >= fmm_threshold) {
             bool want_fmm_fresh = false;
+            double eta_j_fmm = 0.0;
 #ifdef ENABLE_COLLISIONAL
             want_fmm_fresh = (depth == 0 && p.collisional && g_collisional.grad_fresh && g_collisional.eta_grad > 0.0);
+            if (p.collisional) eta_j_fmm = g_collisional.eta_jerk;
 #endif
+            const bool want_fmm_jerk = (eta_j_fmm > 0.0);
             if (use_mpi) {
-                if (compute_timestep_min_only_distributed(*dp, start, count, G, soft2, eta)) {
-                    if (want_fmm_fresh) {
+                if (compute_timestep_min_only_distributed(*dp, start, count, G, soft2, eta, want_fmm_jerk)) {
+                    if (want_fmm_jerk) {
+                        fmm_self_acceleration_and_jerk_distributed(*dp, start, count, G, soft2, want_fmm_fresh, eta_j_fmm);
+                        if (want_fmm_fresh) fmm_fresh_done = true;
+                    } else if (want_fmm_fresh) {
                         fmm_self_acceleration_and_grad_mag_distributed(*dp, start, count, G, soft2);
                         fmm_fresh_done = true;
                     } else {
@@ -784,8 +790,11 @@ int hhs_fsi_recursive_impl(
                     p.pack_vel_range(start, count);
                     compute_timestep_distributed(*dp, start, count, G, soft2, eta);
                 }
-            } else if (compute_timestep_min_only(p, start, count, G, soft2, eta)) {
-                if (want_fmm_fresh) {
+            } else if (compute_timestep_min_only(p, start, count, G, soft2, eta, -1, -1, want_fmm_jerk)) {
+                if (want_fmm_jerk) {
+                    fmm_self_acceleration_and_jerk(p, start, count, G, soft2, want_fmm_fresh, eta_j_fmm);
+                    if (want_fmm_fresh) fmm_fresh_done = true;
+                } else if (want_fmm_fresh) {
                     fmm_self_acceleration_and_grad_mag(p, start, count, G, soft2);
                     fmm_fresh_done = true;
                 } else {
@@ -2108,7 +2117,12 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
         }
 #endif
         g_profiler.start();
-                // Import spatial boundary halo when computing depth-0 pair dt so boundary close encounters across ranks are exact!
+        double let_eta_j = 0.0;
+#ifdef ENABLE_COLLISIONAL
+        if (p.collisional) let_eta_j = g_collisional.eta_jerk;
+#endif
+        bool let_used_min_only = false;
+        // Import spatial boundary halo when computing depth-0 pair dt so boundary close encounters across ranks are exact!
         if (depth == 0 && start_loc == 0 && MPIComm::is_distributed()) {
             double r_halo = 0.05 * dom.domain_span;
 #ifdef ENABLE_COLLISIONAL
@@ -2119,26 +2133,64 @@ int hhs_fsi_domain_let_recursive(DomainParticles& dom, int start_loc, int& count
             // Note: leave `p.N == dom.N_owned`! Owned subsystems are 100% co-located on `[0, dom.N_owned)`, and
             // setting `p.N = src_tot` would let `rebuild_pid_to_idx` map halo ghosts onto `pid_to_idx_`!
             if (count_loc > 0) {
-                if (!compute_timestep_min_only(p, 0, src_tot, G, soft2, eta, 0, count_loc)) {
+                let_used_min_only = compute_timestep_min_only(p, 0, src_tot, G, soft2, eta, 0, count_loc, let_eta_j > 0.0);
+                if (!let_used_min_only) {
                     timestep_range(p, 0, count_loc, 0, src_tot, G, soft2, eta);
                 }
             }
             dom.clear_halo();
         } else if (count_loc > 1) {
-            if (!compute_timestep_min_only(p, start_loc, count_loc, G, soft2, eta)) {
+            let_used_min_only = compute_timestep_min_only(p, start_loc, count_loc, G, soft2, eta, -1, -1, let_eta_j > 0.0);
+            if (!let_used_min_only) {
                 compute_timestep_subset(p, start_loc, count_loc, G, soft2, eta);
             }
         } else if (count_loc == 1) {
             init_timesteps_max(p, start_loc, 1);
         }
 
-        // Collective LET-FMM Pass-1 acceleration (+ Pass-2 `GRAD_FRESH` at depth == 0 when enabled!)
+        // Collective LET-FMM Pass-1 acceleration (+ Pass-2 `GRAD_FRESH` at depth == 0 + exact FMM-jerk when enabled!)
         const FmmParams prm_dt = make_let_hhs_fmm_params(p, G, soft2);
         bool want_fresh = false;
 #ifdef ENABLE_COLLISIONAL
         want_fresh = (depth == 0 && p.collisional && g_collisional.grad_fresh && g_collisional.eta_grad > 0.0);
 #endif
-        if (want_fresh) {
+        int any_need_let_jerk = (let_used_min_only && let_eta_j > 0.0) ? 1 : 0;
+#ifdef USE_MPI
+        if (MPIComm::is_distributed()) {
+            int g_need = 0;
+            MPI_CHECK(MPI_Allreduce(&any_need_let_jerk, &g_need, 1, MPI_INT, MPI_MAX, MPIComm::comm()));
+            any_need_let_jerk = g_need;
+        }
+#endif
+        if (any_need_let_jerk) {
+            Kokkos::View<double*> empty_v;
+            fmm_let_subset_accelerations_grad_and_jerk(dom, start_loc, count_loc, prm_dt, GRAD_COEFF,
+                                                       want_fresh ? p.scratch1 : empty_v,
+                                                       want_fresh ? p.scratch2 : empty_v,
+                                                       want_fresh ? p.scratch3 : empty_v,
+                                                       p.scratch4, p.scratch5, p.scratch6);
+#ifdef ENABLE_COLLISIONAL
+            if (p.collisional && count_loc > 0) {
+                RawView ax{p.ax.data()}, ay{p.ay.data()}, az{p.az.data()};
+                RawView jx{p.scratch4.data()}, jy{p.scratch5.data()}, jz{p.scratch6.data()};
+                RawView gx{p.scratch1.data()}, gy{p.scratch2.data()}, gz{p.scratch3.data()};
+                RawView gm{p.grad_mag.data()}, pdt{p.dt_adapt.data()};
+                const double ej = let_eta_j;
+                small_for("let_grad_jerk_clamp", count_loc, KOKKOS_LAMBDA(int ii) {
+                    const int i = start_loc + ii;
+                    if (want_fresh) {
+                        const double dgx = gx(i), dgy = gy(i), dgz = gz(i);
+                        gm(i) = Kokkos::sqrt(dgx * dgx + dgy * dgy + dgz * dgz);
+                    }
+                    if (ej > 0.0) {
+                        const double a_mag = Kokkos::sqrt(ax(i) * ax(i) + ay(i) * ay(i) + az(i) * az(i));
+                        const double j_mag = Kokkos::sqrt(jx(i) * jx(i) + jy(i) * jy(i) + jz(i) * jz(i));
+                        if (j_mag > EPS && a_mag > EPS) pdt(i) = Kokkos::fmin(pdt(i), ej * a_mag / j_mag);
+                    }
+                });
+            }
+#endif
+        } else if (want_fresh) {
             fmm_let_subset_accelerations_and_gradient(dom, start_loc, count_loc, prm_dt, GRAD_COEFF,
                                                       p.scratch1, p.scratch2, p.scratch3);
 #ifdef ENABLE_COLLISIONAL

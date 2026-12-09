@@ -67,6 +67,21 @@ void fmm_accelerations_and_gradient(
     int sink_i0 = -1, int sink_n = -1,
     const std::function<void()>& sync_pass1_acc = {});
 
+// Fused Pass-1 FMM accelerations + optional Pass-2A analytical gradient + Pass-2B exact Newtonian jerk
+// (j_i = da_i/dt = G H_i v_i + G grad Phi_{dipole(m_j v_j)}) on the SAME frozen tree & MAC lists:
+//   - If ogx is non-empty: computes Pass-2A gradient (scaled by coeff_dt2) into ogx..ogz.
+//   - Always computes Pass-2B Newtonian jerk (j_i, unscaled) from vx..vz into ojx..ojz.
+void fmm_accelerations_grad_and_jerk(
+    const Kokkos::View<double*>& x, const Kokkos::View<double*>& y, const Kokkos::View<double*>& z,
+    const Kokkos::View<double*>& m, const Kokkos::View<int*>& sid,
+    const Kokkos::View<double*>& vx, const Kokkos::View<double*>& vy, const Kokkos::View<double*>& vz,
+    int i0, int n, const FmmParams& prm, double coeff_dt2,
+    Kokkos::View<double*> ax, Kokkos::View<double*> ay, Kokkos::View<double*> az,
+    Kokkos::View<double*> ogx, Kokkos::View<double*> ogy, Kokkos::View<double*> ogz,
+    Kokkos::View<double*> ojx, Kokkos::View<double*> ojy, Kokkos::View<double*> ojz,
+    FmmStats* stats = nullptr, int sink_i0 = -1, int sink_n = -1,
+    const std::function<void()>& sync_pass1_acc = {});
+
 // Conservative FMM gravitational potential phi(i) = -G sum_{j != i} m_j w(|x_i - x_j|) on [sink_i0, sink_i0+sink_n)
 // (or [i0, i0+n) when sink_i0 < 0). Near-field pairs (including all pairs within min_far_sep and all binaries/subsystems)
 // use exact fp64 (-G m_j / r_ij or -G m_j spline_w(r_ij^2)); far-field cells use the degree-p solid-harmonic local
