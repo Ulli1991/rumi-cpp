@@ -61,6 +61,7 @@ struct DeviceStaging {
         }
     }
     void upload_idx(int n) {
+        if (host) return;
         if constexpr (kHostAccessibleDevice) {
             (void)n;
             return;
@@ -69,6 +70,7 @@ struct DeviceStaging {
               Kokkos::subview(h_idx_mirror, Kokkos::make_pair(0, n)));
     }
     void upload_buf(size_t n) {
+        if (host) return;
         if constexpr (kHostAccessibleDevice) {
             (void)n;
             return;
@@ -77,6 +79,7 @@ struct DeviceStaging {
               Kokkos::subview(h_buf_mirror, Kokkos::make_pair((size_t)0, n)));
     }
     void download_buf(size_t n) {
+        if (host) return;
         if constexpr (kHostAccessibleDevice) {
             (void)n;
             if (!host_exec()) Kokkos::DefaultExecutionSpace().fence("DeviceStaging::download_buf");

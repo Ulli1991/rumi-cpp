@@ -46,6 +46,7 @@
 #include "n2_kernels.h"
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -55,8 +56,29 @@ namespace dtt {
 constexpr int LEAF = 8;           // points per leaf
 constexpr int NB = 15;            // node record: key box lo[3] hi[3], position box lo[3] hi[3] ... see below
 constexpr int STACK = 64;
-// node record layout: [0..2] position lo, [3..5] position hi, [6..8] velocity lo, [9..11] velocity hi, [12] m max,
-// [13] m min, [14] k min of the tidal-sampling step (1e300 without it) (empty node: lo = +inf, hi = -inf)
+// node record layout (outward-rounded FP32, 60 B/node): [0..2] position lo, [3..5] position hi,
+// [6..8] velocity lo, [9..11] velocity hi, [12] m max, [13] m min, [14] k min of the tidal-sampling step
+// (empty node: lo = +FLT_MAX, hi = -FLT_MAX, m_max = -1.0f)
+
+KOKKOS_INLINE_FUNCTION float d2f_dn(double x) {
+#if defined(__CUDA_ARCH__)
+    return __double2float_rd(x);
+#else
+    float f = (float)x;
+    if ((double)f > x) f = std::nextafter(f, -INFINITY);
+    return f;
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION float d2f_up(double x) {
+#if defined(__CUDA_ARCH__)
+    return __double2float_ru(x);
+#else
+    float f = (float)x;
+    if ((double)f < x) f = std::nextafter(f, INFINITY);
+    return f;
+#endif
+}
 
 KOKKOS_INLINE_FUNCTION uint64_t spread21(uint64_t v) {
     v &= 0x1fffffULL;
@@ -68,7 +90,7 @@ KOKKOS_INLINE_FUNCTION uint64_t spread21(uint64_t v) {
     return v;
 }
 
-// Squared distance from a point to a box, and to the box's farthest corner
+// Squared distance from a point to a box, and to the box's farthest corner (FP64 / mixed overloads for diag & descent)
 KOKKOS_INLINE_FUNCTION void box_dist2(const double* lo, const double* hi, double px, double py, double pz, double& dmin2,
                                       double& dmax2) {
     const double p[3] = {px, py, pz};
@@ -79,6 +101,44 @@ KOKKOS_INLINE_FUNCTION void box_dist2(const double* lo, const double* hi, double
         const double f = Kokkos::fmax(Kokkos::fabs(a), Kokkos::fabs(b));
         dmin2 += g * g; dmax2 += f * f;
     }
+}
+
+KOKKOS_INLINE_FUNCTION void box_dist2(const float* lo, const float* hi, double px, double py, double pz, double& dmin2,
+                                      double& dmax2) {
+    const double p[3] = {px, py, pz};
+    dmin2 = 0.0; dmax2 = 0.0;
+    for (int d = 0; d < 3; d++) {
+        const double a = (double)lo[d] - p[d], b = p[d] - (double)hi[d];
+        const double g = Kokkos::fmax(Kokkos::fmax(a, b), 0.0);
+        const double f = Kokkos::fmax(Kokkos::fabs(a), Kokkos::fabs(b));
+        dmin2 += g * g; dmax2 += f * f;
+    }
+}
+
+// Conservative FP32 squared distance from sink interval [p_lo, p_hi] to outward-rounded FP32 box [lo, hi]
+KOKKOS_INLINE_FUNCTION void box_dist2_f32(const float* __restrict__ lo, const float* __restrict__ hi,
+                                          const float* __restrict__ p_lo, const float* __restrict__ p_hi,
+                                          float& dmin2, float& dmax2) {
+    float mn2 = 0.0f, mx2 = 0.0f;
+    for (int d = 0; d < 3; d++) {
+        const float a_lo = lo[d] - p_hi[d], b_lo = p_lo[d] - hi[d];
+        const float g = Kokkos::fmax(Kokkos::fmax(a_lo, b_lo), 0.0f);
+        const float f = Kokkos::fmax(Kokkos::fabs(p_hi[d] - lo[d]), Kokkos::fabs(hi[d] - p_lo[d]));
+        mn2 += g * g;
+        mx2 += f * f;
+    }
+    dmin2 = mn2 * (1.0f - 1e-5f);
+    dmax2 = mx2 * (1.0f + 1e-5f);
+}
+
+KOKKOS_INLINE_FUNCTION float box_dmin2_f32(const float* __restrict__ lo, const float* __restrict__ hi,
+                                           const float* __restrict__ p_lo, const float* __restrict__ p_hi) {
+    float mn2 = 0.0f;
+    for (int d = 0; d < 3; d++) {
+        const float g = Kokkos::fmax(Kokkos::fmax(lo[d] - p_hi[d], p_lo[d] - hi[d]), 0.0f);
+        mn2 += g * g;
+    }
+    return mn2;
 }
 
 // f(-x) = 1 - x / (1 + sqrt(1 + x^2)) for x >= 0, without cancellation
@@ -106,12 +166,57 @@ KOKKOS_INLINE_FUNCTION double dt_lower_bound(double r2lo, double r2hi, double so
     return (1.0 - 1e-6) * Kokkos::fmin(lb_ff, lb_fb);
 }
 
+// Conservative FP32 fneg(x) and dt_lower_bound using fast rsqrt_f32_normal (leaves remain exact FP64 -> 0-ULP).
+KOKKOS_INLINE_FUNCTION float fneg_f32(float x) {
+    if (!(x >= 0.0f)) return 0.0f;
+    if (x > 1e8f) return 1.0f / (1.0f + x);   // strictly <= fneg(x) for all x > 0, avoids x*x overflow
+    const float x2p1 = 1.0f + x * x;
+    const float s = x2p1 * rsqrt_f32_normal(x2p1);
+    return (1.0f + 1.0f / (s + x)) / (1.0f + s);
+}
+
+KOKKOS_INLINE_FUNCTION float dt_lower_bound_f32(float r2lo, float r2hi, float soft2, float mlo, float mhi,
+                                                float vlo, float vhi, float G, float eta_ff, float eta_fb) {
+    const float r2ls = r2lo + soft2;
+    const float r2hs = r2hi + soft2;
+    if (!(r2ls > 1e-34f) || !(vhi >= vlo) || !(r2hs < 1e34f)) return 0.0f;
+    const float irs = rsqrt_f32_normal(r2ls);
+    const float rs = r2ls * irs;
+    const float rh = r2hs * rsqrt_f32_normal(r2hs);
+    const float gmh = G * mhi + 1e-30f;
+    const float gml = G * mlo + 1e-30f;
+    const float v2le = vlo * vlo + 1e-30f;
+    const float v2he = vhi * vhi + 1e-30f;
+    const float ivle = rsqrt_f32_normal(v2le);
+    const float ivhe = rsqrt_f32_normal(v2he);
+    const float rsgmh = rs * gmh;
+    const float rhgml = rh * gml;
+    if (!(rsgmh > 1e-36f) || !(rhgml > 1e-36f)) return 0.0f;
+    const float T = r2ls * rsqrt_f32_normal(rsgmh);
+    float lb_ff = eta_ff * T * fneg_f32(1.5f * eta_ff * vhi * T * irs);
+    lb_ff -= 1e-12f * eta_ff * (r2hs * rsqrt_f32_normal(rhgml));
+    const float c = eta_fb * gmh * irs;
+    const float h_lo = eta_fb * rs * ivle * fneg_f32(eta_fb + c * (ivle * ivle));
+    const float h_hi = eta_fb * rs * ivhe * fneg_f32(eta_fb + c * (ivhe * ivhe));
+    const float lb_fb = Kokkos::fmin(h_lo, h_hi) - 1e-12f * eta_fb * rh * ivle;
+    const float lb = (1.0f - 1e-4f) * Kokkos::fmin(lb_ff, lb_fb);
+    return (lb > 0.0f) ? lb : 0.0f;
+}
+
 // Lower bound of the tidal-sampling step of sink (k_i, m_i, f_i) over sources with k >= kmin, m <= mmax at softened
 // distance >= sqrt(r2lo + soft2) (derivation at the top of this file)
 KOKKOS_INLINE_FUNCTION double tidal_lower_bound(double r2lo, double soft2, double ki, double mi, double fi, double kmin,
                                                 double mmax) {
     const double r2 = r2lo + soft2;
     return Kokkos::fmax((1.0 - 1e-6) * Kokkos::fmin(ki / mmax, kmin / mi) * r2 * Kokkos::sqrt(r2), fi);
+}
+
+KOKKOS_INLINE_FUNCTION float tidal_lower_bound_f32(float r2lo, float soft2, float ki_dn, float mi_up, float fi_dn,
+                                                   float kmin, float mmax) {
+    const float r2 = r2lo + soft2;
+    if (!(r2 > 1e-34f)) return fi_dn;
+    const float r3 = r2 * (r2 * rsqrt_f32_normal(r2));
+    return Kokkos::fmax((1.0f - 1e-4f) * Kokkos::fmin(ki_dn / mmax, kmin / mi_up) * r3, fi_dn);
 }
 
 // Source set of one tree: points sorted by the Morton key of (kx, ky, kz) = positions (position tree) or pair
@@ -124,7 +229,7 @@ struct PointTree {
     Kokkos::View<double*, Mem> px, py, pz, vx, vy, vz, m, k, kf;   // k, kf: tidal-sampling step (has_k)
     bool has_k = false;
     Kokkos::View<int*, Mem> idx;          // sorted position -> particle index
-    Kokkos::View<double**, Kokkos::LayoutRight, Mem> node;
+    Kokkos::View<float**, Kokkos::LayoutRight, Mem> node;
     Kokkos::View<uint64_t*, Mem> key;
     Kokkos::View<int*, Mem> perm;
 
@@ -136,7 +241,7 @@ struct PointTree {
             perm = Kokkos::View<int*, Mem>("dtt_perm", c);
             key = Kokkos::View<uint64_t*, Mem>("dtt_key", c);
         }
-        if ((int)node.extent(0) < 2 * P) node = Kokkos::View<double**, Kokkos::LayoutRight, Mem>("dtt_node", 2 * P, NB);
+        if ((int)node.extent(0) < 2 * P) node = Kokkos::View<float**, Kokkos::LayoutRight, Mem>("dtt_node", 2 * P, NB);
     }
 
     // Points j0 .. j0 + nj - 1 of the particle arrays (pointers accessible from Exec); by_velocity: key on (vx, vy, vz).
@@ -160,20 +265,20 @@ struct PointTree {
         const double* KY = by_velocity ? VY : Y;
         const double* KZ = by_velocity ? VZ : Z;
         double lo[3], hi[3];
-        Kokkos::parallel_reduce("dtt_bbox", Kokkos::RangePolicy<Exec>(0, n),
-            KOKKOS_LAMBDA(int k, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2) {
-                const int j = j0 + k;
-                a0 = Kokkos::fmin(a0, KX[j]); a1 = Kokkos::fmin(a1, KY[j]); a2 = Kokkos::fmin(a2, KZ[j]);
-                b0 = Kokkos::fmax(b0, KX[j]); b1 = Kokkos::fmax(b1, KY[j]); b2 = Kokkos::fmax(b2, KZ[j]);
-            }, Kokkos::Min<double>(lo[0]), Kokkos::Min<double>(lo[1]), Kokkos::Min<double>(lo[2]),
-               Kokkos::Max<double>(hi[0]), Kokkos::Max<double>(hi[1]), Kokkos::Max<double>(hi[2]));
         double mv[3] = {0, 0, 0}, s2 = 0, s2c = 0, ncore = 0;
         if (vclass) {
-            Kokkos::parallel_reduce("dtt_vmean", Kokkos::RangePolicy<Exec>(0, n),
-                KOKKOS_LAMBDA(int k, double& a, double& b, double& c, double& q) {
+            // Fused 1-pass bbox + velocity mean/variance reduction
+            Kokkos::parallel_reduce("dtt_bbox_vmean", Kokkos::RangePolicy<Exec>(0, n),
+                KOKKOS_LAMBDA(int k, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2,
+                              double& m0, double& m1, double& m2, double& q) {
                     const int j = j0 + k;
-                    a += VX[j]; b += VY[j]; c += VZ[j]; q += VX[j] * VX[j] + VY[j] * VY[j] + VZ[j] * VZ[j];
-                }, mv[0], mv[1], mv[2], s2);
+                    a0 = Kokkos::fmin(a0, KX[j]); a1 = Kokkos::fmin(a1, KY[j]); a2 = Kokkos::fmin(a2, KZ[j]);
+                    b0 = Kokkos::fmax(b0, KX[j]); b1 = Kokkos::fmax(b1, KY[j]); b2 = Kokkos::fmax(b2, KZ[j]);
+                    const double vxj = VX[j], vyj = VY[j], vzj = VZ[j];
+                    m0 += vxj; m1 += vyj; m2 += vzj; q += vxj * vxj + vyj * vyj + vzj * vzj;
+                }, Kokkos::Min<double>(lo[0]), Kokkos::Min<double>(lo[1]), Kokkos::Min<double>(lo[2]),
+                   Kokkos::Max<double>(hi[0]), Kokkos::Max<double>(hi[1]), Kokkos::Max<double>(hi[2]),
+                   mv[0], mv[1], mv[2], s2);
             for (double& v : mv) v /= n;
             s2 = std::fmax(0.0, s2 / n - (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]));
             const double cut2 = 9.0 * s2, c0 = mv[0], c1 = mv[1], c2 = mv[2];
@@ -183,6 +288,14 @@ struct PointTree {
                     const double ux = VX[j] - c0, uy = VY[j] - c1, uz = VZ[j] - c2, u2 = ux * ux + uy * uy + uz * uz;
                     if (u2 <= cut2) { q += u2; c += 1.0; }
                 }, s2c, ncore);
+        } else {
+            Kokkos::parallel_reduce("dtt_bbox", Kokkos::RangePolicy<Exec>(0, n),
+                KOKKOS_LAMBDA(int k, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2) {
+                    const int j = j0 + k;
+                    a0 = Kokkos::fmin(a0, KX[j]); a1 = Kokkos::fmin(a1, KY[j]); a2 = Kokkos::fmin(a2, KZ[j]);
+                    b0 = Kokkos::fmax(b0, KX[j]); b1 = Kokkos::fmax(b1, KY[j]); b2 = Kokkos::fmax(b2, KZ[j]);
+                }, Kokkos::Min<double>(lo[0]), Kokkos::Min<double>(lo[1]), Kokkos::Min<double>(lo[2]),
+                   Kokkos::Max<double>(hi[0]), Kokkos::Max<double>(hi[1]), Kokkos::Max<double>(hi[2]));
         }
         for (int d = 0; d < 3; d++) vmean[d] = mv[d];
         vsig = std::sqrt(s2);
@@ -223,11 +336,20 @@ struct PointTree {
         auto nd = node;
         const int nn = n, PP = P;
         Kokkos::parallel_for("dtt_leaves", Kokkos::RangePolicy<Exec>(0, P), KOKKOS_LAMBDA(int l) {
+            const int k0 = l * LEAF;
+            const int k1 = Kokkos::min(nn, (l + 1) * LEAF);
+            if (k1 <= k0) {
+                for (int d = 0; d < 3; d++) {
+                    nd(PP + l, d) = FLT_MAX; nd(PP + l, 3 + d) = -FLT_MAX;
+                    nd(PP + l, 6 + d) = FLT_MAX; nd(PP + l, 9 + d) = -FLT_MAX;
+                }
+                nd(PP + l, 12) = -1.0f; nd(PP + l, 13) = FLT_MAX; nd(PP + l, 14) = FLT_MAX;
+                return;
+            }
             double r[NB];
             for (int d = 0; d < 3; d++) { r[d] = r[6 + d] = 1e300; r[3 + d] = r[9 + d] = -1e300; }
             r[12] = -1e300; r[13] = 1e300; r[14] = 1e300;
-            const int k1 = Kokkos::min(nn, (l + 1) * LEAF);
-            for (int k = l * LEAF; k < k1; k++) {
+            for (int k = k0; k < k1; k++) {
                 if (K) r[14] = Kokkos::fmin(r[14], k_(k));
                 const double q[6] = {px_(k), py_(k), pz_(k), vx_(k), vy_(k), vz_(k)};
                 for (int d = 0; d < 3; d++) {
@@ -236,7 +358,15 @@ struct PointTree {
                 }
                 r[12] = Kokkos::fmax(r[12], m_(k)); r[13] = Kokkos::fmin(r[13], m_(k));
             }
-            for (int a = 0; a < NB; a++) nd(PP + l, a) = r[a];
+            for (int d = 0; d < 3; d++) {
+                nd(PP + l, d)     = d2f_dn(r[d]);
+                nd(PP + l, 3 + d) = d2f_up(r[3 + d]);
+                nd(PP + l, 6 + d) = d2f_dn(r[6 + d]);
+                nd(PP + l, 9 + d) = d2f_up(r[9 + d]);
+            }
+            nd(PP + l, 12) = d2f_up(r[12]);
+            nd(PP + l, 13) = d2f_dn(r[13]);
+            nd(PP + l, 14) = d2f_dn(r[14]);
         });
         for (int lev = nlev - 1; lev >= 0; lev--) {
             const int b = 1 << lev;
@@ -309,11 +439,21 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
             npair += k1 - k0;
         };
         // 1. the leaf of the position tree nearest to the sink: a first estimate of the minimum
+        const float px_lo[3] = {d2f_dn(xi), d2f_dn(yi), d2f_dn(zi)};
+        const float px_hi[3] = {d2f_up(xi), d2f_up(yi), d2f_up(zi)};
+        const float pv_lo[3] = {d2f_dn(ui), d2f_dn(vi), d2f_dn(wi)};
+        const float pv_hi[3] = {d2f_up(ui), d2f_up(vi), d2f_up(wi)};
+        const float mi_dn = d2f_dn(mi), mi_up = d2f_up(mi);
+        const float ki_dn = d2f_dn(ki), fi_dn = d2f_dn(fi);
+        const float Gf = (float)G, soft2_f = d2f_dn(soft2), eff_f = (float)eff, efb_f = (float)efb;
+        const float* __restrict__ tn_p = tn.data();
+        const float* __restrict__ vn_p = vn.data();
         int c = 1;
         while (c < TP) {
-            double a2, b2, f;
-            box_dist2(&tn(2 * c, 0), &tn(2 * c, 3), xi, yi, zi, a2, f);
-            box_dist2(&tn(2 * c + 1, 0), &tn(2 * c + 1, 3), xi, yi, zi, b2, f);
+            const float* cL = tn_p + (size_t)(2 * c) * NB;
+            const float* cR = tn_p + (size_t)(2 * c + 1) * NB;
+            const float a2 = box_dmin2_f32(cL, cL + 3, px_lo, px_hi);
+            const float b2 = box_dmin2_f32(cR, cR + 3, px_lo, px_hi);
             c = (b2 < a2) ? 2 * c + 1 : 2 * c;
         }
         const int leaf0 = c;
@@ -331,9 +471,10 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
         double Vc = vsig;
         if (mn < 1e29 && vtyp > 0.0) {
             const double rc = mn * (2.0 + efb) * vtyp / efb;
-            Vc = Kokkos::fmin(Vc, vcf * 2.0 * G * (mi + tn(1, 12)) * mn / (rc * rc));
+            Vc = Kokkos::fmin(Vc, vcf * 2.0 * G * (mi + (double)tn_p[NB + 12]) * mn / (rc * rc));
         }
-        const double VcB = Vc * (1.0 + 1e-9);
+        const float Vc_f = d2f_dn(Vc);
+        const float VcB_f = d2f_up(Vc * (1.0 + 1e-5));
         int stack[STACK];
         // 3. velocity tree: members with |dv| < V_c
         if (Vc > 0.0 && Vn > 0) {
@@ -341,16 +482,19 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
             stack[sp++] = 1;
             while (sp > 0) {
                 const int c2 = stack[--sp];
-                if (vn(c2, 12) < 0.0) continue;   // empty
-                double v2lo, v2hi, r2lo, r2hi;
-                box_dist2(&vn(c2, 6), &vn(c2, 9), ui, vi, wi, v2lo, v2hi);
-                const double vlo = Kokkos::sqrt(v2lo);
-                if (!(vlo < VcB)) continue;
-                box_dist2(&vn(c2, 0), &vn(c2, 3), xi, yi, zi, r2lo, r2hi);
-                double lb = dt_lower_bound(r2lo, r2hi, soft2, mi + vn(c2, 13), mi + vn(c2, 12), vlo,
-                                           Kokkos::fmin(Kokkos::sqrt(v2hi), VcB), G, eff, efb);
-                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound(r2lo, soft2, ki, mi, fi, vn(c2, 14), vn(c2, 12)));
-                if (lb >= mn) continue;
+                const float* nd = vn_p + (size_t)c2 * NB;
+                if (nd[12] < 0.0f) continue;   // empty
+                float v2lo, v2hi, r2lo, r2hi;
+                box_dist2_f32(nd + 6, nd + 9, pv_lo, pv_hi, v2lo, v2hi);
+                const float vlo = (v2lo > 1e-36f) ? (v2lo * rsqrt_f32_normal(v2lo)) : 0.0f;
+                if (!(vlo < VcB_f)) continue;
+                box_dist2_f32(nd, nd + 3, px_lo, px_hi, r2lo, r2hi);
+                const float vhi_raw = (v2hi > 1e-36f) ? (v2hi * rsqrt_f32_normal(v2hi)) : Kokkos::sqrt(v2hi);
+                const float mlo = mi_dn + nd[13];
+                const float mhi = (mi_up + nd[12]) * (1.0f + 1e-6f);
+                float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, Kokkos::fmin(vhi_raw, VcB_f), Gf, eff_f, efb_f);
+                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound_f32(r2lo, soft2_f, ki_dn, mi_up, fi_dn, nd[14], nd[12]));
+                if ((double)lb >= mn) continue;
                 if (c2 >= VP) {
                     const int l = c2 - VP;
                     eval(vpx.data(), vpy.data(), vpz.data(), vvx.data(), vvy.data(), vvz.data(), vm.data(), vk.data(),
@@ -369,23 +513,29 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
             stack[sp++] = 1;
             while (sp > 0) {
                 const int c2 = stack[--sp];
-                if (c2 == leaf0 || tn(c2, 12) < 0.0) continue;
-                double v2lo, v2hi, r2lo, r2hi;
-                box_dist2(&tn(c2, 0), &tn(c2, 3), xi, yi, zi, r2lo, r2hi);
-                box_dist2(&tn(c2, 6), &tn(c2, 9), ui, vi, wi, v2lo, v2hi);
-                const double vlo = Kokkos::fmax(Kokkos::sqrt(v2lo), Vc), vhi = Kokkos::sqrt(v2hi);
+                const float* nd = tn_p + (size_t)c2 * NB;
+                if (c2 == leaf0 || nd[12] < 0.0f) continue;
+                float v2lo, v2hi, r2lo, r2hi;
+                box_dist2_f32(nd, nd + 3, px_lo, px_hi, r2lo, r2hi);
+                box_dist2_f32(nd + 6, nd + 9, pv_lo, pv_hi, v2lo, v2hi);
+                const float vlo_raw = (v2lo > 1e-36f) ? (v2lo * rsqrt_f32_normal(v2lo)) : 0.0f;
+                const float vlo = Kokkos::fmax(vlo_raw, Vc_f);
+                const float vhi = (v2hi > 1e-36f) ? (v2hi * rsqrt_f32_normal(v2hi)) : Kokkos::sqrt(v2hi);
                 if (vlo > vhi) continue;   // all members slower than V_c: found by the velocity tree
-                double lb = dt_lower_bound(r2lo, r2hi, soft2, mi + tn(c2, 13), mi + tn(c2, 12), vlo, vhi, G, eff, efb);
-                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound(r2lo, soft2, ki, mi, fi, tn(c2, 14), tn(c2, 12)));
-                if (lb >= mn) continue;
+                const float mlo = mi_dn + nd[13];
+                const float mhi = (mi_up + nd[12]) * (1.0f + 1e-6f);
+                float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, vhi, Gf, eff_f, efb_f);
+                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound_f32(r2lo, soft2_f, ki_dn, mi_up, fi_dn, nd[14], nd[12]));
+                if ((double)lb >= mn) continue;
                 if (c2 >= TP) {
                     const int l = c2 - TP;
                     eval(tpx.data(), tpy.data(), tpz.data(), tvx.data(), tvy.data(), tvz.data(), tm.data(), tk.data(),
                          tkf.data(), tidx.data(), l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF));
                 } else if (sp + 2 <= STACK) {
-                    double a2, b2, f;
-                    box_dist2(&tn(2 * c2, 0), &tn(2 * c2, 3), xi, yi, zi, a2, f);
-                    box_dist2(&tn(2 * c2 + 1, 0), &tn(2 * c2 + 1, 3), xi, yi, zi, b2, f);
+                    const float* cL = tn_p + (size_t)(2 * c2) * NB;
+                    const float* cR = tn_p + (size_t)(2 * c2 + 1) * NB;
+                    const float a2 = box_dmin2_f32(cL, cL + 3, px_lo, px_hi);
+                    const float b2 = box_dmin2_f32(cR, cR + 3, px_lo, px_hi);
                     if (a2 <= b2) { stack[sp++] = 2 * c2 + 1; stack[sp++] = 2 * c2; }
                     else { stack[sp++] = 2 * c2; stack[sp++] = 2 * c2 + 1; }
                 } else {
@@ -460,30 +610,44 @@ void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0,
             }
         };
 
+        const float px_lo[3] = {d2f_dn(xi), d2f_dn(yi), d2f_dn(zi)};
+        const float px_hi[3] = {d2f_up(xi), d2f_up(yi), d2f_up(zi)};
+        const float pv_lo[3] = {d2f_dn(ui), d2f_dn(vi), d2f_dn(wi)};
+        const float pv_hi[3] = {d2f_up(ui), d2f_up(vi), d2f_up(wi)};
+        const float mi_dn = d2f_dn(mi), mi_up = d2f_up(mi);
+        const float ki_dn = d2f_dn(ki), fi_dn = d2f_dn(fi);
+        const float Gf = (float)G, soft2_f = d2f_dn(soft2), eff_f = (float)eff, efb_f = (float)efb;
+        const float* __restrict__ tn_p = tn.data();
+        const float* __restrict__ vn_p = vn.data();
+
         const double ux = ui - vmx, uy = vi - vmy, uz = wi - vmz;
         const double vtyp = Kokkos::sqrt(ux * ux + uy * uy + uz * uz) + 2.0 * vsig;
         double Vc = vsig;
         if (thr < 1e29 && vtyp > 0.0) {
             const double rc = thr * (2.0 + efb) * vtyp / efb;
-            if (rc > 0.0) Vc = Kokkos::fmin(Vc, vcf * 2.0 * G * (mi + tn(1, 12)) * thr / (rc * rc));
+            if (rc > 0.0) Vc = Kokkos::fmin(Vc, vcf * 2.0 * G * (mi + (double)tn_p[NB + 12]) * thr / (rc * rc));
         }
-        const double VcB = Vc * (1.0 + 1e-9);
+        const float Vc_f = d2f_dn(Vc);
+        const float VcB_f = d2f_up(Vc * (1.0 + 1e-5));
         int stack[STACK];
         if (Vc > 0.0 && Vn > 0) {
             int sp = 0;
             stack[sp++] = 1;
             while (sp > 0) {
                 const int c2 = stack[--sp];
-                if (vn(c2, 12) < 0.0) continue;
-                double v2lo, v2hi, r2lo, r2hi;
-                box_dist2(&vn(c2, 6), &vn(c2, 9), ui, vi, wi, v2lo, v2hi);
-                const double vlo = Kokkos::sqrt(v2lo);
-                if (!(vlo < VcB)) continue;
-                box_dist2(&vn(c2, 0), &vn(c2, 3), xi, yi, zi, r2lo, r2hi);
-                double lb = dt_lower_bound(r2lo, r2hi, soft2, mi + vn(c2, 13), mi + vn(c2, 12), vlo,
-                                           Kokkos::fmin(Kokkos::sqrt(v2hi), VcB), G, eff, efb);
-                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound(r2lo, soft2, ki, mi, fi, vn(c2, 14), vn(c2, 12)));
-                if (lb > thr) continue;
+                const float* nd = vn_p + (size_t)c2 * NB;
+                if (nd[12] < 0.0f) continue;
+                float v2lo, v2hi, r2lo, r2hi;
+                box_dist2_f32(nd + 6, nd + 9, pv_lo, pv_hi, v2lo, v2hi);
+                const float vlo = (v2lo > 1e-36f) ? (v2lo * rsqrt_f32_normal(v2lo)) : 0.0f;
+                if (!(vlo < VcB_f)) continue;
+                box_dist2_f32(nd, nd + 3, px_lo, px_hi, r2lo, r2hi);
+                const float vhi_raw = (v2hi > 1e-36f) ? (v2hi * rsqrt_f32_normal(v2hi)) : Kokkos::sqrt(v2hi);
+                const float mlo = mi_dn + nd[13];
+                const float mhi = (mi_up + nd[12]) * (1.0f + 1e-6f);
+                float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, Kokkos::fmin(vhi_raw, VcB_f), Gf, eff_f, efb_f);
+                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound_f32(r2lo, soft2_f, ki_dn, mi_up, fi_dn, nd[14], nd[12]));
+                if ((double)lb > thr) continue;
                 if (c2 >= VP) {
                     const int l = c2 - VP;
                     eval_leaf(vpx.data(), vpy.data(), vpz.data(), vvx.data(), vvy.data(), vvz.data(), vm.data(),
@@ -500,15 +664,20 @@ void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0,
             stack[sp++] = 1;
             while (sp > 0) {
                 const int c2 = stack[--sp];
-                if (tn(c2, 12) < 0.0) continue;
-                double v2lo, v2hi, r2lo, r2hi;
-                box_dist2(&tn(c2, 0), &tn(c2, 3), xi, yi, zi, r2lo, r2hi);
-                box_dist2(&tn(c2, 6), &tn(c2, 9), ui, vi, wi, v2lo, v2hi);
-                const double vlo = Kokkos::fmax(Kokkos::sqrt(v2lo), Vc), vhi = Kokkos::sqrt(v2hi);
+                const float* nd = tn_p + (size_t)c2 * NB;
+                if (nd[12] < 0.0f) continue;
+                float v2lo, v2hi, r2lo, r2hi;
+                box_dist2_f32(nd, nd + 3, px_lo, px_hi, r2lo, r2hi);
+                box_dist2_f32(nd + 6, nd + 9, pv_lo, pv_hi, v2lo, v2hi);
+                const float vlo_raw = (v2lo > 1e-36f) ? (v2lo * rsqrt_f32_normal(v2lo)) : 0.0f;
+                const float vlo = Kokkos::fmax(vlo_raw, Vc_f);
+                const float vhi = (v2hi > 1e-36f) ? (v2hi * rsqrt_f32_normal(v2hi)) : Kokkos::sqrt(v2hi);
                 if (vlo > vhi) continue;
-                double lb = dt_lower_bound(r2lo, r2hi, soft2, mi + tn(c2, 13), mi + tn(c2, 12), vlo, vhi, G, eff, efb);
-                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound(r2lo, soft2, ki, mi, fi, tn(c2, 14), tn(c2, 12)));
-                if (lb > thr) continue;
+                const float mlo = mi_dn + nd[13];
+                const float mhi = (mi_up + nd[12]) * (1.0f + 1e-6f);
+                float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, vhi, Gf, eff_f, efb_f);
+                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound_f32(r2lo, soft2_f, ki_dn, mi_up, fi_dn, nd[14], nd[12]));
+                if ((double)lb > thr) continue;
                 if (c2 >= TP) {
                     const int l = c2 - TP;
                     eval_leaf(tpx.data(), tpy.data(), tpz.data(), tvx.data(), tvy.data(), tvz.data(), tm.data(),

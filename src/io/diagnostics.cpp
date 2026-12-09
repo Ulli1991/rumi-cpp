@@ -88,6 +88,7 @@ void pe_tiled_launch(const Exec& ex, const Particles& p, double G, double soft2,
         Kokkos::parallel_reduce("pe_host", Kokkos::RangePolicy<Exec>(ex, 0, i_count),
             KOKKOS_LAMBDA(int ii, double& lPE) {
                 const int i = i_start + ii;
+                (void)soft; (void)soft2; (void)N; (void)G;
                 const double xi = xp[i], yi = yp[i], zi = zp[i], gmi = -G * mp[i];
                 double row_sum = 0.0;
                 if constexpr (SPLINE) {
@@ -119,6 +120,7 @@ void pe_tiled_launch(const Exec& ex, const Particles& p, double G, double soft2,
         team_policy(ex, num_teams, TILE_SIZE).set_scratch_size(0, Kokkos::PerTeam(scratch_size)),
         KOKKOS_LAMBDA(const member_type& team, double& lPE) {
             int i = i_start + team.league_rank() * TILE_SIZE + team.team_rank();
+            (void)soft; (void)soft2; (void)N; (void)G;
 
             Kokkos::View<double*, scratch_space, Kokkos::MemoryUnmanaged>
                 tile(team.team_scratch(0), TILE_SIZE * 4);
@@ -323,6 +325,17 @@ double compute_potential_energy_split(const Particles& p, double G, double soft2
     return pe_fixed_blocks(p, G, soft2);
 }
 
+namespace {
+struct KPLSum {
+    double ke = 0, px = 0, py = 0, pz = 0, lx = 0, ly = 0, lz = 0;
+    KOKKOS_INLINE_FUNCTION KPLSum& operator+=(const KPLSum& o) {
+        ke += o.ke; px += o.px; py += o.py; pz += o.pz;
+        lx += o.lx; ly += o.ly; lz += o.lz;
+        return *this;
+    }
+};
+}  // namespace
+
 DiagnosticState compute_diagnostics(const Particles& p, double G, double soft2, const double* pe_known) {
     const int N = p.N;
     auto px = p.x; auto py = p.y; auto pz = p.z;
@@ -330,14 +343,6 @@ DiagnosticState compute_diagnostics(const Particles& p, double G, double soft2, 
     auto pm = p.mass;
 
     // Kinetic energy + momentum + angular momentum (fused single O(N) pass instead of 7 separate sweeps)
-    struct KPLSum {
-        double ke = 0, px = 0, py = 0, pz = 0, lx = 0, ly = 0, lz = 0;
-        KOKKOS_INLINE_FUNCTION KPLSum& operator+=(const KPLSum& o) {
-            ke += o.ke; px += o.px; py += o.py; pz += o.pz;
-            lx += o.lx; ly += o.ly; lz += o.lz;
-            return *this;
-        }
-    };
     KPLSum kpl{};
     Kokkos::parallel_reduce("diag_kpl", N,
         KOKKOS_LAMBDA(int i, KPLSum& s) {

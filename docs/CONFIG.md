@@ -1,6 +1,6 @@
 # Config reference
 
-All 185 keys of the config file (`config.txt`, or `--config <file>`), generated from the parameter table in `src/core/params.cpp` by `scripts/gen_config_md.py`. Every key has one default, in that table; an unknown key in a config file is an error. Each run writes the effective value of every key, and whether it came from the file or the default, to `run_params.txt`.
+All 186 keys of the config file (`config.txt`, or `--config <file>`), generated from the parameter table in `src/core/params.cpp` by `scripts/gen_config_md.py`. Every key has one default, in that table; an unknown key in a config file is an error. Each run writes the effective value of every key, and whether it came from the file or the default, to `run_params.txt`.
 
 Levels:
 
@@ -286,7 +286,7 @@ Levels:
 | `NBODY_FORCE_ERR_LFIX` | =1: also remove the net torque of the error over each kicked range (angular momentum exact; implies PFIX) |
 | `NBODY_FORCE_ERR_PFIX` | =1: remove the mass-weighted mean error over each kicked range (momentum exact; default 1 for cell, 0 otherwise) |
 | `NBODY_GW_OUTPUT` | =0: no gravitational-wave table gw_events.dat (A/B: the dynamics must be bit-identical) |
-| `NBODY_MERGE_CHECK` | =1: total energy and books before and after each per-level merger (merger energy booking check) |
+| `NBODY_MERGE_CHECK` | =1: fast O(N) pair-focus energy + books balance before and after each merger (=2: full O(N^2) cross-check) |
 | `NBODY_SSE_CHECK` | =1: runtime SSE potential change booked against two full triangle sums (SSE energy booking check) |
 | `NBODY_LEAN_SYNC` | =0: keep every device fence of the original code (default on: lean copies, bit-identical) |
 | `NBODY_DUMP` | Particle state at each print to dump_<step>.bin |

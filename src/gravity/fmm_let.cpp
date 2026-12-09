@@ -58,7 +58,7 @@ struct LetWorkspace {
     Kokkos::View<double*> sax, say, saz, sw, gx, gy, gz;
 
     Kokkos::View<int*> cbeg, cend, cparent, cfirst, cnchild, cmin_cid, cmax_cid, leaves;
-    Kokkos::View<double*[4]> gbox, cz;
+    Kokkos::View<double*[4], Kokkos::LayoutRight> gbox, cz;
     Kokkos::View<int*[8]> oct_end;
     Kokkos::View<int*> child_off;
     Kokkos::View<double**, Kokkos::LayoutRight> M, M1, L;
@@ -103,20 +103,17 @@ void setup_let_tables(LetWorkspace& W, int p) {
 void compute_global_fmm_box(const DomainParticles& dom, int i0_loc, int n_loc, bool geometric_centers, double glo[3], double& gsize) {
     double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
     if (n_loc > 0) {
-        auto px = dom.local.x, py = dom.local.y, pz = dom.local.z;
-        Kokkos::MinMaxScalar<double> rx, ry, rz;
-        Kokkos::parallel_reduce("let_bbox_x", n_loc, KOKKOS_LAMBDA(int ii, Kokkos::MinMaxScalar<double>& v) {
-            const double q = px(i0_loc + ii); if (q < v.min_val) v.min_val = q; if (q > v.max_val) v.max_val = q;
-        }, Kokkos::MinMax<double>(rx));
-        Kokkos::parallel_reduce("let_bbox_y", n_loc, KOKKOS_LAMBDA(int ii, Kokkos::MinMaxScalar<double>& v) {
-            const double q = py(i0_loc + ii); if (q < v.min_val) v.min_val = q; if (q > v.max_val) v.max_val = q;
-        }, Kokkos::MinMax<double>(ry));
-        Kokkos::parallel_reduce("let_bbox_z", n_loc, KOKKOS_LAMBDA(int ii, Kokkos::MinMaxScalar<double>& v) {
-            const double q = pz(i0_loc + ii); if (q < v.min_val) v.min_val = q; if (q > v.max_val) v.max_val = q;
-        }, Kokkos::MinMax<double>(rz));
-        lo[0] = rx.min_val; lo[1] = ry.min_val; lo[2] = rz.max_val < rz.min_val ? 1e300 : rz.min_val;
-        lo[2] = rz.min_val;
-        hi[0] = rx.max_val; hi[1] = ry.max_val; hi[2] = rz.max_val;
+        const double* __restrict__ xp = dom.local.x.data();
+        const double* __restrict__ yp = dom.local.y.data();
+        const double* __restrict__ zp = dom.local.z.data();
+        Kokkos::parallel_reduce("let_bbox", n_loc,
+            KOKKOS_LAMBDA(int ii, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2) {
+                const int j = i0_loc + ii;
+                const double qx = xp[j], qy = yp[j], qz = zp[j];
+                a0 = Kokkos::fmin(a0, qx); a1 = Kokkos::fmin(a1, qy); a2 = Kokkos::fmin(a2, qz);
+                b0 = Kokkos::fmax(b0, qx); b1 = Kokkos::fmax(b1, qy); b2 = Kokkos::fmax(b2, qz);
+            }, Kokkos::Min<double>(lo[0]), Kokkos::Min<double>(lo[1]), Kokkos::Min<double>(lo[2]),
+               Kokkos::Max<double>(hi[0]), Kokkos::Max<double>(hi[1]), Kokkos::Max<double>(hi[2]));
     }
 #ifdef USE_MPI
     if (MPIComm::is_distributed()) {
@@ -205,6 +202,11 @@ void classify_remote_cell_vs_local_tree(const std::vector<LocalCellHost>& loc_ce
         }
     }
 }
+
+struct LetDualCount {
+    int nf = 0, nn = 0;
+    KOKKOS_INLINE_FUNCTION LetDualCount& operator+=(const LetDualCount& o) { nf += o.nf; nn += o.nn; return *this; }
+};
 
 template <int P_CAP>
 void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_split_loc,
@@ -354,7 +356,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
         let_ensure(W.cbeg, init_cap, "let_cbeg"); let_ensure(W.cend, init_cap, "let_cend");
         let_ensure(W.cparent, init_cap, "let_cpar"); let_ensure(W.cfirst, init_cap, "let_cfirst");
         let_ensure(W.cnchild, init_cap, "let_cnch");
-        if (W.gbox.extent(0) < init_cap) W.gbox = Kokkos::View<double*[4]>("let_gbox", init_cap);
+        if (W.gbox.extent(0) < init_cap) W.gbox = Kokkos::View<double*[4], Kokkos::LayoutRight>("let_gbox", init_cap);
         {
             auto d_cbeg = W.cbeg, d_cend = W.cend, d_cpar = W.cparent, d_cfirst = W.cfirst, d_cnch = W.cnchild;
             auto d_gbox = W.gbox;
@@ -446,7 +448,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
             upd += is_lf;
         }, loc_nl);
 
-        if (W.cz.extent(0) < (size_t)loc_nc) W.cz = Kokkos::View<double*[4]>("let_cz", loc_nc);
+        if (W.cz.extent(0) < (size_t)loc_nc) W.cz = Kokkos::View<double*[4], Kokkos::LayoutRight>("let_cz", loc_nc);
         if (W.M.extent(0) < (size_t)loc_nc || (int)W.M.extent(1) != NR) {
             W.M = Kokkos::View<double**, Kokkos::LayoutRight>("let_M", loc_nc, NR);
             W.L = Kokkos::View<double**, Kokkos::LayoutRight>("let_L", loc_nc, NR);
@@ -616,7 +618,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
         // because Phase 3 overwrites `W.cbeg..W.M` with the combined tree!
         Kokkos::View<int*, Kokkos::HostSpace> h_cbeg("h_cbeg", loc_nc), h_cend("h_cend", loc_nc);
         Kokkos::View<int*, Kokkos::HostSpace> h_cpar("h_cpar", loc_nc), h_cfirst("h_cfirst", loc_nc), h_cnch("h_cnch", loc_nc);
-        Kokkos::View<double*[4], Kokkos::HostSpace> h_cz("h_cz", loc_nc);
+        Kokkos::View<double*[4], Kokkos::LayoutRight, Kokkos::HostSpace> h_cz("h_cz", loc_nc);
         Kokkos::View<double**, Kokkos::LayoutRight, Kokkos::HostSpace> h_M("h_M", loc_nc, NR);
         Kokkos::View<double**, Kokkos::LayoutRight, Kokkos::HostSpace> h_M1("h_M1", cross_mode ? loc_nc : 0, NR);
         Kokkos::deep_copy(h_cbeg, Kokkos::subview(W.cbeg, Kokkos::make_pair(0, loc_nc)));
@@ -1253,7 +1255,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
         let_ensure(W.cparent, tot_nc, "let_cpar"); let_ensure(W.cfirst, tot_nc, "let_cfirst");
         let_ensure(W.cnchild, tot_nc, "let_cnch");
         let_ensure(W.cmin_cid, tot_nc, "let_cmin"); let_ensure(W.cmax_cid, tot_nc, "let_cmax");
-        if (W.cz.extent(0) < (size_t)tot_nc) W.cz = Kokkos::View<double*[4]>("let_cz", tot_nc);
+        if (W.cz.extent(0) < (size_t)tot_nc) W.cz = Kokkos::View<double*[4], Kokkos::LayoutRight>("let_cz", tot_nc);
         if (W.M.extent(0) < (size_t)tot_nc || (int)W.M.extent(1) != NR) {
             W.M = Kokkos::View<double**, Kokkos::LayoutRight>("let_M", tot_nc, NR);
             W.L = Kokkos::View<double**, Kokkos::LayoutRight>("let_L", tot_nc, NR);
@@ -1360,11 +1362,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
 
         // Single-pass count ONLY on `loc_nc` local cells (remote cells keep 0 count), followed by a trivial integer scan
         // over `[0, tot_nc)` so `near_ptr(c)..near_ptr(c+1)` is a true prefix CSR!
-        struct DualCount {
-            int nf = 0, nn = 0;
-            KOKKOS_INLINE_FUNCTION DualCount& operator+=(const DualCount& o) { nf += o.nf; nn += o.nn; return *this; }
-        };
-        DualCount tot_lists{};
+        LetDualCount tot_lists{};
         if (tot_nc > 0 && loc_nc > 0) {
             Kokkos::parallel_for("let_dual_count", loc_nc, KOKKOS_LAMBDA(int idx) {
                 const int a = d_loc_cells(idx);
@@ -1436,7 +1434,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                 far_cnt(a) = nf;
                 near_cnt(a) = nn_near;
             });
-            Kokkos::parallel_scan("let_dual_scan", tot_nc, KOKKOS_LAMBDA(int a, DualCount& upd, const bool final_pass) {
+            Kokkos::parallel_scan("let_dual_scan", tot_nc, KOKKOS_LAMBDA(int a, LetDualCount& upd, const bool final_pass) {
                 const int nf = far_cnt(a), nn_near = near_cnt(a);
                 if (final_pass) {
                     far_ptr(a) = upd.nf;
@@ -1626,85 +1624,135 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
             }
             using scratch = Kokkos::DefaultExecutionSpace::scratch_memory_space;
             using SV = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
-            const size_t bytes = 5 * SV::shmem_size(NR) + SV::shmem_size(2 * p + 2) + 4 * SV::shmem_size(p + 1);
-            Kokkos::parallel_for("let_m2l_gpu", team_policy(loc_nc, Kokkos::AUTO).set_scratch_size(0, Kokkos::PerTeam(bytes)),
+#if defined(KOKKOS_ENABLE_HIP)
+            constexpr int M2L_TEAM_SZ = 64;
+#else
+            constexpr int M2L_TEAM_SZ = 32;
+#endif
+            const size_t bytes = 3 * SV::shmem_size(NR) + SV::shmem_size(2 * p + 2) + 4 * SV::shmem_size(p + 1);
+            const int* __restrict__ loc_p = d_loc_cells.data();
+            const int* __restrict__ fp_p = far_ptr.data();
+            const int* __restrict__ fi_p = far_idx.data();
+            const int* __restrict__ pn_p = pair_n.data();
+            const int* __restrict__ pm_p = pair_m.data();
+            const int* __restrict__ tk_p = tri_k.data();
+            const int* __restrict__ tl_p = tri_l.data();
+            const double* __restrict__ fact_p = fact.data();
+            const int* __restrict__ fx90_ptr = fx90.ptr.data(), * __restrict__ fx90_col = fx90.col.data();
+            const double* __restrict__ fx90_val = fx90.val.data();
+            const int* __restrict__ fxm90_ptr = fxm90.ptr.data(), * __restrict__ fxm90_col = fxm90.col.data();
+            const double* __restrict__ fxm90_val = fxm90.val.data();
+            const int* __restrict__ bxm90_ptr = bxm90.ptr.data(), * __restrict__ bxm90_col = bxm90.col.data();
+            const double* __restrict__ bxm90_val = bxm90.val.data();
+            const int* __restrict__ bx90_ptr = bx90.ptr.data(), * __restrict__ bx90_col = bx90.col.data();
+            const double* __restrict__ bx90_val = bx90.val.data();
+            const int M_stride = (int)Msrc.extent(1);
+            const int L_stride = (int)L.extent(1);
+            const double* __restrict__ M_p = Msrc.data();
+            double* __restrict__ L_p = L.data();
+            Kokkos::parallel_for("let_m2l_gpu", team_policy(loc_nc, M2L_TEAM_SZ).set_scratch_size(0, Kokkos::PerTeam(bytes)),
                 KOKKOS_LAMBDA(const member& t) {
                 const int idx = t.league_rank();
-                const int c = d_loc_cells(idx);
-                const int f0 = far_ptr(c), f1 = far_ptr(c + 1);
+                const int c = loc_p[idx];
+                const int f0 = fp_p[c], f1 = fp_p[c + 1];
                 if (f0 == f1) return;
-                SV A(t.team_scratch(0), NR), B(t.team_scratch(0), NR), Lacc(t.team_scratch(0), NR), Tz(t.team_scratch(0), 2 * p + 2);
-                SV Cw(t.team_scratch(0), NR);
-                SV cs_ph(t.team_scratch(0), p + 1), sn_ph(t.team_scratch(0), p + 1);
-                SV cs_th(t.team_scratch(0), p + 1), sn_th(t.team_scratch(0), p + 1);
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { Lacc(i) = 0.0; });
+                SV A_v(t.team_scratch(0), NR), B_v(t.team_scratch(0), NR), Lacc_v(t.team_scratch(0), NR);
+                SV Tz_v(t.team_scratch(0), 2 * p + 2);
+                SV cs_ph_v(t.team_scratch(0), p + 1), sn_ph_v(t.team_scratch(0), p + 1);
+                SV cs_th_v(t.team_scratch(0), p + 1), sn_th_v(t.team_scratch(0), p + 1);
+                double* __restrict__ A = A_v.data();
+                double* __restrict__ B = B_v.data();
+                double* __restrict__ Lacc = Lacc_v.data();
+                double* __restrict__ Tz = Tz_v.data();
+                double* __restrict__ cs_ph = cs_ph_v.data();
+                double* __restrict__ sn_ph = sn_ph_v.data();
+                double* __restrict__ cs_th = cs_th_v.data();
+                double* __restrict__ sn_th = sn_th_v.data();
+                const int tr = t.team_rank();
+                for (int i = tr; i < NR; i += M2L_TEAM_SZ) Lacc[i] = 0.0;
                 for (int f = f0; f < f1; f++) {
-                    const int s = far_idx(f);
+                    const int s = fi_p[f];
                     const bool c_before_s = (cz(c, 0) < cz(s, 0)) ||
                                             (cz(c, 0) == cz(s, 0) && (cz(c, 1) < cz(s, 1) ||
                                             (cz(c, 1) == cz(s, 1) && cz(c, 2) < cz(s, 2))));
                     const int lo = c_before_s ? c : s, hi = c_before_s ? s : c;
-                    const double Rx = cz(lo, 0) - cz(hi, 0), Ry = cz(lo, 1) - cz(hi, 1), Rz = cz(lo, 2) - cz(hi, 2);
-                    const double r = Kokkos::sqrt(Rx * Rx + Ry * Ry + Rz * Rz), inv_r = 1.0 / r;
-                    double ct = Rz * inv_r;
-                    ct = ct > 1.0 ? 1.0 : (ct < -1.0 ? -1.0 : ct);
-                    const double st_th = Kokkos::sqrt(Kokkos::fmax(0.0, 1.0 - ct * ct));
-                    const double r_xy = Kokkos::sqrt(Rx * Rx + Ry * Ry);
-                    const double c1_ph = r_xy > 0.0 ? (Rx / r_xy) : 1.0;
-                    const double s1_ph = r_xy > 0.0 ? (Ry / r_xy) : 0.0;
                     const bool c_is_lo = c_before_s;
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { A(i) = Msrc(s, i); });
-                    Kokkos::single(Kokkos::PerTeam(t), [&]() {
-                        cs_ph(0) = 1.0; sn_ph(0) = 0.0; cs_th(0) = 1.0; sn_th(0) = 0.0;
+                    const double* __restrict__ Ms = M_p + (size_t)s * M_stride;
+                    for (int i = tr; i < NR; i += M2L_TEAM_SZ) A[i] = Ms[i];
+                    if (tr == 0) {
+                        const double Rx = cz(lo, 0) - cz(hi, 0), Ry = cz(lo, 1) - cz(hi, 1), Rz = cz(lo, 2) - cz(hi, 2);
+                        const double r_xy2 = Rx * Rx + Ry * Ry;
+                        const double r2 = r_xy2 + Rz * Rz;
+                        const double inv_r = fast_rsqrt(r2);
+                        double ct = Rz * inv_r;
+                        ct = ct > 1.0 ? 1.0 : (ct < -1.0 ? -1.0 : ct);
+                        double c1_ph = 1.0, s1_ph = 0.0, st_th = 0.0;
+                        if (r_xy2 > 0.0) {
+                            const double inv_rxy = fast_rsqrt(r_xy2);
+                            c1_ph = Rx * inv_rxy;
+                            s1_ph = Ry * inv_rxy;
+                            st_th = (r_xy2 * inv_rxy) * inv_r;
+                        }
+                        cs_ph[0] = 1.0; sn_ph[0] = 0.0; cs_th[0] = 1.0; sn_th[0] = 0.0;
                         for (int m = 1; m <= p; m++) {
-                            cs_ph(m) = cs_ph(m - 1) * c1_ph - sn_ph(m - 1) * s1_ph;
-                            sn_ph(m) = sn_ph(m - 1) * c1_ph + cs_ph(m - 1) * s1_ph;
-                            cs_th(m) = cs_th(m - 1) * ct    - sn_th(m - 1) * st_th;
-                            sn_th(m) = sn_th(m - 1) * ct    + cs_th(m - 1) * st_th;
+                            cs_ph[m] = cs_ph[m - 1] * c1_ph - sn_ph[m - 1] * s1_ph;
+                            sn_ph[m] = sn_ph[m - 1] * c1_ph + cs_ph[m - 1] * s1_ph;
+                            cs_th[m] = cs_th[m - 1] * ct    - sn_th[m - 1] * st_th;
+                            sn_th[m] = sn_th[m - 1] * ct    + cs_th[m - 1] * st_th;
                         }
                         double rpow = inv_r;
-                        for (int j = 0; j <= p; j++) { Tz(j) = fact(j) * rpow; rpow *= inv_r; }
-                        for (int j = p + 1; j < 2 * p + 2; j++) Tz(j) = 0.0;
-                    });
+                        for (int j = 0; j <= p; j++) { Tz[j] = fact_p[j] * rpow; rpow *= inv_r; }
+                        for (int j = p + 1; j < 2 * p + 2; j++) Tz[j] = 0.0;
+                    }
                     t.team_barrier();
-                    auto rz = [&](SV v, SV cs_tab, SV sn_tab) {
-                        Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NP), [&](int q) {
-                            const int nn = pair_n(q), mm = pair_m(q);
-                            const double cs = cs_tab(mm), sn = sn_tab(mm);
-                            double* vn = &v(nn * nn);
+                    auto rz = [&](double* __restrict__ v, const double* __restrict__ cs_tab, const double* __restrict__ sn_tab) {
+                        for (int q = tr; q < NP; q += M2L_TEAM_SZ) {
+                            const int nn = pn_p[q], mm = pm_p[q];
+                            const double cs = cs_tab[mm], sn = sn_tab[mm];
+                            double* vn = v + nn * nn;
                             const double a = vn[2 * mm - 1], b = vn[2 * mm];
                             vn[2 * mm - 1] = a * cs - b * sn; vn[2 * mm] = a * sn + b * cs;
-                        });
+                        }
                         t.team_barrier();
                     };
-                    auto rx = [&](SV in, SV out, const DevCSR& Rm) {
-                        Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int row) {
+                    auto rx = [&](const double* __restrict__ in, double* __restrict__ out,
+                                  const int* __restrict__ rp, const int* __restrict__ rc, const double* __restrict__ rv) {
+                        for (int row = tr; row < NR; row += M2L_TEAM_SZ) {
                             double acc = 0.0;
-                            for (int k = Rm.ptr(row); k < Rm.ptr(row + 1); k++) acc += Rm.val(k) * in(Rm.col(k));
-                            out(row) = acc;
-                        });
+                            const int k0 = rp[row], k1 = rp[row + 1];
+                            for (int k = k0; k < k1; k++) acc += rv[k] * in[rc[k]];
+                            out[row] = acc;
+                        }
                         t.team_barrier();
                     };
-                    rz(A, cs_ph, sn_ph); rx(A, B, fx90); rz(B, cs_th, sn_th); rx(B, A, fxm90);
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NT), [&](int q) {
-                        const int k = tri_k(q), l = tri_l(q);
+                    rz(A, cs_ph, sn_ph);
+                    rx(A, B, fx90_ptr, fx90_col, fx90_val);
+                    rz(B, cs_th, sn_th);
+                    rx(B, A, fxm90_ptr, fxm90_col, fxm90_val);
+                    for (int q = tr; q < NT; q += M2L_TEAM_SZ) {
+                        const int k = tk_p[q], l = tl_p[q];
                         double sre = 0.0, sim = 0.0;
                         for (int nn = l; nn + k <= p; nn++) {
-                            const double tt = Tz(nn + k);
-                            const double re = l ? A(nn * nn + 2 * l - 1) : A(nn * nn), im = l ? A(nn * nn + 2 * l) : 0.0;
+                            const double tt = Tz[nn + k];
+                            const double re = l ? A[nn * nn + 2 * l - 1] : A[nn * nn];
+                            const double im = l ? A[nn * nn + 2 * l] : 0.0;
                             const double sg = (!c_is_lo && (nn & 1)) ? -1.0 : 1.0;
                             sre += sg * re * tt; sim += sg * im * tt;
                         }
                         const double fs = c_is_lo ? (((k + l) & 1) ? -1.0 : 1.0) : ((l & 1) ? -1.0 : 1.0);
-                        if (l == 0) B(k * k) = fs * sre;
-                        else { B(k * k + 2 * l - 1) = fs * sre; B(k * k + 2 * l) = -fs * sim; }
-                    });
+                        if (l == 0) B[k * k] = fs * sre;
+                        else { B[k * k + 2 * l - 1] = fs * sre; B[k * k + 2 * l] = -fs * sim; }
+                    }
                     t.team_barrier();
-                    rx(B, Cw, bxm90); rz(Cw, cs_th, sn_th); rx(Cw, B, bx90); rz(B, cs_ph, sn_ph);
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { Lacc(i) += B(i); });
+                    rx(B, A, bxm90_ptr, bxm90_col, bxm90_val);
+                    rz(A, cs_th, sn_th);
+                    rx(A, B, bx90_ptr, bx90_col, bx90_val);
+                    rz(B, cs_ph, sn_ph);
+                    for (int i = tr; i < NR; i += M2L_TEAM_SZ) Lacc[i] += B[i];
                     t.team_barrier();
                 }
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(t, NR), [&](int i) { L(c, i) = Lacc(i); });
+                double* __restrict__ Lc = L_p + (size_t)c * L_stride;
+                for (int i = tr; i < NR; i += M2L_TEAM_SZ) Lc[i] = Lacc[i];
             });
         };
         auto run_let_m2l_from = [&](const Kokkos::View<double**, Kokkos::LayoutRight>& Msrc) {
@@ -1832,17 +1880,11 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                         ophi(i) = sphi(k) - G * pot;
                     }
                     if (do_acc) {
-                        kc fx(0.0), fy(0.0), fz(0.0);
-                        for (int kk = 1; kk <= p; kk++)
-                            for (int l = -kk; l <= kk; l++) {
-                                const kc Lk = getR(Lc, kk, l);
-                                kc dxY, dyY, dzY;
-                                grad_conjY(Y, kk, l, dxY, dyY, dzY);
-                                fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
-                            }
-                        oax(i) = ax(k) + G * fx.real();
-                        oay(i) = ay(k) + G * fy.real();
-                        oaz(i) = az(k) + G * fz.real();
+                        double fx, fy, fz;
+                        l2p_grad_eval(Lc, Y, p, fx, fy, fz);
+                        oax(i) = ax(k) + G * fx;
+                        oay(i) = ay(k) + G * fy;
+                        oaz(i) = az(k) + G * fz;
                     }
                 });
             }
@@ -1860,34 +1902,16 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                         kc Y[TRI_CAP];
                         reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
                         const double* Lc = &L(c, 0);
-                        kc fx(0.0), fy(0.0), fz(0.0);
-                        for (int kk = 1; kk <= p; kk++)
-                            for (int l = -kk; l <= kk; l++) {
-                                const kc Lk = getR(Lc, kk, l);
-                                kc dxY, dyY, dzY;
-                                grad_conjY(Y, kk, l, dxY, dyY, dzY);
-                                fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
-                            }
-                        const double akx = ax(k) + G * fx.real(), aky = ay(k) + G * fy.real(), akz = az(k) + G * fz.real();
+                        double fx, fy, fz;
+                        l2p_grad_eval(Lc, Y, p, fx, fy, fz);
+                        const double akx = ax(k) + G * fx, aky = ay(k) + G * fy, akz = az(k) + G * fz;
                         oax(i) = akx; oay(i) = aky; oaz(i) = akz;
                         // Precompute fast-sink (sgrp == 1) diagonal Hessian contraction against slow sources (src_grp == 0)
                         // before src_grp == 1 overwrites `L` with fast-source local expansions!
                         if (want_grad && pg == p && src_grp == 0) {
                             if (p < 2) { gx_pre(k) = 0.0; gy_pre(k) = 0.0; gz_pre(k) = 0.0; return; }
-                            double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-                            for (int kk = 2; kk <= p; kk++)
-                                for (int l = -kk; l <= kk; l++) {
-                                    const kc Lk = getR(Lc, kk, l);
-                                    const kc y0  = Kokkos::conj(getY(Y, kk - 2, l));
-                                    const kc ym1 = Kokkos::conj(getY(Y, kk - 2, l - 1)), yp1 = Kokkos::conj(getY(Y, kk - 2, l + 1));
-                                    const kc ym2 = Kokkos::conj(getY(Y, kk - 2, l - 2)), yp2 = Kokkos::conj(getY(Y, kk - 2, l + 2));
-                                    hxx += (Lk * 0.25 * (ym2 - 2.0 * y0 + yp2)).real();
-                                    hyy += (Lk * (-0.25) * (ym2 + 2.0 * y0 + yp2)).real();
-                                    hzz += (Lk * y0).real();
-                                    hxy += (Lk * kc(0.0, -0.25) * (ym2 - yp2)).real();
-                                    hxz += (Lk * 0.5 * (ym1 - yp1)).real();
-                                    hyz += (Lk * kc(0.0, -0.5) * (ym1 + yp1)).real();
-                                }
+                            double hxx, hxy, hxz, hyy, hyz, hzz;
+                            l2p_hess_eval(Lc, Y, p, hxx, hxy, hxz, hyy, hyz, hzz);
                             gx_pre(k) = G * (hxx * akx + hxy * aky + hxz * akz);
                             gy_pre(k) = G * (hxy * akx + hyy * aky + hyz * akz);
                             gz_pre(k) = G * (hxz * akx + hyz * aky + hzz * akz);
@@ -1940,33 +1964,15 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                                 const double* Lc = &L(c, 0);
                                 kc Y[TRI_CAP];
                                 reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg, Y);
-                                kc fx(0.0), fy(0.0), fz(0.0);
-                                for (int kk = 1; kk <= pg; kk++)
-                                    for (int l = -kk; l <= kk; l++) {
-                                        const kc Lk = getR(Lc, kk, l);
-                                        kc dxY, dyY, dzY;
-                                        grad_conjY(Y, kk, l, dxY, dyY, dzY);
-                                        fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
-                                    }
-                                const double akx = ax(k) + G * fx.real();
-                                const double aky = ay(k) + G * fy.real();
-                                const double akz = az(k) + G * fz.real();
+                                double fx, fy, fz;
+                                l2p_grad_eval(Lc, Y, pg, fx, fy, fz);
+                                const double akx = ax(k) + G * fx;
+                                const double aky = ay(k) + G * fy;
+                                const double akz = az(k) + G * fz;
                                 sax(k) = akx; say(k) = aky; saz(k) = akz;
                                 if (pg < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
-                                double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-                                for (int kk = 2; kk <= pg; kk++)
-                                    for (int l = -kk; l <= kk; l++) {
-                                        const kc Lk = getR(Lc, kk, l);
-                                        const kc y0  = Kokkos::conj(getY(Y, kk - 2, l));
-                                        const kc ym1 = Kokkos::conj(getY(Y, kk - 2, l - 1)), yp1 = Kokkos::conj(getY(Y, kk - 2, l + 1));
-                                        const kc ym2 = Kokkos::conj(getY(Y, kk - 2, l - 2)), yp2 = Kokkos::conj(getY(Y, kk - 2, l + 2));
-                                        hxx += (Lk * 0.25 * (ym2 - 2.0 * y0 + yp2)).real();
-                                        hyy += (Lk * (-0.25) * (ym2 + 2.0 * y0 + yp2)).real();
-                                        hzz += (Lk * y0).real();
-                                        hxy += (Lk * kc(0.0, -0.25) * (ym2 - yp2)).real();
-                                        hxz += (Lk * 0.5 * (ym1 - yp1)).real();
-                                        hyz += (Lk * kc(0.0, -0.5) * (ym1 + yp1)).real();
-                                    }
+                                double hxx, hxy, hxz, hyy, hyz, hzz;
+                                l2p_hess_eval(Lc, Y, pg, hxx, hxy, hxz, hyy, hyz, hzz);
                                 gx(k) = G * (hxx * akx + hxy * aky + hxz * akz);
                                 gy(k) = G * (hxy * akx + hyy * aky + hyz * akz);
                                 gz(k) = G * (hxz * akx + hyz * aky + hzz * akz);
@@ -1987,17 +1993,11 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                     double akx, aky, akz;
                     if (mixed_pg) {
                         reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
-                        kc fx(0.0), fy(0.0), fz(0.0);
-                        for (int kk = 1; kk <= p; kk++)
-                            for (int l = -kk; l <= kk; l++) {
-                                const kc Lk = getR(Lc, kk, l);
-                                kc dxY, dyY, dzY;
-                                grad_conjY(Y, kk, l, dxY, dyY, dzY);
-                                fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
-                            }
-                        akx = ax(k) + G * fx.real();
-                        aky = ay(k) + G * fy.real();
-                        akz = az(k) + G * fz.real();
+                        double fx, fy, fz;
+                        l2p_grad_eval(Lc, Y, p, fx, fy, fz);
+                        akx = ax(k) + G * fx;
+                        aky = ay(k) + G * fy;
+                        akz = az(k) + G * fz;
                     } else {
                         akx = oax(i); aky = oay(i); akz = oaz(i);
                     }
@@ -2010,20 +2010,8 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                     if (!mixed_pg) {
                         reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y);
                     }
-                    double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-                    for (int kk = 2; kk <= p; kk++)
-                        for (int l = -kk; l <= kk; l++) {
-                            const kc Lk = getR(Lc, kk, l);
-                            const kc y0  = Kokkos::conj(getY(Y, kk - 2, l));
-                            const kc ym1 = Kokkos::conj(getY(Y, kk - 2, l - 1)), yp1 = Kokkos::conj(getY(Y, kk - 2, l + 1));
-                            const kc ym2 = Kokkos::conj(getY(Y, kk - 2, l - 2)), yp2 = Kokkos::conj(getY(Y, kk - 2, l + 2));
-                            hxx += (Lk * 0.25 * (ym2 - 2.0 * y0 + yp2)).real();
-                            hyy += (Lk * (-0.25) * (ym2 + 2.0 * y0 + yp2)).real();
-                            hzz += (Lk * y0).real();
-                            hxy += (Lk * kc(0.0, -0.25) * (ym2 - yp2)).real();
-                            hxz += (Lk * 0.5 * (ym1 - yp1)).real();
-                            hyz += (Lk * kc(0.0, -0.5) * (ym1 + yp1)).real();
-                        }
+                    double hxx, hxy, hxz, hyy, hyz, hzz;
+                    l2p_hess_eval(Lc, Y, p, hxx, hxy, hxz, hyy, hyz, hzz);
                     gx(k) = G * (hxx * akx + hxy * aky + hxz * akz);
                     gy(k) = G * (hxy * akx + hyy * aky + hyz * akz);
                     gz(k) = G * (hxz * akx + hyz * aky + hzz * akz);
@@ -2133,9 +2121,20 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
             }
             Kokkos::View<double**, Kokkos::LayoutRight, Kokkos::HostSpace> h_Mdip("h_Mdip", tot_nc, NR);
             Kokkos::View<double**, Kokkos::LayoutRight, Kokkos::HostSpace> h_Mdip1("h_Mdip1", cross_mode ? tot_nc : 0, NR);
-            Kokkos::deep_copy(h_Mdip, Kokkos::subview(M, Kokkos::make_pair(0, tot_nc), Kokkos::make_pair(0, NR)));
-            if (cross_mode)
-                Kokkos::deep_copy(h_Mdip1, Kokkos::subview(M1, Kokkos::make_pair(0, tot_nc), Kokkos::make_pair(0, NR)));
+            auto copy_M_to_host = [&](const Kokkos::View<double**, Kokkos::LayoutRight>& src,
+                                      Kokkos::View<double**, Kokkos::LayoutRight, Kokkos::HostSpace>& dst) {
+                if ((int)src.extent(1) == NR) {
+                    Kokkos::deep_copy(dst, Kokkos::subview(src, Kokkos::make_pair(0, tot_nc), Kokkos::ALL));
+                } else {
+                    Kokkos::View<double**, Kokkos::LayoutRight> tmp("let_M_pack", tot_nc, NR);
+                    Kokkos::parallel_for("let_M_pack_d2h", tot_nc, KOKKOS_LAMBDA(int c) {
+                        for (int m = 0; m < NR; m++) tmp(c, m) = src(c, m);
+                    });
+                    Kokkos::deep_copy(dst, tmp);
+                }
+            };
+            copy_M_to_host(M, h_Mdip);
+            if (cross_mode) copy_M_to_host(M1, h_Mdip1);
 
             const int n_mul_p2 = cross_mode ? (2 * NR) : NR;
             std::vector<std::vector<LetAccPkt>> send_A_buf(peers.size()), recv_A_buf(peers.size());
@@ -2197,9 +2196,20 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                         for (int m = 0; m < NR; m++) h_Mdip1(comb_c, m) = recv_M_buf[q][i * (size_t)n_mul_p2 + NR + m];
                 }
             }
-            Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, tot_nc), Kokkos::make_pair(0, NR)), h_Mdip);
-            if (cross_mode)
-                Kokkos::deep_copy(Kokkos::subview(M1, Kokkos::make_pair(0, tot_nc), Kokkos::make_pair(0, NR)), h_Mdip1);
+            auto copy_M_to_dev = [&](const Kokkos::View<double**, Kokkos::LayoutRight, Kokkos::HostSpace>& src,
+                                     Kokkos::View<double**, Kokkos::LayoutRight>& dst) {
+                if ((int)dst.extent(1) == NR) {
+                    Kokkos::deep_copy(Kokkos::subview(dst, Kokkos::make_pair(0, tot_nc), Kokkos::ALL), src);
+                } else {
+                    Kokkos::View<double**, Kokkos::LayoutRight> tmp("let_M_unpack", tot_nc, NR);
+                    Kokkos::deep_copy(tmp, src);
+                    Kokkos::parallel_for("let_M_unpack_h2d", tot_nc, KOKKOS_LAMBDA(int c) {
+                        for (int m = 0; m < NR; m++) dst(c, m) = tmp(c, m);
+                    });
+                }
+            };
+            copy_M_to_dev(h_Mdip, M);
+            if (cross_mode) copy_M_to_dev(h_Mdip1, M1);
 
             if (tot_np > n_owned) {
                 auto irange = Kokkos::make_pair(n_owned, tot_np);
@@ -2242,15 +2252,9 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                                 kc Y[TRI_CAP];
                                 reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
                                 const double* Lc = &L(c, 0);
-                                kc fx(0.0), fy(0.0), fz(0.0);
-                                for (int kk = 1; kk <= p; kk++)
-                                    for (int l = -kk; l <= kk; l++) {
-                                        const kc Lk = getR(Lc, kk, l);
-                                        kc dxY, dyY, dzY;
-                                        grad_conjY(Y, kk, l, dxY, dyY, dzY);
-                                        fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
-                                    }
-                                addx = G * fx.real(); addy = G * fy.real(); addz = G * fz.real();
+                                double fx, fy, fz;
+                                l2p_grad_eval(Lc, Y, p, fx, fy, fz);
+                                addx = G * fx; addy = G * fy; addz = G * fz;
                             }
                             ogx(i) = coeff_dt2 * (gx(k) + addx);
                             ogy(i) = coeff_dt2 * (gy(k) + addy);
@@ -2260,17 +2264,11 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
                             kc Y[TRI_CAP];
                             reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
                             const double* Lc = &L(c, 0);
-                            kc fx(0.0), fy(0.0), fz(0.0);
-                            for (int kk = 1; kk <= p; kk++)
-                                for (int l = -kk; l <= kk; l++) {
-                                    const kc Lk = getR(Lc, kk, l);
-                                    kc dxY, dyY, dzY;
-                                    grad_conjY(Y, kk, l, dxY, dyY, dzY);
-                                    fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
-                                }
-                            ogx(i) += coeff_dt2 * G * fx.real();
-                            ogy(i) += coeff_dt2 * G * fy.real();
-                            ogz(i) += coeff_dt2 * G * fz.real();
+                            double fx, fy, fz;
+                            l2p_grad_eval(Lc, Y, p, fx, fy, fz);
+                            ogx(i) += coeff_dt2 * G * fx;
+                            ogy(i) += coeff_dt2 * G * fy;
+                            ogz(i) += coeff_dt2 * G * fz;
                         }
                     });
                 }
