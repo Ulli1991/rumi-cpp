@@ -8,25 +8,11 @@ BSD 3-Clause for the core (`LICENSE`); builds configured with `-DENABLE_MSTAR=ON
 
 ---
 
-## Few-body verification
+## Code paper figures
 
-Generated directly from `rumi` against analytical and SHA-256-locked reference solutions (`python3 scripts/make_showcase_figures.py <build>/rumi`; exact metrics in `docs/figures/showcase_metrics.json`).
+![Hardest solver corners: 4th-order FMM(10,5) vs Barnes-Hut, Wang+2020 ZLK SDAR triple, 3.5PN spinning BH-BH inspiral, and 300-star GPU MSTAR IMBH cusp](code_paper_figs/fig1_solver_corners.png)
 
-![Reference 3-body choreography, chaotic scattering, and octupole EKL flip](docs/figures/showcase_fewbody_reference.png)
-
-Chenciner–Montgomery figure-8 choreography over $3T$ against DOP853 (`max|dx| = 6.1e-9`, `|dE/E0| = 6.2e-14`), Burrau (3, 4, 5) Pythagorean chaotic 3-body encounter through $r_{\min} = 4.2\times 10^{-4}$ against MSTAR (`t = 20`), and Naoz+ octupole EKL prograde-to-retrograde inclination flip across $90^\circ$ (`1 - e_in` reaching $4.3\times 10^{-5}$).
-
-![4th-order HHS-FSI symplectic convergence and Outer Solar System](docs/figures/showcase_symplectic_hhs.png)
-
-4th-order $\mathcal{O}(\eta^4)$ convergence on an $e = 0.9$ binary ($10^3$ orbits) and the Outer Solar System (`Flat FSI` slope `4.00`), $2{,}000\text{ yr}$ barycentric planetary orbits, and bounded symplectic conservation down to the FP64 + `int64` + Kahan floor (`|dE/E0| <= 2.0e-13`, `|dL/L0| <= 4.2e-15`).
-
-![Wang+2020 ZLK hierarchical triple with SDAR slow-down](docs/figures/showcase_kozai_sdar.png)
-
-Wang, Nitadori & Makino (2020) eccentric hierarchical triple ($e_{\mathrm{out}} = 0.99$, $3.7\times 10^5$ inner orbits over $1{,}600\text{ yr}$): outer-pericentre ZLK steps to $e_{\mathrm{in}}^{\max} = 0.9964$, cumulative GBS extrapolation work reduced vs plain LogH (`kappa <= 52`), and global conservation with slow-down energy booked in `E_sd`.
-
-![Relativistic spin precession, 3.5PN BH-BH inspiral, and Peters circularisation](docs/figures/showcase_pn_mergers.png)
-
-1.5PN Kidder (1995) spin-orbit precession of a $500 + 500\,M_\odot$ spinning BH binary, full 1–3.5PN eccentric $10 + 10\,M_\odot$ BH-BH inspiral waveform $r(t)/R_S$ to merger at $10\,R_S$ ($M_{\mathrm{rem}} = 19.73\,M_\odot$, $|\chi_{\mathrm{rem}}| = 0.630$), and gravitational-wave circularisation $e(a/R_S)$ matching Peters (1964).
+**(a)** Trajectory $L_2$ convergence of exact $N^2$ FSI ($\mathcal{O}(h^{4.00})$ down to $1.3\times 10^{-13}$) and curl-free solid-harmonic `FMM(10, 5)` ($\mathcal{O}(h^{4.06})$ down to the multipole floor, $|\Delta\mathbf{P}|/P = 5.6\times 10^{-17}$) versus classic Barnes–Hut ($\mathcal{O}(h^{2.00})$ on a frozen list, $\mathcal{O}(h^{0.00})$ dynamically). **(b)** Wang, Nitadori & Makino (2020) eccentric hierarchical triple ($e_{\mathrm{out}} = 0.99$, $3.7\times 10^5$ inner orbits over $1{,}600\text{ yr}$): outer-pericentre ZLK steps to $e_{\mathrm{in}}^{\max} = 0.9964$ with SDAR slow-down ($\kappa \le 52$) matching plain LogH. **(c)** Full 1–3.5PN eccentric $10 + 10\,M_\odot$ spinning BH–BH inspiral circularisation $e(a/R_S)$ matching Peters (1964) to merger at $10\,R_S$ (inset: 1.5PN Kidder spin-orbit precession). **(d)** 300-star relativistic Bahcall–Wolf IMBH cusp integrated on the GPU via Kokkos MSTAR (`ENABLE_MSTAR=ON`), holding booked $|\Delta E/E_0| \le 1.3\times 10^{-12}$ across relativistic pericentre passages ($|\Delta E/E_0| \sim 10^{-5}$ without MSTAR).
 
 ---
 

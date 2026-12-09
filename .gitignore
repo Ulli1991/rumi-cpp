@@ -56,6 +56,7 @@ kokkos/
 tools/hip_bench/nbody_bench
 tools/hip_bench/bench.out.*
 tools/hip_bench/bench.err.*
+campaigns/embedded_gas_expulsion/gas_expulsion_driver
 __pycache__/
 build-*.build.log
 build-*.cfg.log
