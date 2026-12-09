@@ -109,25 +109,54 @@ KOKKOS_INLINE_FUNCTION void n2_pairs(const K& k, const typename K::Sink& s, int 
     }
 }
 
+// pair() of sink i with n staged SoA sources (tile[f * GROUP + b0 + jt], compile-time GROUP stride -> constant LDS offsets!)
+template <int NSRC, int GROUP, class K>
+KOKKOS_INLINE_FUNCTION void n2_pairs_soa(const K& k, const typename K::Sink& s, int i, const double* __restrict__ tp,
+                                         int b0, int jbase, int n, double* blk, double* mn) {
+    constexpr int NSRC_A = NSRC > 0 ? NSRC : 1;
+    if constexpr (sum_f32<K>::value) {
+        float mf[K::NM > 0 ? K::NM : 1];
+        for (int a = 0; a < K::NM; a++) mf[a] = (float)mn[a];
+        for (int c = 0; c < n; c += 32) {
+            float fb[K::NS > 0 ? K::NS : 1];
+            for (int a = 0; a < K::NS; a++) fb[a] = 0.0f;
+            const int e = n < c + 32 ? n : c + 32;
+            for (int jt = c; jt < e; jt++) {
+                double sr[NSRC_A];
+                const int idx = b0 + jt;
+                for (int f = 0; f < NSRC; f++) sr[f] = tp[f * GROUP + idx];
+                k.pair(s, i, sr, jbase + jt, fb, mf);
+            }
+            for (int a = 0; a < K::NS; a++) blk[a] += (double)fb[a];
+        }
+        for (int a = 0; a < K::NM; a++) mn[a] = n2_fmin(mn[a], (double)mf[a]);
+    } else {
+        for (int jt = 0; jt < n; jt++) {
+            double sr[NSRC_A];
+            const int idx = b0 + jt;
+            for (int f = 0; f < NSRC; f++) sr[f] = tp[f * GROUP + idx];
+            k.pair(s, i, sr, jbase + jt, blk, mn);
+        }
+    }
+}
+
 namespace n2_detail {
-// One team: TS / R threads, TS / (R P) sinks, P threads per sink. Each sink's sources are taken in tiles of TS (aligned to the
-// chunk start; a tile is the Kahan block, as TS >= N2_KAHAN_BLOCK on the devices), and the P threads of a sink take
-// P consecutive tiles at a time: thread p computes the plain sum of tile p, the first thread then Kahan-adds the P tile
-// sums in tile order. That is exactly the P = 1 accumulation (plain sum per tile, Kahan over tiles in order), so the
-// sums are bit-identical for every P; minima are order-independent (the pre-rejects only skip pairs that cannot lower
-// the minimum). P > 1 multiplies the teams by P, R > 1 by R at the same tile (finer load balance; team_shape).
+// One team: TS / R threads, TS / (R P) sinks, P threads per sink. Sources are staged in SoA LDS layout
+// (tile[f * GROUP + u], compile-time GROUP stride) to eliminate LDS store bank conflicts and enable 1-cycle
+// warp-broadcast reads. Each sink accumulates plain sums over TS sources and Kahan-adds tile sums in exact
+// tile order -> strict 0-ULP bit-identical for every (P, R).
 template <int TS, int P, int R, class K>
 void run_tiled(const char* name, int i0, int ni, int j0, int nj, const K& k) {
-    using team_policy = Kokkos::TeamPolicy<>;
-    using member_type = team_policy::member_type;
-    using scratch_space = Kokkos::DefaultExecutionSpace::scratch_memory_space;
     constexpr int NS = K::NS, NM = K::NM, NSRC = K::NSRC;
-    constexpr int NSa = NS > 0 ? NS : 1, NMa = NM > 0 ? NM : 1;
+    constexpr int NSa = NS > 0 ? NS : 1, NMa = NM > 0 ? NM : 1, NSRC_A = NSRC > 0 ? NSRC : 1;
     constexpr int TT = TS / R;                // threads per team
     constexpr int S = TT / P;                 // sinks per team
     constexpr int GROUP = P * TS;             // sources staged per step
     static_assert(TS % R == 0 && TT % P == 0, "team shape");
     static_assert((P == 1 && R == 1) || TS >= N2_KAHAN_BLOCK, "P, R > 1 need tiles that are whole Kahan blocks");
+    using team_policy = Kokkos::TeamPolicy<>;
+    using member_type = typename team_policy::member_type;
+    using scratch_space = Kokkos::DefaultExecutionSpace::scratch_memory_space;
     constexpr int XCH = P > 1 ? (P - 1) * S * (NS + NM) : 0;   // tile sums / minima handed to the first thread
     const size_t scratch = (size_t)std::max(GROUP * NSRC, XCH) * sizeof(double);
     const int iblocks = (ni + S - 1) / S;
@@ -157,6 +186,7 @@ void run_tiled(const char* name, int i0, int ni, int j0, int nj, const K& k) {
             const int c0 = j0 + q * chunk, c1 = Kokkos::min(j0 + nj, c0 + chunk);
             Kokkos::View<double*, scratch_space, Kokkos::MemoryUnmanaged> tile(team.team_scratch(0),
                                                                                scratch / sizeof(double));
+            double* __restrict__ tp = tile.data();
 
             typename K::Sink s{};
             if (active) s = k.sink(i);
@@ -168,11 +198,23 @@ void run_tiled(const char* name, int i0, int ni, int j0, int nj, const K& k) {
 
             for (int g0 = c0; g0 < c1; g0 += GROUP) {
                 const int ng = Kokkos::min(GROUP, c1 - g0);
-                for (int u = t; u < ng; u += TT) k.source(g0 + u, &tile(u * NSRC));
+                if (TS >= 64) {
+                    for (int u = t; u < ng; u += TT) {
+                        double tmp[NSRC_A];
+                        k.source(g0 + u, tmp);
+                        for (int f = 0; f < NSRC; f++) tp[f * GROUP + u] = tmp[f];
+                    }
+                } else {
+                    for (int u = t; u < ng; u += TT) k.source(g0 + u, tp + (size_t)u * NSRC);
+                }
                 team.team_barrier();
                 const int b0 = p * TS, n = Kokkos::min(TS, ng - b0);   // this thread's tile of the group
                 if (active && n > 0) {
-                    n2_pairs(k, s, i, &tile(b0 * NSRC), g0 + b0, n, blk, mn);
+                    if (TS >= 64) {
+                        n2_pairs_soa<NSRC, GROUP>(k, s, i, tp, b0, g0 + b0, n, blk, mn);
+                    } else {
+                        n2_pairs(k, s, i, tp + (size_t)b0 * NSRC, g0 + b0, n, blk, mn);
+                    }
                     if (P == 1) {   // not constexpr-if: nvcc extended lambdas cannot first-capture there
                         in_block += n;
                         if (in_block >= N2_KAHAN_BLOCK || g0 + n >= c1) {
@@ -184,9 +226,8 @@ void run_tiled(const char* name, int i0, int ni, int j0, int nj, const K& k) {
                 team.team_barrier();
                 if (P > 1) {
                     const int ntile = (ng + TS - 1) / TS;        // tiles in this group (the last may be partial)
-                    double* x = &tile(0);
                     if (p > 0 && active && p < ntile) {
-                        double* o = x + ((size_t)(p - 1) * S + (t - p * S)) * (NS + NM);
+                        double* o = tp + ((size_t)(p - 1) * S + (t - p * S)) * (NS + NM);
                         for (int a = 0; a < NS; a++) o[a] = blk[a];
                         for (int a = 0; a < NM; a++) o[NS + a] = mn[a];
                     }
@@ -194,7 +235,7 @@ void run_tiled(const char* name, int i0, int ni, int j0, int nj, const K& k) {
                     if (p == 0 && active) {
                         for (int a = 0; a < NS; a++) { kahan_add(sum[a], comp[a], blk[a]); blk[a] = 0.0; }
                         for (int r = 1; r < ntile; r++) {
-                            const double* o = x + ((size_t)(r - 1) * S + t) * (NS + NM);
+                            const double* o = tp + ((size_t)(r - 1) * S + t) * (NS + NM);
                             for (int a = 0; a < NS; a++) kahan_add(sum[a], comp[a], o[a]);
                             for (int a = 0; a < NM; a++) mn[a] = Kokkos::fmin(mn[a], o[NS + a]);
                         }
@@ -236,17 +277,7 @@ void run_tiled(const char* name, int i0, int ni, int j0, int nj, const K& k) {
     }
 }
 
-// Team shape (P threads per sink, team of TS / R threads) of run_tiled. Results do not depend on it, so the choice may
-// follow the local slice (unlike the chunk count). Measured on one A100 (n2-bench, 200k Plummer/Kroupa, 10 % binaries;
-// sinks:sources:set):
-//   force 200k:200k 161 -> 176 Gpairs/s with P = 4, 35k:140k:140k 107 -> 146, 12.5k:50k:50k 140 -> 164, never slower;
-//   grad (P = 4 exceeds 48 KB at TS = 256) 103 -> 109 and 70 -> 92 with P = 2;
-//   time steps (DtK, AccDtK: FILL_ONLY) lose with P > 1 except below ~1.5 teams per SM (fewer pre-rejected pairs per
-//   thread, three barriers per group): 35k:140k:140k (137 teams of 256) 43.8 -> 49.5 with P = 2, R = 2. Teams of 128
-//   threads on 256-source tiles (R = 2; ~108 registers, so 2 teams of 256 per SM fill unevenly) give dt 200k:200k
-//   65.9 -> 69.6, 50k:200k:200k 62.4 -> 61.1; teams of 64 (TS = 128, R = 2) lose (12.5k:50k:50k 46.1 -> 38.2).
-// So: forces / gradients the largest P <= 4 within 48 KB, R = 1; time steps R = 2 at TS = 256, P = 2 below 1.5 teams
-// per SM.
+// Team shape (P threads per sink, team of TS / R threads) of run_tiled. Results do not depend on it.
 // NBODY_N2_P = 1, 2, 4 and NBODY_N2_R = 1, 2 force the shape (where it is instantiated and fits).
 template <class K, class = void> struct fill_only : std::false_type {};
 template <class K> struct fill_only<K, std::void_t<decltype(K::FILL_ONLY)>> : std::bool_constant<K::FILL_ONLY> {};
@@ -258,8 +289,8 @@ inline TeamShape team_shape(long long teams, int TS, int nsrc, int ns_nm, bool f
     if (ns_nm == 0) return {1, 1};   // append-only kernels (NgbK, EdgeK) keep one thread per sink
     auto fits = [&](int P) { return (size_t)P * TS * nsrc * sizeof(double) <= 45 * 1024; };   // CUDA: 47088 bytes usable of 48 KB
     TeamShape t;
+    const double sms = Kokkos::DefaultExecutionSpace().concurrency() / 2048.0;
     if (fill_only_kernel) {
-        const double sms = Kokkos::DefaultExecutionSpace().concurrency() / 2048.0;
         t = {(teams < 1.5 * sms && fits(2)) ? 2 : 1, TS >= 256 ? 2 : 1};
     } else {
         t = {fits(4) ? 4 : fits(2) ? 2 : 1, 1};

@@ -73,7 +73,9 @@ std::vector<MigratedParticle> pack_owned_to_host(const Particles& p, int n_owned
         return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(0, n_owned)));
     };
     auto hx = sub(p.x), hy = sub(p.y), hz = sub(p.z);
-    auto hix = sub(p.ix), hiy = sub(p.iy), hiz = sub(p.iz);
+    const bool has_ip = p.has_int_pos();
+    Kokkos::View<int64_t*, Kokkos::HostSpace> hix, hiy, hiz;
+    if (has_ip) { hix = sub(p.ix); hiy = sub(p.iy); hiz = sub(p.iz); }
     auto hvx = sub(p.vx), hvy = sub(p.vy), hvz = sub(p.vz);
     auto hcvx = sub(p.cvx), hcvy = sub(p.cvy), hcvz = sub(p.cvz);
     auto hax = sub(p.ax), hay = sub(p.ay), haz = sub(p.az);
@@ -82,7 +84,8 @@ std::vector<MigratedParticle> pack_owned_to_host(const Particles& p, int n_owned
     for (int i = 0; i < n_owned; i++) {
         auto& q = out[i];
         q.x = hx(i); q.y = hy(i); q.z = hz(i);
-        q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
+        if (has_ip) { q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i); }
+        else { q.ix = 0; q.iy = 0; q.iz = 0; }
         q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
         q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
         q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
@@ -122,7 +125,13 @@ void unpack_owned_from_host(Particles& p, int& cap_io, const std::vector<Migrate
 
     auto sub = [&](auto v) { return Kokkos::subview(v, Kokkos::make_pair(0, n)); };
     auto hx = Kokkos::create_mirror_view(sub(p.x)), hy = Kokkos::create_mirror_view(sub(p.y)), hz = Kokkos::create_mirror_view(sub(p.z));
-    auto hix = Kokkos::create_mirror_view(sub(p.ix)), hiy = Kokkos::create_mirror_view(sub(p.iy)), hiz = Kokkos::create_mirror_view(sub(p.iz));
+    const bool has_ip = p.has_int_pos();
+    decltype(Kokkos::create_mirror_view(sub(p.ix))) hix, hiy, hiz;
+    if (has_ip) {
+        hix = Kokkos::create_mirror_view(sub(p.ix));
+        hiy = Kokkos::create_mirror_view(sub(p.iy));
+        hiz = Kokkos::create_mirror_view(sub(p.iz));
+    }
     auto hvx = Kokkos::create_mirror_view(sub(p.vx)), hvy = Kokkos::create_mirror_view(sub(p.vy)), hvz = Kokkos::create_mirror_view(sub(p.vz));
     auto hcvx = Kokkos::create_mirror_view(sub(p.cvx)), hcvy = Kokkos::create_mirror_view(sub(p.cvy)), hcvz = Kokkos::create_mirror_view(sub(p.cvz));
     auto hax = Kokkos::create_mirror_view(sub(p.ax)), hay = Kokkos::create_mirror_view(sub(p.ay)), haz = Kokkos::create_mirror_view(sub(p.az));
@@ -132,7 +141,7 @@ void unpack_owned_from_host(Particles& p, int& cap_io, const std::vector<Migrate
     for (int i = 0; i < n; i++) {
         const auto& q = rec[i];
         hx(i) = q.x; hy(i) = q.y; hz(i) = q.z;
-        hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz;
+        if (has_ip) { hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz; }
         hvx(i) = q.vx; hvy(i) = q.vy; hvz(i) = q.vz;
         hcvx(i) = q.cvx; hcvy(i) = q.cvy; hcvz(i) = q.cvz;
         hax(i) = q.ax; hay(i) = q.ay; haz(i) = q.az;
@@ -140,7 +149,7 @@ void unpack_owned_from_host(Particles& p, int& cap_io, const std::vector<Migrate
         hlev(i) = q.level; horig(i) = q.orig_index;
     }
     Kokkos::deep_copy(sub(p.x), hx); Kokkos::deep_copy(sub(p.y), hy); Kokkos::deep_copy(sub(p.z), hz);
-    Kokkos::deep_copy(sub(p.ix), hix); Kokkos::deep_copy(sub(p.iy), hiy); Kokkos::deep_copy(sub(p.iz), hiz);
+    if (has_ip) { Kokkos::deep_copy(sub(p.ix), hix); Kokkos::deep_copy(sub(p.iy), hiy); Kokkos::deep_copy(sub(p.iz), hiz); }
     Kokkos::deep_copy(sub(p.vx), hvx); Kokkos::deep_copy(sub(p.vy), hvy); Kokkos::deep_copy(sub(p.vz), hvz);
     Kokkos::deep_copy(sub(p.cvx), hcvx); Kokkos::deep_copy(sub(p.cvy), hcvy); Kokkos::deep_copy(sub(p.cvz), hcvz);
     Kokkos::deep_copy(sub(p.ax), hax); Kokkos::deep_copy(sub(p.ay), hay); Kokkos::deep_copy(sub(p.az), haz);

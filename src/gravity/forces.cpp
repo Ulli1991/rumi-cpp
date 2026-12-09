@@ -129,6 +129,7 @@ struct TreeStats {
 template <class Exec>
 struct TreePair {
     dtt::PointTree<Exec> pos, vel;
+    dtt::TidalTrees<Exec> tid;
     dtt::HashCellList<Exec> ngb_hcl;
 };
 template <class Exec>
@@ -147,12 +148,24 @@ void tree_min_dt_on(Particles& p, int i0, int ni, int j0, int nj, const PairVel&
                     double soft2, double eta_ff, double eta_fb) {
     auto& T = trees<Exec>();
     const double *X = p.x.data(), *Y = p.y.data(), *Z = p.z.data(), *M = p.mass.data();
-    T.pos.build(j0, nj, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, false, true, cv.k.ptr, cv.kf.ptr);
-    T.vel.build(j0, nj, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, true, false, cv.k.ptr, cv.kf.ptr);
+    ScratchArena* arena = nullptr;
+    if constexpr (std::is_same_v<Exec, DevExec>) {
+        arena = &ScratchArena::global();
+        arena->begin("dt_tree");
+    }
+    T.pos.build(j0, nj, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, false, true, nullptr, nullptr, sid, arena);
+    T.vel.build(j0, nj, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, true, false, nullptr, nullptr, sid, arena);
+    T.tid.invalidate();
     dtt::DtParams prm{G, soft2, eta_ff, eta_fb, tree_dt_vc_fac, cv.k.ptr, cv.kf.ptr};
     long long np = 0;
-    dtt::min_pair_dt(T.pos, T.vel, i0, ni, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, sid, p.dt_adapt.data(), prm, &np);
+    dtt::min_pair_dt(T.pos, T.vel, i0, ni, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, sid, p.dt_adapt.data(), prm, &np, nullptr, &T.tid, arena);
     g_tree_stats.dt_pairs += np;
+    if constexpr (std::is_same_v<Exec, DevExec>) {
+        T.pos.release();
+        T.vel.release();
+        T.tid.release();
+        arena->end("dt_tree");
+    }
 }
 
 void tree_min_dt(TreeMode mode, Particles& p, int i0, int ni, int j0, int nj, const PairVel& cv, const int* sid,
@@ -554,10 +567,13 @@ static void neighbor_search_kernel(Particles& p, int start, int count, double G,
                                           g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
         } else {
             auto& T = trees<DevExec>();
+            ScratchArena::ScopedGuard guard(ScratchArena::global(), "ngb_hcl");
             T.ngb_hcl.build(start, count, r_ngb_max, X, Y, Z, VX, VY, VZ, M,
-                            r_ngb, pivot_dt, g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
+                            r_ngb, pivot_dt, g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide,
+                            &ScratchArena::global());
             dtt::ngb_pairs_hash_cell_list(T.ngb_hcl, G, r_ngb, r_ngb_max * r_ngb_max, pivot_dt, o,
                                           g_collisional.ngb_inv_mref, g_collisional.r_ngb_wide);
+            T.ngb_hcl.release();
         }
         if (!host_exec()) Kokkos::fence("forces.cpp:362");
         return;
@@ -709,14 +725,26 @@ static bool collect_fast_pair_edges(Particles& p, int start, int count, double p
             using Exec = decltype(exec_tag);
             auto& T = trees<Exec>();
             const double *X = p.x.data(), *Y = p.y.data(), *Z = p.z.data(), *M = p.mass.data();
-            T.pos.build(start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, false, true, cv.k.ptr, cv.kf.ptr);
-            T.vel.build(start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, true, false, cv.k.ptr, cv.kf.ptr);
+            ScratchArena* arena = nullptr;
+            if constexpr (std::is_same_v<Exec, DevExec>) {
+                arena = &ScratchArena::global();
+                arena->begin("cc_tree");
+            }
+            T.pos.build(start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, false, true, nullptr, nullptr, sid, arena);
+            T.vel.build(start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, true, false, nullptr, nullptr, sid, arena);
+            T.tid.invalidate();
             dtt::DtParams prm{G, soft2, e.ff, e.fb, tree_dt_vc_fac, cv.k.ptr, cv.kf.ptr};
             dtt::min_pair_dt(T.pos, T.vel, start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, sid,
-                             dmin.data() - start, prm);
+                             dmin.data() - start, prm, nullptr, nullptr, &T.tid, arena);
             dtt::fast_pair_edges(T.pos, T.vel, start, count, X, Y, Z, cv.x.ptr, cv.y.ptr, cv.z.ptr, M, sid,
                                  dmin.data() - start, pivot, cc_buf(0).data(), cc_buf(1).data(), cc_buf(2).data(),
-                                 cap, prm);
+                                 cap, prm, &T.tid, arena);
+            if constexpr (std::is_same_v<Exec, DevExec>) {
+                T.pos.release();
+                T.vel.release();
+                T.tid.release();
+                arena->end("cc_tree");
+            }
         };
         if (mode == TreeMode::Host) {
             Kokkos::fence("forces.cpp:cc_tree_host");

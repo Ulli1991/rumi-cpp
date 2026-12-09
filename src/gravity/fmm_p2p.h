@@ -127,7 +127,7 @@ inline void launch_fmm_p2p_pot_gpu(
     using scratch = Kokkos::DefaultExecutionSpace::scratch_memory_space;
     using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
     using SI = Kokkos::View<int*, scratch, Kokkos::MemoryUnmanaged>;
-    const size_t shmem = 4 * SD::shmem_size(CHUNK) + SI::shmem_size(1);
+    const size_t shmem = 4 * SD::shmem_size(CHUNK) + SI::shmem_size(2 * TEAM_SZ + 1);
     const Softening soft{1, 0.0, h};
     Kokkos::parallel_for("fmm_p2p_pot",
         team_policy(nl, TEAM_SZ).set_scratch_size(0, Kokkos::PerTeam(shmem)),
@@ -138,25 +138,34 @@ inline void launch_fmm_p2p_pot_gpu(
         const int tr = t.team_rank();
         SD tx_v(t.team_scratch(0), CHUNK), ty_v(t.team_scratch(0), CHUNK);
         SD tz_v(t.team_scratch(0), CHUNK), tm_v(t.team_scratch(0), CHUNK);
-        SI s_any(t.team_scratch(0), 1);
+        SI s_buf(t.team_scratch(0), 2 * TEAM_SZ + 1);
         double* __restrict__ tx = tx_v.data();
         double* __restrict__ ty = ty_v.data();
         double* __restrict__ tz = tz_v.data();
         double* __restrict__ tm = tm_v.data();
+        int* __restrict__ s_act = s_buf.data();
+        int* __restrict__ s_cnt = s_act + 2 * TEAM_SZ;
         const int nq0 = near_ptr_p[c], nq1 = near_ptr_p[c + 1];
 
         for (int sub0 = ib0; sub0 < ib1; sub0 += 2 * TEAM_SZ) {
-            const int i0 = sub0 + tr;
-            const int i1 = sub0 + TEAM_SZ + tr;
-            const bool act0 = (i0 < ib1) && (sorig_p[i0] >= s_i0) && (sorig_p[i0] < s_i1);
-            const bool act1 = (i1 < ib1) && (sorig_p[i1] >= s_i0) && (sorig_p[i1] < s_i1);
-            if (tr == 0) s_any(0) = 0;
+            // Compact active sinks of this strip into s_act[0..nact-1] so multi-GPU slices pack active warps tightly!
+            const int r0 = sub0 + tr;
+            const int r1 = sub0 + TEAM_SZ + tr;
+            const bool a0 = (r0 < ib1) && (sorig_p[r0] >= s_i0) && (sorig_p[r0] < s_i1);
+            const bool a1 = (r1 < ib1) && (sorig_p[r1] >= s_i0) && (sorig_p[r1] < s_i1);
+            if (tr == 0) s_cnt[0] = 0;
             t.team_barrier();
-            if (act0 || act1) s_any(0) = 1;
+            if (a0) { const int pos = Kokkos::atomic_fetch_add(s_cnt, 1); s_act[pos] = r0; }
+            if (a1) { const int pos = Kokkos::atomic_fetch_add(s_cnt, 1); s_act[pos] = r1; }
             t.team_barrier();
-            if (!s_any(0)) continue;
+            const int nact = s_cnt[0];
+            if (nact == 0) continue;
 
-            const bool has_s1 = (sub0 + TEAM_SZ < ib1);
+            const bool act0 = (tr < nact);
+            const bool has_s1 = (nact > TEAM_SZ);
+            const bool act1 = (TEAM_SZ + tr < nact);
+            const int i0 = act0 ? s_act[tr] : ib0;
+            const int i1 = act1 ? s_act[TEAM_SZ + tr] : ib0;
             const double x0 = act0 ? sx_p[i0] : 0.0, y0 = act0 ? sy_p[i0] : 0.0, z0 = act0 ? sz_p[i0] : 0.0;
             const double x1 = act1 ? sx_p[i1] : 0.0, y1 = act1 ? sy_p[i1] : 0.0, z1 = act1 ? sz_p[i1] : 0.0;
             double spa0 = 0.0, cpa0 = 0.0, spa1 = 0.0, cpa1 = 0.0;
@@ -172,43 +181,50 @@ inline void launch_fmm_p2p_pot_gpu(
                         tx[tr] = sx_p[j]; ty[tr] = sy_p[j]; tz[tr] = sz_p[j]; tm[tr] = sm_p[j];
                     }
                     t.team_barrier();
-                    if (act0 || act1) {
-                        for (int k = 0; k < cnt; k++) {
-                            const int j = base + k;
-                            const double xj = tx[k], yj = ty[k], zj = tz[k], mj = tm[k];
-                            if (act0) {
+                    if (act0) {
+                        if (!has_s1) {
+                            for (int k = 0; k < cnt; k++) {
+                                const int j = base + k;
                                 const bool w = !self_c || (j != i0);
-                                const double dx = xj - x0, dy = yj - y0, dz = zj - z0;
+                                const double dx = tx[k] - x0, dy = ty[k] - y0, dz = tz[k] - z0;
                                 const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
                                 double wpot;
-                                if constexpr (SPLINE) {
-                                    wpot = (r2 >= h2) ? fast_rsqrt(r2) : soft.spline_w(r2);
-                                } else {
-                                    wpot = fast_rsqrt(r2);
-                                }
-                                bp0 += (w ? mj : 0.0) * wpot;
+                                if constexpr (SPLINE) wpot = (r2 >= h2) ? fast_rsqrt(r2) : soft.spline_w(r2);
+                                else wpot = fast_rsqrt(r2);
+                                bp0 += (w ? tm[k] : 0.0) * wpot;
                             }
-                            if (has_s1 && act1) {
-                                const bool w = !self_c || (j != i1);
-                                const double dx = xj - x1, dy = yj - y1, dz = zj - z1;
-                                const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
-                                double wpot;
-                                if constexpr (SPLINE) {
-                                    wpot = (r2 >= h2) ? fast_rsqrt(r2) : soft.spline_w(r2);
-                                } else {
-                                    wpot = fast_rsqrt(r2);
+                        } else {
+                            for (int k = 0; k < cnt; k++) {
+                                const int j = base + k;
+                                const double xj = tx[k], yj = ty[k], zj = tz[k], mj = tm[k];
+                                {
+                                    const bool w = !self_c || (j != i0);
+                                    const double dx = xj - x0, dy = yj - y0, dz = zj - z0;
+                                    const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                                    double wpot;
+                                    if constexpr (SPLINE) wpot = (r2 >= h2) ? fast_rsqrt(r2) : soft.spline_w(r2);
+                                    else wpot = fast_rsqrt(r2);
+                                    bp0 += (w ? mj : 0.0) * wpot;
                                 }
-                                bp1 += (w ? mj : 0.0) * wpot;
+                                if (act1) {
+                                    const bool w = !self_c || (j != i1);
+                                    const double dx = xj - x1, dy = yj - y1, dz = zj - z1;
+                                    const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                                    double wpot;
+                                    if constexpr (SPLINE) wpot = (r2 >= h2) ? fast_rsqrt(r2) : soft.spline_w(r2);
+                                    else wpot = fast_rsqrt(r2);
+                                    bp1 += (w ? mj : 0.0) * wpot;
+                                }
                             }
                         }
                     }
                     t.team_barrier();
                 }
                 if (act0) { double yv = bp0 - cpa0, tv = spa0 + yv; cpa0 = (tv - spa0) - yv; spa0 = tv; }
-                if (has_s1 && act1) { double yv = bp1 - cpa1, tv = spa1 + yv; cpa1 = (tv - spa1) - yv; spa1 = tv; }
+                if (act1) { double yv = bp1 - cpa1, tv = spa1 + yv; cpa1 = (tv - spa1) - yv; spa1 = tv; }
             }
             if (act0) sphi_p[i0] = -G * (spa0 - cpa0);
-            if (has_s1 && act1) sphi_p[i1] = -G * (spa1 - cpa1);
+            if (act1) sphi_p[i1] = -G * (spa1 - cpa1);
         }
     });
 }
@@ -229,7 +245,7 @@ inline void launch_fmm_p2p_acc_gpu(
     using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
     using SI = Kokkos::View<int*, scratch, Kokkos::MemoryUnmanaged>;
     constexpr int N_INT_TILES = (HAS_SID ? 1 : 0) + (HAS_CID ? 1 : 0) + (HAS_CROSS ? 1 : 0);
-    const size_t shmem = 4 * SD::shmem_size(CHUNK) + SI::shmem_size(N_INT_TILES * CHUNK + 1);
+    const size_t shmem = 4 * SD::shmem_size(CHUNK) + SI::shmem_size(N_INT_TILES * CHUNK + 2 * TEAM_SZ + 1);
     Kokkos::parallel_for("fmm_p2p",
         team_policy(nl, TEAM_SZ).set_scratch_size(0, Kokkos::PerTeam(shmem)),
         KOKKOS_LAMBDA(const member& t) {
@@ -239,30 +255,37 @@ inline void launch_fmm_p2p_acc_gpu(
         const int tr = t.team_rank();
         SD tx_v(t.team_scratch(0), CHUNK), ty_v(t.team_scratch(0), CHUNK);
         SD tz_v(t.team_scratch(0), CHUNK), tm_v(t.team_scratch(0), CHUNK);
-        SI ibuf(t.team_scratch(0), N_INT_TILES * CHUNK + 1);
+        SI ibuf(t.team_scratch(0), N_INT_TILES * CHUNK + 2 * TEAM_SZ + 1);
         double* __restrict__ tx = tx_v.data();
         double* __restrict__ ty = ty_v.data();
         double* __restrict__ tz = tz_v.data();
         double* __restrict__ tm = tm_v.data();
         int* __restrict__ ib = ibuf.data();
-        int* __restrict__ s_any = ib + N_INT_TILES * CHUNK;
+        int* __restrict__ s_act = ib + N_INT_TILES * CHUNK;
+        int* __restrict__ s_cnt = s_act + 2 * TEAM_SZ;
         int* __restrict__ tsid = HAS_SID ? ib : nullptr;
         int* __restrict__ tcid = HAS_CID ? (ib + (HAS_SID ? CHUNK : 0)) : nullptr;
         int* __restrict__ tgrp = HAS_CROSS ? (ib + ((HAS_SID ? 1 : 0) + (HAS_CID ? 1 : 0)) * CHUNK) : nullptr;
         const int nq0 = near_ptr_p[c], nq1 = near_ptr_p[c + 1];
 
         for (int sub0 = ib0; sub0 < ib1; sub0 += 2 * TEAM_SZ) {
-            const int i0 = sub0 + tr;
-            const int i1 = sub0 + TEAM_SZ + tr;
-            const bool act0 = (i0 < ib1) && (sorig_p[i0] >= s_i0) && (sorig_p[i0] < s_i1);
-            const bool act1 = (i1 < ib1) && (sorig_p[i1] >= s_i0) && (sorig_p[i1] < s_i1);
-            if (tr == 0) s_any[0] = 0;
+            const int r0 = sub0 + tr;
+            const int r1 = sub0 + TEAM_SZ + tr;
+            const bool a0 = (r0 < ib1) && (sorig_p[r0] >= s_i0) && (sorig_p[r0] < s_i1);
+            const bool a1 = (r1 < ib1) && (sorig_p[r1] >= s_i0) && (sorig_p[r1] < s_i1);
+            if (tr == 0) s_cnt[0] = 0;
             t.team_barrier();
-            if (act0 || act1) s_any[0] = 1;
+            if (a0) { const int pos = Kokkos::atomic_fetch_add(s_cnt, 1); s_act[pos] = r0; }
+            if (a1) { const int pos = Kokkos::atomic_fetch_add(s_cnt, 1); s_act[pos] = r1; }
             t.team_barrier();
-            if (!s_any[0]) continue;
+            const int nact = s_cnt[0];
+            if (nact == 0) continue;
 
-            const bool has_s1 = (sub0 + TEAM_SZ < ib1);
+            const bool act0 = (tr < nact);
+            const bool has_s1 = (nact > TEAM_SZ);
+            const bool act1 = (TEAM_SZ + tr < nact);
+            const int i0 = act0 ? s_act[tr] : ib0;
+            const int i1 = act1 ? s_act[TEAM_SZ + tr] : ib0;
             const double x0 = act0 ? sx_p[i0] : 0.0, y0 = act0 ? sy_p[i0] : 0.0, z0 = act0 ? sz_p[i0] : 0.0;
             const double x1 = act1 ? sx_p[i1] : 0.0, y1 = act1 ? sy_p[i1] : 0.0, z1 = act1 ? sz_p[i1] : 0.0;
             const int si0 = (HAS_SID && act0) ? ssid_p[i0] : -1, si1 = (HAS_SID && act1) ? ssid_p[i1] : -1;
@@ -287,9 +310,9 @@ inline void launch_fmm_p2p_acc_gpu(
                         if constexpr (HAS_CROSS) tgrp[tr] = sgrp_p[j];
                     }
                     t.team_barrier();
-                    if (act0 || act1) {
+                    if (act0) {
                         if constexpr (!SPLINE && !HAS_SID && !HAS_CROSS && !HAS_CID) {
-                            if (!self_c && has_s1 && act0 && act1) {
+                            if (!self_c && act1) {
                                 // Fast branch-free dual-sink Newtonian inner loop (other-cell collisionless)
                                 for (int k = 0; k < cnt; k++) {
                                     const double xj = tx[k], yj = ty[k], zj = tz[k], mj = tm[k];
@@ -303,11 +326,21 @@ inline void launch_fmm_p2p_acc_gpu(
                                     const double g1 = mj * (ir1 * ir1 * ir1);
                                     bx1 += g1 * dx1; by1 += g1 * dy1; bz1 += g1 * dz1;
                                 }
+                            } else if (!has_s1) {
+                                for (int k = 0; k < cnt; k++) {
+                                    const int j = base + k;
+                                    const bool w = !self_c || (j != i0);
+                                    const double dx = tx[k] - x0, dy = ty[k] - y0, dz = tz[k] - z0;
+                                    const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                                    const double ir = fast_rsqrt(r2);
+                                    const double g = (w ? tm[k] : 0.0) * (ir * ir * ir);
+                                    bx0 += g * dx; by0 += g * dy; bz0 += g * dz;
+                                }
                             } else {
                                 for (int k = 0; k < cnt; k++) {
                                     const int j = base + k;
                                     const double xj = tx[k], yj = ty[k], zj = tz[k], mj = tm[k];
-                                    if (act0) {
+                                    {
                                         const bool w = !self_c || (j != i0);
                                         const double dx = xj - x0, dy = yj - y0, dz = zj - z0;
                                         const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
@@ -315,7 +348,7 @@ inline void launch_fmm_p2p_acc_gpu(
                                         const double g = (w ? mj : 0.0) * (ir * ir * ir);
                                         bx0 += g * dx; by0 += g * dy; bz0 += g * dz;
                                     }
-                                    if (has_s1 && act1) {
+                                    if (act1) {
                                         const bool w = !self_c || (j != i1);
                                         const double dx = xj - x1, dy = yj - y1, dz = zj - z1;
                                         const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
@@ -325,6 +358,29 @@ inline void launch_fmm_p2p_acc_gpu(
                                     }
                                 }
                             }
+                        } else if (!has_s1) {
+                            for (int k = 0; k < cnt; k++) {
+                                const int j = base + k;
+                                const double xj = tx[k], yj = ty[k], zj = tz[k], mj = tm[k];
+                                const int sj = HAS_SID ? tsid[k] : -1;
+                                const int cj = HAS_CID ? tcid[k] : -1;
+                                const int gj = HAS_CROSS ? tgrp[k] : 0;
+                                bool w = !self_c || (j != i0);
+                                if constexpr (HAS_CROSS) w = w && (!cross_rt || (gj != gi0));
+                                if constexpr (HAS_SID)   w = w && !((si0 >= 0) && (sj == si0));
+                                if constexpr (HAS_CID)   w = w && !((ci0 >= 0) && (cj == ci0));
+                                const double dx = xj - x0, dy = yj - y0, dz = zj - z0;
+                                const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                                double g;
+                                if constexpr (SPLINE) {
+                                    if (r2 >= h2) { const double ir = fast_rsqrt(r2); g = (w ? mj : 0.0) * (ir * ir * ir); }
+                                    else          { g = (w ? mj : 0.0) * kernel_g(r2, ktype, h); }
+                                } else {
+                                    const double ir = fast_rsqrt(r2);
+                                    g = (w ? mj : 0.0) * (ir * ir * ir);
+                                }
+                                bx0 += g * dx; by0 += g * dy; bz0 += g * dz;
+                            }
                         } else {
                             for (int k = 0; k < cnt; k++) {
                                 const int j = base + k;
@@ -332,7 +388,7 @@ inline void launch_fmm_p2p_acc_gpu(
                                 const int sj = HAS_SID ? tsid[k] : -1;
                                 const int cj = HAS_CID ? tcid[k] : -1;
                                 const int gj = HAS_CROSS ? tgrp[k] : 0;
-                                if (act0) {
+                                {
                                     bool w = !self_c || (j != i0);
                                     if constexpr (HAS_CROSS) w = w && (!cross_rt || (gj != gi0));
                                     if constexpr (HAS_SID)   w = w && !((si0 >= 0) && (sj == si0));
@@ -349,7 +405,7 @@ inline void launch_fmm_p2p_acc_gpu(
                                     }
                                     bx0 += g * dx; by0 += g * dy; bz0 += g * dz;
                                 }
-                                if (has_s1 && act1) {
+                                if (act1) {
                                     bool w = !self_c || (j != i1);
                                     if constexpr (HAS_CROSS) w = w && (!cross_rt || (gj != gi1));
                                     if constexpr (HAS_SID)   w = w && !((si1 >= 0) && (sj == si1));
@@ -376,14 +432,14 @@ inline void launch_fmm_p2p_acc_gpu(
                     yv = by0 - cy0; tv = sya0 + yv; cy0 = (tv - sya0) - yv; sya0 = tv;
                     yv = bz0 - cz0; tv = sza0 + yv; cz0 = (tv - sza0) - yv; sza0 = tv;
                 }
-                if (has_s1 && act1) {
+                if (act1) {
                     double yv = bx1 - cx1, tv = sxa1 + yv; cx1 = (tv - sxa1) - yv; sxa1 = tv;
                     yv = by1 - cy1; tv = sya1 + yv; cy1 = (tv - sya1) - yv; sya1 = tv;
                     yv = bz1 - cz1; tv = sza1 + yv; cz1 = (tv - sza1) - yv; sza1 = tv;
                 }
             }
             if (act0) { ax_p[i0] = G * (sxa0 - cx0); ay_p[i0] = G * (sya0 - cy0); az_p[i0] = G * (sza0 - cz0); }
-            if (has_s1 && act1) { ax_p[i1] = G * (sxa1 - cx1); ay_p[i1] = G * (sya1 - cy1); az_p[i1] = G * (sza1 - cz1); }
+            if (act1) { ax_p[i1] = G * (sxa1 - cx1); ay_p[i1] = G * (sya1 - cy1); az_p[i1] = G * (sza1 - cz1); }
         }
     });
 }
@@ -406,7 +462,7 @@ inline void launch_fmm_p2p_grad_gpu(
     using SD = Kokkos::View<double*, scratch, Kokkos::MemoryUnmanaged>;
     using SI = Kokkos::View<int*, scratch, Kokkos::MemoryUnmanaged>;
     constexpr int N_INT_TILES = (HAS_SID ? 1 : 0) + (HAS_CID ? 1 : 0) + (HAS_CROSS ? 1 : 0);
-    const size_t shmem = 7 * SD::shmem_size(CHUNK) + SI::shmem_size(N_INT_TILES * CHUNK + 1);
+    const size_t shmem = 7 * SD::shmem_size(CHUNK) + SI::shmem_size(N_INT_TILES * CHUNK + 2 * TEAM_SZ + 1);
     Kokkos::parallel_for("fmm_grad_p2p",
         team_policy(nl, TEAM_SZ).set_scratch_size(0, Kokkos::PerTeam(shmem)),
         KOKKOS_LAMBDA(const member& t) {
@@ -417,7 +473,7 @@ inline void launch_fmm_p2p_grad_gpu(
         SD tx_v(t.team_scratch(0), CHUNK), ty_v(t.team_scratch(0), CHUNK);
         SD tz_v(t.team_scratch(0), CHUNK), tm_v(t.team_scratch(0), CHUNK);
         SD twax_v(t.team_scratch(0), CHUNK), tway_v(t.team_scratch(0), CHUNK), twaz_v(t.team_scratch(0), CHUNK);
-        SI ibuf(t.team_scratch(0), N_INT_TILES * CHUNK + 1);
+        SI ibuf(t.team_scratch(0), N_INT_TILES * CHUNK + 2 * TEAM_SZ + 1);
         double* __restrict__ tx = tx_v.data();
         double* __restrict__ ty = ty_v.data();
         double* __restrict__ tz = tz_v.data();
@@ -426,24 +482,31 @@ inline void launch_fmm_p2p_grad_gpu(
         double* __restrict__ tway = tway_v.data();
         double* __restrict__ twaz = twaz_v.data();
         int* __restrict__ ib = ibuf.data();
-        int* __restrict__ s_any = ib + N_INT_TILES * CHUNK;
+        int* __restrict__ s_act = ib + N_INT_TILES * CHUNK;
+        int* __restrict__ s_cnt = s_act + 2 * TEAM_SZ;
         int* __restrict__ tsid = HAS_SID ? ib : nullptr;
         int* __restrict__ tcid = HAS_CID ? (ib + (HAS_SID ? CHUNK : 0)) : nullptr;
         int* __restrict__ tgrp = HAS_CROSS ? (ib + ((HAS_SID ? 1 : 0) + (HAS_CID ? 1 : 0)) * CHUNK) : nullptr;
         const int nq0 = near_ptr_p[c], nq1 = near_ptr_p[c + 1];
 
         for (int sub0 = ib0; sub0 < ib1; sub0 += 2 * TEAM_SZ) {
-            const int i0 = sub0 + tr;
-            const int i1 = sub0 + TEAM_SZ + tr;
-            const bool act0 = (i0 < ib1) && (sorig_p[i0] >= s_i0) && (sorig_p[i0] < s_i1);
-            const bool act1 = (i1 < ib1) && (sorig_p[i1] >= s_i0) && (sorig_p[i1] < s_i1);
-            if (tr == 0) s_any[0] = 0;
+            const int r0 = sub0 + tr;
+            const int r1 = sub0 + TEAM_SZ + tr;
+            const bool a0 = (r0 < ib1) && (sorig_p[r0] >= s_i0) && (sorig_p[r0] < s_i1);
+            const bool a1 = (r1 < ib1) && (sorig_p[r1] >= s_i0) && (sorig_p[r1] < s_i1);
+            if (tr == 0) s_cnt[0] = 0;
             t.team_barrier();
-            if (act0 || act1) s_any[0] = 1;
+            if (a0) { const int pos = Kokkos::atomic_fetch_add(s_cnt, 1); s_act[pos] = r0; }
+            if (a1) { const int pos = Kokkos::atomic_fetch_add(s_cnt, 1); s_act[pos] = r1; }
             t.team_barrier();
-            if (!s_any[0]) continue;
+            const int nact = s_cnt[0];
+            if (nact == 0) continue;
 
-            const bool has_s1 = (sub0 + TEAM_SZ < ib1);
+            const bool act0 = (tr < nact);
+            const bool has_s1 = (nact > TEAM_SZ);
+            const bool act1 = (TEAM_SZ + tr < nact);
+            const int i0 = act0 ? s_act[tr] : ib0;
+            const int i1 = act1 ? s_act[TEAM_SZ + tr] : ib0;
             const double x0 = act0 ? sx_p[i0] : 0.0, y0 = act0 ? sy_p[i0] : 0.0, z0 = act0 ? sz_p[i0] : 0.0;
             const double w0 = act0 ? sw_p[i0] : 0.0;
             const double ax0 = act0 ? w0 * sax_p[i0] : 0.0, ay0 = act0 ? w0 * say_p[i0] : 0.0, az0 = act0 ? w0 * saz_p[i0] : 0.0;
@@ -474,15 +537,15 @@ inline void launch_fmm_p2p_grad_gpu(
                         if constexpr (HAS_CROSS) tgrp[tr] = sgrp_p[j];
                     }
                     t.team_barrier();
-                    if (act0 || act1) {
-                        for (int k = 0; k < cnt; k++) {
-                            const int j = base + k;
-                            const double xj = tx[k], yj = ty[k], zj = tz[k], mj = tm[k];
-                            const double waxj = twax[k], wayj = tway[k], wazj = twaz[k];
-                            const int sj = HAS_SID ? tsid[k] : -1;
-                            const int cj = HAS_CID ? tcid[k] : -1;
-                            const int gj = HAS_CROSS ? tgrp[k] : 0;
-                            if (act0) {
+                    if (act0) {
+                        if (!has_s1) {
+                            for (int k = 0; k < cnt; k++) {
+                                const int j = base + k;
+                                const double xj = tx[k], yj = ty[k], zj = tz[k], mj = tm[k];
+                                const double waxj = twax[k], wayj = tway[k], wazj = twaz[k];
+                                const int sj = HAS_SID ? tsid[k] : -1;
+                                const int cj = HAS_CID ? tcid[k] : -1;
+                                const int gj = HAS_CROSS ? tgrp[k] : 0;
                                 bool w = !self_c || (j != i0);
                                 if constexpr (HAS_CROSS) w = w && (!cross_rt || (gj != gi0));
                                 if constexpr (HAS_SID)   w = w && !((si0 >= 0) && (sj == si0));
@@ -494,12 +557,8 @@ inline void launch_fmm_p2p_grad_gpu(
                                 const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
                                 double g = 0.0, kv = 0.0;
                                 if constexpr (SPLINE) {
-                                    if (r2 >= h2) {
-                                        const double ir = fast_rsqrt(r2), ir2 = ir * ir;
-                                        g = ir2 * ir; kv = -3.0 * g * ir2;
-                                    } else {
-                                        kernel_gk(r2, ktype, h, g, kv);
-                                    }
+                                    if (r2 >= h2) { const double ir = fast_rsqrt(r2), ir2 = ir * ir; g = ir2 * ir; kv = -3.0 * g * ir2; }
+                                    else          { kernel_gk(r2, ktype, h, g, kv); }
                                 } else {
                                     const double ir = fast_rsqrt(r2), ir2 = ir * ir;
                                     g = ir2 * ir; kv = -3.0 * g * ir2;
@@ -510,33 +569,62 @@ inline void launch_fmm_p2p_grad_gpu(
                                 by0 += mjw * (g * day + kv * rda * dy);
                                 bz0 += mjw * (g * daz + kv * rda * dz);
                             }
-                            if (has_s1 && act1) {
-                                bool w = !self_c || (j != i1);
-                                if constexpr (HAS_CROSS) w = w && (!cross_rt || (gj != gi1));
-                                if constexpr (HAS_SID)   w = w && !((si1 >= 0) && (sj == si1));
-                                if constexpr (HAS_CID)   w = w && !((ci1 >= 0) && (cj == ci1));
-                                const double dx = xj - x1, dy = yj - y1, dz = zj - z1;
-                                const double dax = w ? (waxj - ax1) : 0.0;
-                                const double day = w ? (wayj - ay1) : 0.0;
-                                const double daz = w ? (wazj - az1) : 0.0;
-                                const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
-                                double g = 0.0, kv = 0.0;
-                                if constexpr (SPLINE) {
-                                    if (r2 >= h2) {
+                        } else {
+                            for (int k = 0; k < cnt; k++) {
+                                const int j = base + k;
+                                const double xj = tx[k], yj = ty[k], zj = tz[k], mj = tm[k];
+                                const double waxj = twax[k], wayj = tway[k], wazj = twaz[k];
+                                const int sj = HAS_SID ? tsid[k] : -1;
+                                const int cj = HAS_CID ? tcid[k] : -1;
+                                const int gj = HAS_CROSS ? tgrp[k] : 0;
+                                {
+                                    bool w = !self_c || (j != i0);
+                                    if constexpr (HAS_CROSS) w = w && (!cross_rt || (gj != gi0));
+                                    if constexpr (HAS_SID)   w = w && !((si0 >= 0) && (sj == si0));
+                                    if constexpr (HAS_CID)   w = w && !((ci0 >= 0) && (cj == ci0));
+                                    const double dx = xj - x0, dy = yj - y0, dz = zj - z0;
+                                    const double dax = w ? (waxj - ax0) : 0.0;
+                                    const double day = w ? (wayj - ay0) : 0.0;
+                                    const double daz = w ? (wazj - az0) : 0.0;
+                                    const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                                    double g = 0.0, kv = 0.0;
+                                    if constexpr (SPLINE) {
+                                        if (r2 >= h2) { const double ir = fast_rsqrt(r2), ir2 = ir * ir; g = ir2 * ir; kv = -3.0 * g * ir2; }
+                                        else          { kernel_gk(r2, ktype, h, g, kv); }
+                                    } else {
                                         const double ir = fast_rsqrt(r2), ir2 = ir * ir;
                                         g = ir2 * ir; kv = -3.0 * g * ir2;
-                                    } else {
-                                        kernel_gk(r2, ktype, h, g, kv);
                                     }
-                                } else {
-                                    const double ir = fast_rsqrt(r2), ir2 = ir * ir;
-                                    g = ir2 * ir; kv = -3.0 * g * ir2;
+                                    const double mjw = w ? mj : 0.0;
+                                    const double rda = dx * dax + dy * day + dz * daz;
+                                    bx0 += mjw * (g * dax + kv * rda * dx);
+                                    by0 += mjw * (g * day + kv * rda * dy);
+                                    bz0 += mjw * (g * daz + kv * rda * dz);
                                 }
-                                const double mjw = w ? mj : 0.0;
-                                const double rda = dx * dax + dy * day + dz * daz;
-                                bx1 += mjw * (g * dax + kv * rda * dx);
-                                by1 += mjw * (g * day + kv * rda * dy);
-                                bz1 += mjw * (g * daz + kv * rda * dz);
+                                if (act1) {
+                                    bool w = !self_c || (j != i1);
+                                    if constexpr (HAS_CROSS) w = w && (!cross_rt || (gj != gi1));
+                                    if constexpr (HAS_SID)   w = w && !((si1 >= 0) && (sj == si1));
+                                    if constexpr (HAS_CID)   w = w && !((ci1 >= 0) && (cj == ci1));
+                                    const double dx = xj - x1, dy = yj - y1, dz = zj - z1;
+                                    const double dax = w ? (waxj - ax1) : 0.0;
+                                    const double day = w ? (wayj - ay1) : 0.0;
+                                    const double daz = w ? (wazj - az1) : 0.0;
+                                    const double r2 = w ? (dx * dx + dy * dy + dz * dz) : 1.0;
+                                    double g = 0.0, kv = 0.0;
+                                    if constexpr (SPLINE) {
+                                        if (r2 >= h2) { const double ir = fast_rsqrt(r2), ir2 = ir * ir; g = ir2 * ir; kv = -3.0 * g * ir2; }
+                                        else          { kernel_gk(r2, ktype, h, g, kv); }
+                                    } else {
+                                        const double ir = fast_rsqrt(r2), ir2 = ir * ir;
+                                        g = ir2 * ir; kv = -3.0 * g * ir2;
+                                    }
+                                    const double mjw = w ? mj : 0.0;
+                                    const double rda = dx * dax + dy * day + dz * daz;
+                                    bx1 += mjw * (g * dax + kv * rda * dx);
+                                    by1 += mjw * (g * day + kv * rda * dy);
+                                    bz1 += mjw * (g * daz + kv * rda * dz);
+                                }
                             }
                         }
                     }
@@ -547,14 +635,14 @@ inline void launch_fmm_p2p_grad_gpu(
                     yv = by0 - cy0; tv = sya0 + yv; cy0 = (tv - sya0) - yv; sya0 = tv;
                     yv = bz0 - cz0; tv = sza0 + yv; cz0 = (tv - sza0) - yv; sza0 = tv;
                 }
-                if (has_s1 && act1) {
+                if (act1) {
                     double yv = bx1 - cx1, tv = sxa1 + yv; cx1 = (tv - sxa1) - yv; sxa1 = tv;
                     yv = by1 - cy1; tv = sya1 + yv; cy1 = (tv - sya1) - yv; sya1 = tv;
                     yv = bz1 - cz1; tv = sza1 + yv; cz1 = (tv - sza1) - yv; sza1 = tv;
                 }
             }
             if (act0) { gx_p[i0] += G * (sxa0 - cx0); gy_p[i0] += G * (sya0 - cy0); gz_p[i0] += G * (sza0 - cz0); }
-            if (has_s1 && act1) { gx_p[i1] += G * (sxa1 - cx1); gy_p[i1] += G * (sya1 - cy1); gz_p[i1] += G * (sza1 - cz1); }
+            if (act1) { gx_p[i1] += G * (sxa1 - cx1); gy_p[i1] += G * (sya1 - cy1); gz_p[i1] += G * (sza1 - cz1); }
         }
     });
 }

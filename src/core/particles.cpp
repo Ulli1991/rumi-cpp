@@ -4,6 +4,16 @@
 #include <cstdlib>
 #include <cstring>
 
+bool g_particles_int_pos = false;
+
+void Particles::ensure_int_pos() {
+    const size_t cap = x.extent(0);
+    if (cap == 0 || ix.extent(0) >= cap) return;
+    ix = Kokkos::View<int64_t*>("ix", cap);
+    iy = Kokkos::View<int64_t*>("iy", cap);
+    iz = Kokkos::View<int64_t*>("iz", cap);
+}
+
 void Particles::allocate(int n, bool collisional_mode) {
     N = n;
     layout_dirty_lo = 0; layout_dirty_hi = INT_MAX; removed_pid_log.clear();
@@ -24,9 +34,13 @@ void Particles::allocate(int n, bool collisional_mode) {
     dt_adapt = Kokkos::View<double*>("dt_adapt", n);
     level      = Kokkos::View<int*>("level", n);
     orig_index = Kokkos::View<int*>("orig_index", n);
-    ix = Kokkos::View<int64_t*>("ix", n);
-    iy = Kokkos::View<int64_t*>("iy", n);
-    iz = Kokkos::View<int64_t*>("iz", n);
+    if (g_particles_int_pos) {
+        ix = Kokkos::View<int64_t*>("ix", n);
+        iy = Kokkos::View<int64_t*>("iy", n);
+        iz = Kokkos::View<int64_t*>("iz", n);
+    } else {
+        ix = iy = iz = Kokkos::View<int64_t*>();
+    }
 
     // Initialize orig_index on host then copy
     {
@@ -45,21 +59,9 @@ void Particles::allocate(int n, bool collisional_mode) {
     scratch4  = Kokkos::View<double*>("s4", n);
     scratch5  = Kokkos::View<double*>("s5", n);
     scratch6  = Kokkos::View<double*>("s6", n);
-    scratch7  = Kokkos::View<double*>("s7", n);
-    scratch8  = Kokkos::View<double*>("s8", n);
-    scratch9  = Kokkos::View<double*>("s9", n);
-    scratch10 = Kokkos::View<double*>("s10", n);
-    scratch11 = Kokkos::View<double*>("s11", n);
     scratch_i  = Kokkos::View<int*>("si", n);
     scratch_i2 = Kokkos::View<int*>("si2", n);
     scratch_i3 = Kokkos::View<int*>("si3", n);
-    scratch_l1 = Kokkos::View<int64_t*>("sl1", n);
-    scratch_l2 = Kokkos::View<int64_t*>("sl2", n);
-    scratch_l3 = Kokkos::View<int64_t*>("sl3", n);
-
-    // Packed views for vectorized memory access (LayoutRight for double4 loads)
-    pos_packed = Kokkos::View<double*[4], Kokkos::LayoutRight>("pos_packed", n);
-    vel_packed = Kokkos::View<double*[4], Kokkos::LayoutRight>("vel_packed", n);
 
     // Collisional fields (only allocated when needed)
     if (collisional_mode) {
@@ -96,14 +98,9 @@ void Particles::deallocate() {
     level = orig_index = Kokkos::View<int*>();
     scratch1 = scratch2 = scratch3 = Kokkos::View<double*>();
     scratch4 = scratch5 = scratch6 = Kokkos::View<double*>();
-    scratch7 = scratch8 = scratch9 = Kokkos::View<double*>();
-    scratch10 = scratch11 = Kokkos::View<double*>();
     scratch_i = scratch_i2 = scratch_i3 = Kokkos::View<int*>();
     ix = iy = iz = Kokkos::View<int64_t*>();
-    scratch_l1 = scratch_l2 = scratch_l3 = Kokkos::View<int64_t*>();
     d_level_dts = Kokkos::View<double*>();
-    pos_packed = Kokkos::View<double*[4], Kokkos::LayoutRight>();
-    vel_packed = Kokkos::View<double*[4], Kokkos::LayoutRight>();
 
     // Collisional fields
     particle_id = Kokkos::View<int*>();
@@ -119,74 +116,6 @@ void Particles::deallocate() {
     collisional = false;
 }
 
-void Particles::pack() {
-    // Copy SoA data into packed format for vectorized access
-    auto px = x; auto py = y; auto pz = z;
-    auto pvx = vx; auto pvy = vy; auto pvz = vz;
-    auto pm = mass;
-    auto pos = pos_packed;
-    auto vel = vel_packed;
-    int NN = N;
-
-    Kokkos::parallel_for("pack", NN, KOKKOS_LAMBDA(int i) {
-        pos(i, 0) = px(i);
-        pos(i, 1) = py(i);
-        pos(i, 2) = pz(i);
-        pos(i, 3) = pm(i);
-        vel(i, 0) = pvx(i);
-        vel(i, 1) = pvy(i);
-        vel(i, 2) = pvz(i);
-        vel(i, 3) = 0.0;
-    });
-
-}
-
-void Particles::unpack() {
-    // Copy packed data back to SoA (mainly for velocities after kicks)
-    auto px = x; auto py = y; auto pz = z;
-    auto pvx = vx; auto pvy = vy; auto pvz = vz;
-    auto pos = pos_packed;
-    auto vel = vel_packed;
-    int NN = N;
-
-    Kokkos::parallel_for("unpack", NN, KOKKOS_LAMBDA(int i) {
-        px(i) = pos(i, 0);
-        py(i) = pos(i, 1);
-        pz(i) = pos(i, 2);
-        // mass doesn't change, no need to unpack
-        pvx(i) = vel(i, 0);
-        pvy(i) = vel(i, 1);
-        pvz(i) = vel(i, 2);
-    });
-
-}
-
-void Particles::pack_pos_range(int start, int count) {
-    auto px = x; auto py = y; auto pz = z; auto pm = mass;
-    auto pos = pos_packed;
-    Kokkos::parallel_for("pack_pos_range", count, KOKKOS_LAMBDA(int ii) {
-        int i = start + ii;
-        pos(i, 0) = px(i);
-        pos(i, 1) = py(i);
-        pos(i, 2) = pz(i);
-        pos(i, 3) = pm(i);
-    });
-
-}
-
-void Particles::pack_vel_range(int start, int count) {
-    auto pvx = vx; auto pvy = vy; auto pvz = vz;
-    auto vel = vel_packed;
-    Kokkos::parallel_for("pack_vel_range", count, KOKKOS_LAMBDA(int ii) {
-        int i = start + ii;
-        vel(i, 0) = pvx(i);
-        vel(i, 1) = pvy(i);
-        vel(i, 2) = pvz(i);
-        vel(i, 3) = 0.0;
-    });
-
-}
-
 void Particles::apply_permutation(int start, int count) {
     if (count <= 1) return;
     mark_layout_dirty(start, start + count);
@@ -194,40 +123,57 @@ void Particles::apply_permutation(int start, int count) {
     auto px = raw(x), py = raw(y), pz = raw(z), pvx = raw(vx), pvy = raw(vy), pvz = raw(vz);
     auto pax = raw(ax), pay = raw(ay), paz = raw(az), pmass = raw(mass), pdt = raw(dt_adapt);
     auto porig = raw(orig_index), plevel = raw(level);
-    auto pix = raw(ix), piy = raw(iy), piz = raw(iz);
-    auto t1 = raw(scratch1), t2 = raw(scratch2), t3 = raw(scratch3), t4 = raw(scratch4), t5 = raw(scratch5), t6 = raw(scratch6);
-    auto t7 = raw(scratch7), t8 = raw(scratch8), t9 = raw(scratch9), t10 = raw(scratch10), t11 = raw(scratch11);
+    auto pcx = raw(cvx), pcy = raw(cvy), pcz = raw(cvz);
+    auto t1 = raw(scratch1), t2 = raw(scratch2), t3 = raw(scratch3);
+    auto t4 = raw(scratch4), t5 = raw(scratch5), t6 = raw(scratch6);
     auto ti1 = raw(scratch_i2), ti2 = raw(scratch_i3);
-    auto tl1 = raw(scratch_l1), tl2 = raw(scratch_l2), tl3 = raw(scratch_l3);
 
+    // Batch 1: positions, velocities, orig_index, level (6 doubles + 2 ints)
     xfor("gather_all", count, KOKKOS_LAMBDA(int ii) {
-        int src = perm(ii);
-        t1(ii) = px(src);   t2(ii) = py(src);   t3(ii) = pz(src);
-        t4(ii) = pvx(src);  t5(ii) = pvy(src);  t6(ii) = pvz(src);
-        t7(ii) = pax(src);  t8(ii) = pay(src);  t9(ii) = paz(src);
-        t10(ii) = pmass(src); t11(ii) = pdt(src);
+        const int src = perm(ii);
+        t1(ii) = px(src);  t2(ii) = py(src);  t3(ii) = pz(src);
+        t4(ii) = pvx(src); t5(ii) = pvy(src); t6(ii) = pvz(src);
         ti1(ii) = porig(src); ti2(ii) = plevel(src);
-        tl1(ii) = pix(src); tl2(ii) = piy(src); tl3(ii) = piz(src);
     });
     xfor("copy_all", count, KOKKOS_LAMBDA(int ii) {
-        int dst = start + ii;
-        px(dst) = t1(ii);   py(dst) = t2(ii);   pz(dst) = t3(ii);
-        pvx(dst) = t4(ii);  pvy(dst) = t5(ii);  pvz(dst) = t6(ii);
-        pax(dst) = t7(ii);  pay(dst) = t8(ii);  paz(dst) = t9(ii);
-        pmass(dst) = t10(ii); pdt(dst) = t11(ii);
+        const int dst = start + ii;
+        px(dst) = t1(ii);  py(dst) = t2(ii);  pz(dst) = t3(ii);
+        pvx(dst) = t4(ii); pvy(dst) = t5(ii); pvz(dst) = t6(ii);
         porig(dst) = ti1(ii); plevel(dst) = ti2(ii);
-        pix(dst) = tl1(ii); piy(dst) = tl2(ii); piz(dst) = tl3(ii);
     });
 
-    // Kick compensation follows its particle (t1-t3 are free after the copy-back)
-    auto pcx = raw(cvx), pcy = raw(cvy), pcz = raw(cvz);
+    // Batch 2: accelerations, mass, dt_adapt, cvx (6 doubles)
+    xfor("gather_all2", count, KOKKOS_LAMBDA(int ii) {
+        const int src = perm(ii);
+        t1(ii) = pax(src); t2(ii) = pay(src); t3(ii) = paz(src);
+        t4(ii) = pmass(src); t5(ii) = pdt(src); t6(ii) = pcx(src);
+    });
+    xfor("copy_all2", count, KOKKOS_LAMBDA(int ii) {
+        const int dst = start + ii;
+        pax(dst) = t1(ii); pay(dst) = t2(ii); paz(dst) = t3(ii);
+        pmass(dst) = t4(ii); pdt(dst) = t5(ii); pcx(dst) = t6(ii);
+    });
+
+    // Batch 3: cvy, cvz + optional integer positions (bit-cast lossless into 8-byte double scratch!)
+    const bool do_int = has_int_pos();
+    auto pix = raw(ix), piy = raw(iy), piz = raw(iz);
     xfor("gather_comp", count, KOKKOS_LAMBDA(int ii) {
-        int src = perm(ii);
-        t1(ii) = pcx(src); t2(ii) = pcy(src); t3(ii) = pcz(src);
+        const int src = perm(ii);
+        t1(ii) = pcy(src); t2(ii) = pcz(src);
+        if (do_int) {
+            t3(ii) = Kokkos::bit_cast<double>(pix(src));
+            t4(ii) = Kokkos::bit_cast<double>(piy(src));
+            t5(ii) = Kokkos::bit_cast<double>(piz(src));
+        }
     });
     xfor("copy_comp", count, KOKKOS_LAMBDA(int ii) {
-        int dst = start + ii;
-        pcx(dst) = t1(ii); pcy(dst) = t2(ii); pcz(dst) = t3(ii);
+        const int dst = start + ii;
+        pcy(dst) = t1(ii); pcz(dst) = t2(ii);
+        if (do_int) {
+            pix(dst) = Kokkos::bit_cast<int64_t>(t3(ii));
+            piy(dst) = Kokkos::bit_cast<int64_t>(t4(ii));
+            piz(dst) = Kokkos::bit_cast<int64_t>(t5(ii));
+        }
     });
 
     if (!collisional) return;
@@ -235,19 +181,33 @@ void Particles::apply_permutation(int start, int count) {
     auto pmzams = raw(m_zams), psage = raw(stellar_age), psrad = raw(stellar_radius), plum = raw(luminosity);
     auto pcmass = raw(core_mass), psmag = raw(spin_mag), pdtl0 = raw(dt_level0), pgmag = raw(grad_mag);
     auto pspin = raw(spin_vec);
+
+    // Collisional Batch A: m_zams..spin_mag (6 doubles) + pid, sid (2 ints)
     xfor("gather_coll", count, KOKKOS_LAMBDA(int ii) {
-        int src = perm(ii);
-        ti1(ii) = ppid(src); ti2(ii) = psid(src); tl1(ii) = pstype(src);
-        t1(ii) = pmzams(src); t2(ii) = psage(src); t3(ii) = psrad(src); t4(ii) = plum(src);
-        t5(ii) = pcmass(src); t6(ii) = psmag(src); t7(ii) = pdtl0(src); t8(ii) = pgmag(src);
-        t9(ii) = pspin(src, 0); t10(ii) = pspin(src, 1); t11(ii) = pspin(src, 2);
+        const int src = perm(ii);
+        ti1(ii) = ppid(src); ti2(ii) = psid(src);
+        t1(ii) = pmzams(src); t2(ii) = psage(src); t3(ii) = psrad(src);
+        t4(ii) = plum(src);   t5(ii) = pcmass(src); t6(ii) = psmag(src);
     });
     xfor("copy_coll", count, KOKKOS_LAMBDA(int ii) {
-        int dst = start + ii;
-        ppid(dst) = ti1(ii); psid(dst) = ti2(ii); pstype(dst) = (int)tl1(ii);
-        pmzams(dst) = t1(ii); psage(dst) = t2(ii); psrad(dst) = t3(ii); plum(dst) = t4(ii);
-        pcmass(dst) = t5(ii); psmag(dst) = t6(ii); pdtl0(dst) = t7(ii); pgmag(dst) = t8(ii);
-        pspin(dst, 0) = t9(ii); pspin(dst, 1) = t10(ii); pspin(dst, 2) = t11(ii);
+        const int dst = start + ii;
+        ppid(dst) = ti1(ii); psid(dst) = ti2(ii);
+        pmzams(dst) = t1(ii); psage(dst) = t2(ii); psrad(dst) = t3(ii);
+        plum(dst) = t4(ii);   pcmass(dst) = t5(ii); psmag(dst) = t6(ii);
+    });
+
+    // Collisional Batch B: dt_level0, grad_mag, spin_vec (5 doubles) + stellar_type (1 int)
+    xfor("gather_coll2", count, KOKKOS_LAMBDA(int ii) {
+        const int src = perm(ii);
+        ti1(ii) = pstype(src);
+        t1(ii) = pdtl0(src); t2(ii) = pgmag(src);
+        t3(ii) = pspin(src, 0); t4(ii) = pspin(src, 1); t5(ii) = pspin(src, 2);
+    });
+    xfor("copy_coll2", count, KOKKOS_LAMBDA(int ii) {
+        const int dst = start + ii;
+        pstype(dst) = ti1(ii);
+        pdtl0(dst) = t1(ii); pgmag(dst) = t2(ii);
+        pspin(dst, 0) = t3(ii); pspin(dst, 1) = t4(ii); pspin(dst, 2) = t5(ii);
     });
 }
 
@@ -286,9 +246,6 @@ int Particles::compact_remove_zero_mass(int from, int to) {
     auto h_dt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dt_adapt);
     auto h_lev = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), level);
     auto h_orig = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), orig_index);
-    auto h_ix = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ix);
-    auto h_iy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), iy);
-    auto h_iz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), iz);
     auto h_cvx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cvx);
     auto h_cvy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cvy);
     auto h_cvz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cvz);
@@ -302,7 +259,6 @@ int Particles::compact_remove_zero_mass(int from, int to) {
         h_ax(j) = h_ax(src); h_ay(j) = h_ay(src); h_az(j) = h_az(src);
         h_m(j) = h_m(src); h_dt(j) = h_dt(src);
         h_lev(j) = h_lev(src); h_orig(j) = h_orig(src);
-        h_ix(j) = h_ix(src); h_iy(j) = h_iy(src); h_iz(j) = h_iz(src);
         h_cvx(j) = h_cvx(src); h_cvy(j) = h_cvy(src); h_cvz(j) = h_cvz(src);
     }
     dcopy(cvx, h_cvx); dcopy(cvy, h_cvy); dcopy(cvz, h_cvz);
@@ -313,7 +269,17 @@ int Particles::compact_remove_zero_mass(int from, int to) {
     dcopy(ax, h_ax); dcopy(ay, h_ay); dcopy(az, h_az);
     dcopy(mass, h_m); dcopy(dt_adapt, h_dt);
     dcopy(level, h_lev); dcopy(orig_index, h_orig);
-    dcopy(ix, h_ix); dcopy(iy, h_iy); dcopy(iz, h_iz);
+    if (has_int_pos()) {
+        auto h_ix = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ix);
+        auto h_iy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), iy);
+        auto h_iz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), iz);
+        for (int j = 0; j < N_new; j++) {
+            int src = keep[j];
+            if (src == j) continue;
+            h_ix(j) = h_ix(src); h_iy(j) = h_iy(src); h_iz(j) = h_iz(src);
+        }
+        dcopy(ix, h_ix); dcopy(iy, h_iy); dcopy(iz, h_iz);
+    }
 
     // Collisional fields
     if (collisional) {
@@ -411,110 +377,10 @@ void Particles::partition_by_level() {
     }
 
 
-    // Step 3: Apply permutation with fused gather/copy (2 kernels instead of 26)
-    auto px = x; auto py = y; auto pz = z;
-    auto pvx = vx; auto pvy = vy; auto pvz = vz;
-    auto pax = ax; auto pay = ay; auto paz = az;
-    auto pmass = mass; auto pdt = dt_adapt;
-    auto porig = orig_index;
-    int NN = N;
-
-    // Scratch arrays for all 13 fields
-    auto t1 = scratch1;  auto t2 = scratch2;  auto t3 = scratch3;
-    auto t4 = scratch4;  auto t5 = scratch5;  auto t6 = scratch6;
-    auto t7 = scratch7;  auto t8 = scratch8;  auto t9 = scratch9;
-    auto t10 = scratch10; auto t11 = scratch11;
-    auto ti1 = scratch_i2; auto ti2 = scratch_i3;
-    auto pix = ix; auto piy = iy; auto piz = iz;
-    auto tl1 = scratch_l1; auto tl2 = scratch_l2; auto tl3 = scratch_l3;
-
-    // Single fused gather of all fields
-    Kokkos::parallel_for("gather_all", NN, KOKKOS_LAMBDA(int i) {
-        int src = perm(i);
-        t1(i) = px(src);   t2(i) = py(src);   t3(i) = pz(src);
-        t4(i) = pvx(src);  t5(i) = pvy(src);  t6(i) = pvz(src);
-        t7(i) = pax(src);  t8(i) = pay(src);  t9(i) = paz(src);
-        t10(i) = pmass(src); t11(i) = pdt(src);
-        ti1(i) = porig(src); ti2(i) = p_level(src);
-        tl1(i) = pix(src); tl2(i) = piy(src); tl3(i) = piz(src);
-    });
-
-
-    // Single fused copy back
-    Kokkos::parallel_for("copy_all", NN, KOKKOS_LAMBDA(int i) {
-        px(i) = t1(i);   py(i) = t2(i);   pz(i) = t3(i);
-        pvx(i) = t4(i);  pvy(i) = t5(i);  pvz(i) = t6(i);
-        pax(i) = t7(i);  pay(i) = t8(i);  paz(i) = t9(i);
-        pmass(i) = t10(i); pdt(i) = t11(i);
-        porig(i) = ti1(i); p_level(i) = ti2(i);
-        pix(i) = tl1(i); piy(i) = tl2(i); piz(i) = tl3(i);
-    });
-
-    // Kick compensation follows its particle (t1-t3 are free after the copy-back)
-    auto pcx = cvx; auto pcy = cvy; auto pcz = cvz;
-    Kokkos::parallel_for("gather_comp", NN, KOKKOS_LAMBDA(int i) {
-        int src = perm(i);
-        t1(i) = pcx(src); t2(i) = pcy(src); t3(i) = pcz(src);
-    });
-    Kokkos::parallel_for("copy_comp", NN, KOKKOS_LAMBDA(int i) {
-        pcx(i) = t1(i); pcy(i) = t2(i); pcz(i) = t3(i);
-    });
-
-
-    // Second pass: permute collisional-only fields (avoids overhead in softened mode)
-    if (collisional) {
-        auto ppid = particle_id;   auto psid = subsystem_id;
-        auto pstype = stellar_type;
-        auto pmzams = m_zams;      auto psage = stellar_age;
-        auto psrad = stellar_radius; auto plum = luminosity;
-        auto pcmass = core_mass;   auto psmag = spin_mag;
-        auto pdtl0 = dt_level0;   auto pgmag = grad_mag;
-        auto pspin = spin_vec;
-
-        // Gather collisional fields using scratch (reuse t1-t10 for doubles, ti1-ti2 for ints)
-        // Pass 1: ints (particle_id, subsystem_id, stellar_type) + doubles (m_zams, stellar_age, stellar_radius, luminosity, core_mass, spin_mag, dt_level0, grad_mag)
-        Kokkos::parallel_for("gather_coll", NN, KOKKOS_LAMBDA(int i) {
-            int src = perm(i);
-            ti1(i) = ppid(src);
-            ti2(i) = psid(src);
-            tl1(i) = pstype(src);  // reuse int64 scratch for int
-            t1(i) = pmzams(src);
-            t2(i) = psage(src);
-            t3(i) = psrad(src);
-            t4(i) = plum(src);
-            t5(i) = pcmass(src);
-            t6(i) = psmag(src);
-            t7(i) = pdtl0(src);
-            t8(i) = pgmag(src);
-        });
-
-        Kokkos::parallel_for("copy_coll", NN, KOKKOS_LAMBDA(int i) {
-            ppid(i) = ti1(i);
-            psid(i) = ti2(i);
-            pstype(i) = (int)tl1(i);
-            pmzams(i) = t1(i);
-            psage(i) = t2(i);
-            psrad(i) = t3(i);
-            plum(i) = t4(i);
-            pcmass(i) = t5(i);
-            psmag(i) = t6(i);
-            pdtl0(i) = t7(i);
-            pgmag(i) = t8(i);
-        });
-
-        // Spin vector (3 components) — separate pass using t1-t3
-        Kokkos::parallel_for("gather_spin", NN, KOKKOS_LAMBDA(int i) {
-            int src = perm(i);
-            t1(i) = pspin(src, 0);
-            t2(i) = pspin(src, 1);
-            t3(i) = pspin(src, 2);
-        });
-        Kokkos::parallel_for("copy_spin", NN, KOKKOS_LAMBDA(int i) {
-            pspin(i, 0) = t1(i);
-            pspin(i, 1) = t2(i);
-            pspin(i, 2) = t3(i);
-        });
-    }
+    // Step 3: Apply permutation (reuses apply_permutation using scratch1..6 only)
+    const unsigned long long version_saved = layout_version;
+    apply_permutation(0, N);
+    if (version_saved == version0) layout_version = version0;
 }
 
 void Particles::zero_kick_compensation(int start, int count) {

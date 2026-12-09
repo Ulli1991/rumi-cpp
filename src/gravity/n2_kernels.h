@@ -369,46 +369,86 @@ struct DtSinkCV : DtSink {
 // JERK = false: no jerk sums (ETA_JERK = 0, the default; run_n2 below picks it): the acceleration sums and the minimum
 // are the same expressions in the same order, so bit-identical, at ~10 fewer FP64 operations per pair.
 // Source tile: x y z m vx vy vz | (sid, fp32 m) | [cvx cvy cvz (CV)] k kf (fp32 k, fp32 1/m) (collisional)
+// Lightweight sink for DtK<COLL, MN_IN=true> (dt_sums): only positions, velocities (if JERK), and sid
+struct DtSumSink {
+    double x, y, z, vx, vy, vz;
+    int sid;
+};
+
 template <bool COLL, bool MN_IN = false, bool CV = false, bool F32 = true, bool JERK = true, bool SOFT = true>
 struct DtK {
-    static constexpr bool C = COLL && CV;
+    static constexpr bool C = COLL && CV && !MN_IN;
     static constexpr int KI = C ? 11 : 8;   // source slots of k, kf and the packed (fp32 k, fp32 1/m) (collisional)
-    static constexpr int NSRC = COLL ? KI + 3 : 8, NS = COLL ? (JERK ? 6 : 3) : 0, NM = 1;
-    static constexpr bool FILL_ONLY = true;   // P > 1 threads per sink only for nearly empty launches (n2_driver.h)
+    static constexpr int NSRC = MN_IN ? (COLL ? (JERK ? 8 : 5) : 4) : (COLL ? KI + 3 : 8);
+    static constexpr int NS = COLL ? (JERK ? 6 : 3) : 0, NM = MN_IN ? 0 : 1;
+    static constexpr bool FILL_ONLY = !MN_IN;   // MN_IN (dt_sums) has no pre-rejects -> benefits from U=2 sink reg tiling!
     RawView x, y, z, m, vx, vy, vz, ax, ay, az, dt;
     RawView cvx, cvy, cvz;   // velocities for the pair time step (CV: subsystem c.o.m. velocity or vx, vy, vz)
     RawView ktid, kfl;       // PairVelocities::k, kf (null: no tidal-sampling step)
     const int* sid;
     double G, soft2, eta_ff, eta_fb, eta_jerk;
-    using Sink = std::conditional_t<C, DtSinkCV, DtSink>;
+    using Sink = std::conditional_t<MN_IN, DtSumSink, std::conditional_t<C, DtSinkCV, DtSink>>;
     template <bool J, bool S>
     DtK<COLL, MN_IN, CV, F32, J, S> with() const {
         return {x, y, z, m, vx, vy, vz, ax, ay, az, dt, cvx, cvy, cvz, ktid, kfl, sid, G, soft2, eta_ff, eta_fb, eta_jerk};
     }
     KOKKOS_INLINE_FUNCTION Sink sink(int i) const {
-        const DtSink b = dt_sink(x(i), y(i), z(i), m(i), vx(i), vy(i), vz(i), (COLL && ktid.ptr) ? ktid(i) : 1e30,
-                                 (COLL && ktid.ptr) ? kfl(i) : 0.0, COLL ? sid[i] : -1);
-        if constexpr (C) return Sink{b, cvx(i), cvy(i), cvz(i)};
-        else return b;
+        if constexpr (MN_IN) {
+            if constexpr (JERK) return {x(i), y(i), z(i), vx(i), vy(i), vz(i), COLL ? sid[i] : -1};
+            else return {x(i), y(i), z(i), 0.0, 0.0, 0.0, COLL ? sid[i] : -1};
+        } else {
+            const DtSink b = dt_sink(x(i), y(i), z(i), m(i), vx(i), vy(i), vz(i), (COLL && ktid.ptr) ? ktid(i) : 1e30,
+                                     (COLL && ktid.ptr) ? kfl(i) : 0.0, COLL ? sid[i] : -1);
+            if constexpr (C) return Sink{b, cvx(i), cvy(i), cvz(i)};
+            else return b;
+        }
     }
     KOKKOS_INLINE_FUNCTION void source(int j, double* s) const {
-        s[0] = x(j); s[1] = y(j); s[2] = z(j); s[3] = m(j); s[4] = vx(j); s[5] = vy(j); s[6] = vz(j);
-        const float m32 = (float)s[3];
-        s[7] = n2_pack(COLL ? sid[j] : -1, m32);
-        if (COLL) {
-            if constexpr (C) { s[8] = cvx(j); s[9] = cvy(j); s[10] = cvz(j); }
-            s[COLL ? KI : 0] = ktid.ptr ? ktid(j) : 1e30;
-            s[COLL ? KI + 1 : 0] = ktid.ptr ? kfl(j) : 0.0;
-            s[COLL ? KI + 2 : 0] = n2_pack((float)s[COLL ? KI : 0], 1.0f / m32);
+        if constexpr (MN_IN) {
+            s[0] = x(j); s[1] = y(j); s[2] = z(j); s[3] = m(j);
+            if constexpr (COLL && JERK) {
+                s[4] = vx(j); s[5] = vy(j); s[6] = vz(j);
+                s[7] = n2_pack(sid[j]);
+            } else if constexpr (COLL) {
+                s[4] = n2_pack(sid[j]);
+            }
+        } else {
+            s[0] = x(j); s[1] = y(j); s[2] = z(j); s[3] = m(j); s[4] = vx(j); s[5] = vy(j); s[6] = vz(j);
+            const float m32 = (float)s[3];
+            s[7] = n2_pack(COLL ? sid[j] : -1, m32);
+            if (COLL) {
+                if constexpr (C) { s[8] = cvx(j); s[9] = cvy(j); s[10] = cvz(j); }
+                s[COLL ? KI : 0] = ktid.ptr ? ktid(j) : 1e30;
+                s[COLL ? KI + 1 : 0] = ktid.ptr ? kfl(j) : 0.0;
+                s[COLL ? KI + 2 : 0] = n2_pack((float)s[COLL ? KI : 0], 1.0f / m32);
+            }
         }
     }
     KOKKOS_INLINE_FUNCTION void pair(const Sink& a, int i, const double* s, int j, double* sum, double* mn) const {
-        const bool w = pair_weight(i, j, a.sid, COLL ? n2_lo(s[7]) : -1);
-        double dx = s[0] - a.x, dy = s[1] - a.y, dz = s[2] - a.z;
-        double dvx = s[4] - a.vx, dvy = s[5] - a.vy, dvz = s[6] - a.vz;
-        double r2s = w ? n2_r2<SOFT>(dx, dy, dz, soft2) : 1.0;
-        double ir = fast_rsqrt(r2s);
-        if constexpr (!MN_IN) {
+        if constexpr (MN_IN) {
+            (void)mn;
+            if constexpr (COLL) {
+                constexpr int SID_SLOT = JERK ? 7 : 4;
+                const bool w = pair_weight(i, j, a.sid, n2_lo(s[SID_SLOT]));
+                const double dx = s[0] - a.x, dy = s[1] - a.y, dz = s[2] - a.z;
+                const double r2s = w ? n2_r2<SOFT>(dx, dy, dz, soft2) : 1.0;
+                const double ir = fast_rsqrt(r2s);
+                const double fac1 = G * (w ? s[3] : 0.0) * ir * ir * ir;
+                sum[0] += fac1 * dx; sum[1] += fac1 * dy; sum[2] += fac1 * dz;
+                if constexpr (JERK) {
+                    const double dvx = s[4] - a.vx, dvy = s[5] - a.vy, dvz = s[6] - a.vz;
+                    const double fac2 = 3.0 * (dx * dvx + dy * dvy + dz * dvz) * ir * ir;
+                    sum[3] += fac1 * (dvx - fac2 * dx);
+                    sum[4] += fac1 * (dvy - fac2 * dy);
+                    sum[5] += fac1 * (dvz - fac2 * dz);
+                }
+            }
+        } else {
+            const bool w = pair_weight(i, j, a.sid, COLL ? n2_lo(s[7]) : -1);
+            double dx = s[0] - a.x, dy = s[1] - a.y, dz = s[2] - a.z;
+            double dvx = s[4] - a.vx, dvy = s[5] - a.vy, dvz = s[6] - a.vz;
+            double r2s = w ? n2_r2<SOFT>(dx, dy, dz, soft2) : 1.0;
+            double ir = fast_rsqrt(r2s);
             // pair-step velocity difference: the c.o.m. velocities (CV), else the same dv as the jerk sum
             constexpr int K = COLL ? KI : 0;
             double cdx = dvx, cdy = dvy, cdz = dvz;
@@ -416,14 +456,14 @@ struct DtK {
             dt_pair_min<COLL, F32>(a, mn, w, r2s, ir, dx, dy, dz, cdx, cdy, cdz, G, eta_ff, eta_fb, s[3], n2_hi_f(s[7]),
                                    COLL ? s[K] : 0.0, COLL ? s[K + 1] : 0.0, COLL ? n2_lo_f(s[K + 2]) : 0.0f,
                                    COLL ? n2_hi_f(s[K + 2]) : 0.0f);
-        }
-        if (COLL) {
-            double fac1 = G * (w ? s[3] : 0.0) * ir * ir * ir;
-            sum[0] += fac1 * dx; sum[1] += fac1 * dy; sum[2] += fac1 * dz;
-            if (JERK) {
-                double fac2 = 3.0 * (dx * dvx + dy * dvy + dz * dvz) * ir * ir;
-                sum[JERK ? 3 : 0] += fac1 * (dvx - fac2 * dx); sum[JERK ? 4 : 0] += fac1 * (dvy - fac2 * dy);
-                sum[JERK ? 5 : 0] += fac1 * (dvz - fac2 * dz);
+            if (COLL) {
+                double fac1 = G * (w ? s[3] : 0.0) * ir * ir * ir;
+                sum[0] += fac1 * dx; sum[1] += fac1 * dy; sum[2] += fac1 * dz;
+                if (JERK) {
+                    double fac2 = 3.0 * (dx * dvx + dy * dvy + dz * dvz) * ir * ir;
+                    sum[JERK ? 3 : 0] += fac1 * (dvx - fac2 * dx); sum[JERK ? 4 : 0] += fac1 * (dvy - fac2 * dy);
+                    sum[JERK ? 5 : 0] += fac1 * (dvz - fac2 * dz);
+                }
             }
         }
     }

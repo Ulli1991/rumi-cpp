@@ -38,9 +38,13 @@ void Checkpoint::save(const Particles& p, const SubsystemManager& mgr,
     auto h_dt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.dt_adapt);
     auto h_lev = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.level);
     auto h_orig = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.orig_index);
-    auto h_ix = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.ix);
-    auto h_iy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.iy);
-    auto h_iz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.iz);
+    const bool has_ip = p.has_int_pos();
+    Kokkos::View<int64_t*, Kokkos::HostSpace> h_ix, h_iy, h_iz;
+    if (has_ip) {
+        h_ix = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.ix);
+        h_iy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.iy);
+        h_iz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.iz);
+    }
 
     for (int i = 0; i < N; i++) {
         x[i] = h_x(i); y[i] = h_y(i); z[i] = h_z(i);
@@ -48,7 +52,8 @@ void Checkpoint::save(const Particles& p, const SubsystemManager& mgr,
         ax[i] = h_ax(i); ay[i] = h_ay(i); az[i] = h_az(i);
         mass[i] = h_m(i); dt_adapt[i] = h_dt(i);
         level[i] = h_lev(i); orig_index[i] = h_orig(i);
-        ix[i] = h_ix(i); iy[i] = h_iy(i); iz[i] = h_iz(i);
+        if (has_ip) { ix[i] = h_ix(i); iy[i] = h_iy(i); iz[i] = h_iz(i); }
+        else { ix[i] = 0; iy[i] = 0; iz[i] = 0; }
     }
 
     // Collisional fields
@@ -127,9 +132,13 @@ void Checkpoint::restore(Particles& p, SubsystemManager& mgr,
     auto h_dt = Kokkos::create_mirror_view(p.dt_adapt);
     auto h_lev = Kokkos::create_mirror_view(p.level);
     auto h_orig = Kokkos::create_mirror_view(p.orig_index);
-    auto h_ix = Kokkos::create_mirror_view(p.ix);
-    auto h_iy = Kokkos::create_mirror_view(p.iy);
-    auto h_iz = Kokkos::create_mirror_view(p.iz);
+    const bool has_ip = p.has_int_pos();
+    decltype(Kokkos::create_mirror_view(p.ix)) h_ix, h_iy, h_iz;
+    if (has_ip) {
+        h_ix = Kokkos::create_mirror_view(p.ix);
+        h_iy = Kokkos::create_mirror_view(p.iy);
+        h_iz = Kokkos::create_mirror_view(p.iz);
+    }
 
     for (int i = 0; i < N; i++) {
         h_x(i) = x[i]; h_y(i) = y[i]; h_z(i) = z[i];
@@ -137,7 +146,7 @@ void Checkpoint::restore(Particles& p, SubsystemManager& mgr,
         h_ax(i) = ax[i]; h_ay(i) = ay[i]; h_az(i) = az[i];
         h_m(i) = mass[i]; h_dt(i) = dt_adapt[i];
         h_lev(i) = level[i]; h_orig(i) = orig_index[i];
-        h_ix(i) = ix[i]; h_iy(i) = iy[i]; h_iz(i) = iz[i];
+        if (has_ip) { h_ix(i) = ix[i]; h_iy(i) = iy[i]; h_iz(i) = iz[i]; }
     }
 
     Kokkos::deep_copy(p.x, h_x);
@@ -154,9 +163,11 @@ void Checkpoint::restore(Particles& p, SubsystemManager& mgr,
     Kokkos::deep_copy(p.dt_adapt, h_dt);
     Kokkos::deep_copy(p.level, h_lev);
     Kokkos::deep_copy(p.orig_index, h_orig);
-    Kokkos::deep_copy(p.ix, h_ix);
-    Kokkos::deep_copy(p.iy, h_iy);
-    Kokkos::deep_copy(p.iz, h_iz);
+    if (has_ip) {
+        Kokkos::deep_copy(p.ix, h_ix);
+        Kokkos::deep_copy(p.iy, h_iy);
+        Kokkos::deep_copy(p.iz, h_iz);
+    }
 
     // Collisional fields
     if (p.collisional && !particle_id.empty()) {

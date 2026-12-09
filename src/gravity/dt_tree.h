@@ -44,20 +44,27 @@
 // searches, so the minimum stays exact for any V_c; V_c only moves work between them.
 
 #include "n2_kernels.h"
+#include "scratch_arena.h"
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
+#if defined(KOKKOS_ENABLE_CUDA)
+#include <cub/device/device_radix_sort.cuh>
+#endif
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <type_traits>
 
 namespace dtt {
 
 constexpr int LEAF = 8;           // points per leaf
-constexpr int NB = 15;            // node record: key box lo[3] hi[3], position box lo[3] hi[3] ... see below
-constexpr int STACK = 64;
-// node record layout (outward-rounded FP32, 60 B/node): [0..2] position lo, [3..5] position hi,
-// [6..8] velocity lo, [9..11] velocity hi, [12] m max, [13] m min, [14] k min of the tidal-sampling step
+constexpr int NB = 14;            // node record: pos lo[3], hi[3], vel lo[3], hi[3], m_max, m_min (56 B/node)
+constexpr int NB_TID = 8;         // tidal source tree node: pos lo[3], hi[3], k_min, f_min (32 B/node)
+constexpr int NB_MASS = 7;        // mass-classed spatial tree node: pos lo[3], hi[3], m_max (28 B/node)
+constexpr int STACK = 32;         // max DFS stack depth (binary tree of up to 2^31 * LEAF particles)
+// node record layout (outward-rounded FP32, 56 B/node): [0..2] position lo, [3..5] position hi,
+// [6..8] velocity lo, [9..11] velocity hi, [12] m max, [13] m min
 // (empty node: lo = +FLT_MAX, hi = -FLT_MAX, m_max = -1.0f)
 
 KOKKOS_INLINE_FUNCTION float d2f_dn(double x) {
@@ -88,6 +95,174 @@ KOKKOS_INLINE_FUNCTION uint64_t spread21(uint64_t v) {
     v = (v | v << 4) & 0x10c30c30c30c30c3ULL;
     v = (v | v << 2) & 0x1249249249249249ULL;
     return v;
+}
+
+KOKKOS_INLINE_FUNCTION uint64_t spread20(uint64_t v) {
+    return spread21(v & 0xfffffULL);
+}
+
+// Optional arena allocator helpers (uses ScratchArena on default device space when arena != nullptr)
+template <class Exec, class T>
+inline void arena_or_alloc_1d(Kokkos::View<T*, typename Exec::memory_space>& v, size_t n, const char* name,
+                              ScratchArena* arena, size_t grow_pad = 0) {
+    if constexpr (std::is_same_v<typename Exec::memory_space, Kokkos::DefaultExecutionSpace::memory_space>) {
+        if (arena) { v = arena->view_1d<T>(n); return; }
+    }
+    if (v.extent(0) < n) v = Kokkos::View<T*, typename Exec::memory_space>(name, n + grow_pad);
+}
+
+template <class Exec, class T>
+inline void arena_or_alloc_2d(Kokkos::View<T**, Kokkos::LayoutRight, typename Exec::memory_space>& v, size_t n0,
+                              size_t n1, const char* name, ScratchArena* arena) {
+    if constexpr (std::is_same_v<typename Exec::memory_space, Kokkos::DefaultExecutionSpace::memory_space>) {
+        if (arena) { v = arena->view_2d<T>(n0, n1); return; }
+    }
+    if (v.extent(0) < n0 || v.extent(1) != n1)
+        v = Kokkos::View<T**, Kokkos::LayoutRight, typename Exec::memory_space>(name, n0, n1);
+}
+
+// Fast radix sort helper (CUB DeviceRadixSort on CUDA, Kokkos::Experimental::sort_by_key otherwise)
+template <class Exec>
+inline void sort_pairs_u64_i32(int n,
+                               Kokkos::View<uint64_t*, typename Exec::memory_space>& key,
+                               Kokkos::View<int*, typename Exec::memory_space>& perm,
+                               Kokkos::View<uint64_t*, typename Exec::memory_space>& key_alt,
+                               Kokkos::View<int*, typename Exec::memory_space>& perm_alt,
+                               Kokkos::View<unsigned char*, typename Exec::memory_space>& tmp,
+                               ScratchArena* arena = nullptr) {
+    if (n <= 1) return;
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<Exec, Kokkos::Cuda>) {
+        arena_or_alloc_1d<Exec>(key_alt, (size_t)n, "dtt_kalt", arena);
+        arena_or_alloc_1d<Exec>(perm_alt, (size_t)n, "dtt_palt", arena);
+        cudaStream_t stream = Exec().cuda_stream();
+        size_t bytes = 0;
+        cub::DeviceRadixSort::SortPairs(nullptr, bytes, key.data(), key_alt.data(), perm.data(), perm_alt.data(), n, 0, 64, stream);
+        if (bytes < 16) bytes = 16;
+        arena_or_alloc_1d<Exec>(tmp, bytes, "dtt_cub_tmp", arena);
+        cub::DeviceRadixSort::SortPairs(tmp.data(), bytes, key.data(), key_alt.data(), perm.data(), perm_alt.data(), n, 0, 64, stream);
+        std::swap(key, key_alt);
+        std::swap(perm, perm_alt);
+        return;
+    }
+#endif
+    (void)key_alt; (void)perm_alt; (void)tmp; (void)arena;
+    auto ks = Kokkos::subview(key, Kokkos::make_pair(0, n));
+    auto ps = Kokkos::subview(perm, Kokkos::make_pair(0, n));
+    Kokkos::Experimental::sort_by_key(Exec(), ks, ps);
+}
+
+// Node merge ops for fused bottom-up tree reduction
+struct MergePointNode {
+    static constexpr int W = NB;
+    KOKKOS_INLINE_FUNCTION static void merge(float* __restrict__ dst, const float* __restrict__ L, const float* __restrict__ R) {
+        for (int d = 0; d < 3; d++) {
+            dst[d]     = Kokkos::fmin(L[d],     R[d]);
+            dst[3 + d] = Kokkos::fmax(L[3 + d], R[3 + d]);
+            dst[6 + d] = Kokkos::fmin(L[6 + d], R[6 + d]);
+            dst[9 + d] = Kokkos::fmax(L[9 + d], R[9 + d]);
+        }
+        dst[12] = Kokkos::fmax(L[12], R[12]);
+        dst[13] = Kokkos::fmin(L[13], R[13]);
+    }
+};
+
+struct MergeTidNode {
+    static constexpr int W = NB_TID;
+    KOKKOS_INLINE_FUNCTION static void merge(float* __restrict__ dst, const float* __restrict__ L, const float* __restrict__ R) {
+        for (int d = 0; d < 3; d++) {
+            dst[d]     = Kokkos::fmin(L[d],     R[d]);
+            dst[3 + d] = Kokkos::fmax(L[3 + d], R[3 + d]);
+        }
+        if (L[6] < 0.0f) {
+            dst[6] = R[6]; dst[7] = R[7];
+        } else if (R[6] < 0.0f) {
+            dst[6] = L[6]; dst[7] = L[7];
+        } else {
+            dst[6] = Kokkos::fmin(L[6], R[6]);
+            dst[7] = Kokkos::fmin(L[7], R[7]);
+        }
+    }
+};
+
+struct MergeMassNode {
+    static constexpr int W = NB_MASS;
+    KOKKOS_INLINE_FUNCTION static void merge(float* __restrict__ dst, const float* __restrict__ L, const float* __restrict__ R) {
+        for (int d = 0; d < 3; d++) {
+            dst[d]     = Kokkos::fmin(L[d],     R[d]);
+            dst[3 + d] = Kokkos::fmax(L[3 + d], R[3 + d]);
+        }
+        dst[6] = Kokkos::fmax(L[6], R[6]);
+    }
+};
+
+#if defined(KOKKOS_ENABLE_CUDA)
+namespace cuda_detail {
+template <class MergeOp>
+__global__ void dtt_up_3lev_kernel(float* __restrict__ nd, int b_top) {
+    constexpr int W = MergeOp::W;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= b_top) return;
+    const int g = b_top + tid;
+    // Level lev (4 nodes)
+    for (int k = 0; k < 4; k++) {
+        const int c = 4 * g + k;
+        MergeOp::merge(nd + (size_t)c * W, nd + (size_t)(2 * c) * W, nd + (size_t)(2 * c + 1) * W);
+    }
+    // Level lev - 1 (2 nodes)
+    for (int k = 0; k < 2; k++) {
+        const int p = 2 * g + k;
+        MergeOp::merge(nd + (size_t)p * W, nd + (size_t)(2 * p) * W, nd + (size_t)(2 * p + 1) * W);
+    }
+    // Level lev - 2 (1 node)
+    MergeOp::merge(nd + (size_t)g * W, nd + (size_t)(2 * g) * W, nd + (size_t)(2 * g + 1) * W);
+}
+
+template <class MergeOp>
+__global__ void dtt_up_top_cta_kernel(float* __restrict__ nd, int top_lev) {
+    constexpr int W = MergeOp::W;
+    const int tr = threadIdx.x;
+    for (int lev = top_lev; lev >= 0; lev--) {
+        const int b = 1 << lev;
+        for (int k = tr; k < b; k += blockDim.x) {
+            const int c = b + k;
+            MergeOp::merge(nd + (size_t)c * W, nd + (size_t)(2 * c) * W, nd + (size_t)(2 * c + 1) * W);
+        }
+        __syncthreads();
+    }
+}
+}  // namespace cuda_detail
+#endif
+
+template <class Exec, class MergeOp>
+inline void build_tree_up(Kokkos::View<float**, Kokkos::LayoutRight, typename Exec::memory_space>& node, int nlev) {
+    if (nlev <= 0) return;
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<Exec, Kokkos::Cuda>) {
+        cudaStream_t stream = Exec().cuda_stream();
+        float* nd = node.data();
+        int lev = nlev - 1;
+        while (lev >= 10) {
+            const int b_top = 1 << (lev - 2);
+            const int blk = 128;
+            const int grd = (b_top + blk - 1) / blk;
+            cuda_detail::dtt_up_3lev_kernel<MergeOp><<<grd, blk, 0, stream>>>(nd, b_top);
+            lev -= 3;
+        }
+        if (lev >= 0) {
+            const int nthr = (lev >= 8) ? 512 : ((lev >= 6) ? 256 : 64);
+            cuda_detail::dtt_up_top_cta_kernel<MergeOp><<<1, nthr, 0, stream>>>(nd, lev);
+        }
+        return;
+    }
+#endif
+    auto nd = node;
+    for (int lev = nlev - 1; lev >= 0; lev--) {
+        const int b = 1 << lev;
+        Kokkos::parallel_for("dtt_up", Kokkos::RangePolicy<Exec>(b, 2 * b), KOKKOS_LAMBDA(int c) {
+            MergeOp::merge(&nd(c, 0), &nd(2 * c, 0), &nd(2 * c + 1, 0));
+        });
+    }
 }
 
 // Squared distance from a point to a box, and to the box's farthest corner (FP64 / mixed overloads for diag & descent)
@@ -220,47 +395,55 @@ KOKKOS_INLINE_FUNCTION float tidal_lower_bound_f32(float r2lo, float soft2, floa
 }
 
 // Source set of one tree: points sorted by the Morton key of (kx, ky, kz) = positions (position tree) or pair
-// velocities (velocity tree). Positions, velocities and masses are copied in sorted order (bitwise copies).
+// velocities (velocity tree). Positions, velocities, masses and subsystem ids are copied in sorted order (bitwise copies).
 template <class Exec>
 struct PointTree {
     using Mem = typename Exec::memory_space;
     int n = 0, P = 1, nlev = 0, j0 = 0;   // j0: first particle index of the source range
     double vmean[3] = {0, 0, 0}, vsig = 0;   // mean and rms deviation of the velocities (vx, vy, vz)
-    Kokkos::View<double*, Mem> px, py, pz, vx, vy, vz, m, k, kf;   // k, kf: tidal-sampling step (has_k)
-    bool has_k = false;
-    Kokkos::View<int*, Mem> idx;          // sorted position -> particle index
+    Kokkos::View<double*, Mem> px, py, pz, vx, vy, vz, m;
+    Kokkos::View<int*, Mem> idx, sid;     // sorted position -> particle index & subsystem id
+    bool has_sid = false;
     Kokkos::View<float**, Kokkos::LayoutRight, Mem> node;
-    Kokkos::View<uint64_t*, Mem> key;
-    Kokkos::View<int*, Mem> perm;
+    Kokkos::View<uint64_t*, Mem> key, key_alt;
+    Kokkos::View<int*, Mem> perm, perm_alt;
+    Kokkos::View<unsigned char*, Mem> sort_tmp;
 
-    void reserve(int nn) {
-        if ((int)px.extent(0) < nn) {
-            const int c = nn + nn / 4;
-            for (auto* v : {&px, &py, &pz, &vx, &vy, &vz, &m, &k, &kf}) *v = Kokkos::View<double*, Mem>("dtt_pt", c);
-            idx = Kokkos::View<int*, Mem>("dtt_idx", c);
-            perm = Kokkos::View<int*, Mem>("dtt_perm", c);
-            key = Kokkos::View<uint64_t*, Mem>("dtt_key", c);
-        }
-        if ((int)node.extent(0) < 2 * P) node = Kokkos::View<float**, Kokkos::LayoutRight, Mem>("dtt_node", 2 * P, NB);
+    void release() {
+        px = py = pz = vx = vy = vz = m = Kokkos::View<double*, Mem>();
+        idx = sid = perm = perm_alt = Kokkos::View<int*, Mem>();
+        node = Kokkos::View<float**, Kokkos::LayoutRight, Mem>();
+        key = key_alt = Kokkos::View<uint64_t*, Mem>();
+        sort_tmp = Kokkos::View<unsigned char*, Mem>();
+        n = 0; P = 1; nlev = 0; has_sid = false;
+    }
+
+    void reserve(int nn, ScratchArena* arena = nullptr) {
+        const size_t pad = (size_t)(nn / 8);
+        for (auto* v : {&px, &py, &pz, &vx, &vy, &vz, &m}) arena_or_alloc_1d<Exec>(*v, (size_t)nn, "dtt_pt", arena, pad);
+        arena_or_alloc_1d<Exec>(idx, (size_t)nn, "dtt_idx", arena, pad);
+        arena_or_alloc_1d<Exec>(sid, (size_t)nn, "dtt_sid", arena, pad);
+        arena_or_alloc_2d<Exec>(node, (size_t)(2 * P), NB, "dtt_node", arena);
     }
 
     // Points j0 .. j0 + nj - 1 of the particle arrays (pointers accessible from Exec); by_velocity: key on (vx, vy, vz).
     // vclass (position tree of the time-step search): the top 3 key bits are a speed class of u = |v - <v>|, class 0
     // for u < 3 sigma_core (sigma_core: rms of the particles within 3 rms), class k for u in [3 sigma_core 2^(k-1),
-    // 3 sigma_core 2^k), above a 60-bit position Morton key. Fast particles (binary components with their orbital
-    // velocities) then do not widen the velocity boxes of the nodes of field stars (8192-body cluster with 10 %
-    // binaries, leaf 8: 2.6x fewer pair evaluations than without classes; finer classes or velocity octants lose
-    // spatial resolution: the sink falls inside the boxes of many sparse leaves, where no bound can prune).
-    // K, KF (optional): the tidal-sampling arrays (PairVelocities::k, kf), copied in sorted order with a per-node k min.
+    // 3 sigma_core 2^k), above a 60-bit position Morton key.
     void build(int j0, int nj, const double* X, const double* Y, const double* Z, const double* VX, const double* VY,
                const double* VZ, const double* M, bool by_velocity, bool vclass = false, const double* K = nullptr,
-               const double* KF = nullptr) {
+               const double* KF = nullptr, const int* SID = nullptr, ScratchArena* arena = nullptr) {
+        (void)K; (void)KF;
         n = nj; this->j0 = j0;
-        has_k = K != nullptr;
+        has_sid = SID != nullptr;
         const int nleaf = (n + LEAF - 1) / LEAF;
         P = 1; nlev = 0;
         while (P < nleaf) { P *= 2; nlev++; }
-        reserve(n);
+        reserve(n, arena);
+        if (n <= 0) return;
+        const auto sort_mark = arena ? arena->mark() : ScratchArena::Mark{};
+        arena_or_alloc_1d<Exec>(perm, (size_t)n, "dtt_perm", arena, (size_t)(n / 8));
+        arena_or_alloc_1d<Exec>(key, (size_t)n, "dtt_key", arena, (size_t)(n / 8));
         const double* KX = by_velocity ? VX : X;
         const double* KY = by_velocity ? VY : Y;
         const double* KZ = by_velocity ? VZ : Z;
@@ -322,17 +505,21 @@ struct PointTree {
             key_(k) = kk;
             perm_(k) = k;
         });
-        auto ks = Kokkos::subview(key, Kokkos::make_pair(0, n));
-        auto ps = Kokkos::subview(perm, Kokkos::make_pair(0, n));
-        Kokkos::Experimental::sort_by_key(Exec(), ks, ps);
-        auto px_ = px, py_ = py, pz_ = pz, vx_ = vx, vy_ = vy, vz_ = vz, m_ = m, k_ = k, kf_ = kf;
-        auto idx_ = idx;
+        sort_pairs_u64_i32<Exec>(n, key, perm, key_alt, perm_alt, sort_tmp, arena);
+        auto px_ = px, py_ = py, pz_ = pz, vx_ = vx, vy_ = vy, vz_ = vz, m_ = m;
+        auto idx_ = idx, sid_ = sid, perm_s = perm;
         Kokkos::parallel_for("dtt_gather", Kokkos::RangePolicy<Exec>(0, n), KOKKOS_LAMBDA(int q) {
-            const int j = j0 + perm_(q);
+            const int j = j0 + perm_s(q);
             idx_(q) = j;
+            sid_(q) = SID ? SID[j] : -1;
             px_(q) = X[j]; py_(q) = Y[j]; pz_(q) = Z[j]; vx_(q) = VX[j]; vy_(q) = VY[j]; vz_(q) = VZ[j]; m_(q) = M[j];
-            if (K) { k_(q) = K[j]; kf_(q) = KF[j]; }
         });
+        if (arena) {
+            key = key_alt = Kokkos::View<uint64_t*, Mem>();
+            perm = perm_alt = Kokkos::View<int*, Mem>();
+            sort_tmp = Kokkos::View<unsigned char*, Mem>();
+            arena->rewind(sort_mark);
+        }
         auto nd = node;
         const int nn = n, PP = P;
         Kokkos::parallel_for("dtt_leaves", Kokkos::RangePolicy<Exec>(0, P), KOKKOS_LAMBDA(int l) {
@@ -343,14 +530,13 @@ struct PointTree {
                     nd(PP + l, d) = FLT_MAX; nd(PP + l, 3 + d) = -FLT_MAX;
                     nd(PP + l, 6 + d) = FLT_MAX; nd(PP + l, 9 + d) = -FLT_MAX;
                 }
-                nd(PP + l, 12) = -1.0f; nd(PP + l, 13) = FLT_MAX; nd(PP + l, 14) = FLT_MAX;
+                nd(PP + l, 12) = -1.0f; nd(PP + l, 13) = FLT_MAX;
                 return;
             }
             double r[NB];
             for (int d = 0; d < 3; d++) { r[d] = r[6 + d] = 1e300; r[3 + d] = r[9 + d] = -1e300; }
-            r[12] = -1e300; r[13] = 1e300; r[14] = 1e300;
+            r[12] = -1e300; r[13] = 1e300;
             for (int k = k0; k < k1; k++) {
-                if (K) r[14] = Kokkos::fmin(r[14], k_(k));
                 const double q[6] = {px_(k), py_(k), pz_(k), vx_(k), vy_(k), vz_(k)};
                 for (int d = 0; d < 3; d++) {
                     r[d] = Kokkos::fmin(r[d], q[d]); r[3 + d] = Kokkos::fmax(r[3 + d], q[d]);
@@ -366,22 +552,257 @@ struct PointTree {
             }
             nd(PP + l, 12) = d2f_up(r[12]);
             nd(PP + l, 13) = d2f_dn(r[13]);
-            nd(PP + l, 14) = d2f_dn(r[14]);
         });
-        for (int lev = nlev - 1; lev >= 0; lev--) {
-            const int b = 1 << lev;
-            Kokkos::parallel_for("dtt_up", Kokkos::RangePolicy<Exec>(b, 2 * b), KOKKOS_LAMBDA(int c) {
-                for (int d = 0; d < 3; d++) {
-                    nd(c, d) = Kokkos::fmin(nd(2 * c, d), nd(2 * c + 1, d));
-                    nd(c, 3 + d) = Kokkos::fmax(nd(2 * c, 3 + d), nd(2 * c + 1, 3 + d));
-                    nd(c, 6 + d) = Kokkos::fmin(nd(2 * c, 6 + d), nd(2 * c + 1, 6 + d));
-                    nd(c, 9 + d) = Kokkos::fmax(nd(2 * c, 9 + d), nd(2 * c + 1, 9 + d));
-                }
-                nd(c, 12) = Kokkos::fmax(nd(2 * c, 12), nd(2 * c + 1, 12));
-                nd(c, 13) = Kokkos::fmin(nd(2 * c, 13), nd(2 * c + 1, 13));
-                nd(c, 14) = Kokkos::fmin(nd(2 * c, 14), nd(2 * c + 1, 14));
-            });
+        build_tree_up<Exec, MergePointNode>(node, nlev);
+    }
+};
+
+// =============================================================================
+// Decoupled Exact 0-ULP Spatial Tidal-Sampling Trees (`TidalTrees`):
+//   Since tidal_sampling_dt(i, j) = max(min(k_i/m_j, k_j/m_i) r_s^3, max(f_i, f_j))
+//     = min( max((k_j/m_i) r_s^3, max(f_i, f_j)),   // T_2: handled by compact k-classed tree T_tid (only k_j < 1e29!)
+//            max((k_i/m_j) r_s^3, max(f_i, f_j)) )  // T_1: handled by mass-classed tree T_mass (only active sinks!)
+//   Separating tidal_sampling_dt from the velocity-dependent PointTree (T.pos/T.vel):
+//     1. Eliminates k_min poisoning of T.pos (where 10% binaries poisoned 90% single-star nodes)
+//     2. Eliminates r2lo == 0 tidal pruning failure inside T.vel
+//     3. Adds per-node f_min = min(kf_j) pruning on T_tid (pruning at r=0 whenever f_min >= mn!)
+//     4. Separates 4-bit log2(k_j) classes in T_tid and 3-bit log2(m_j) classes in T_mass
+//   Strict 0-ULP bitwise identity with O(N^2) DtK is preserved mathematically!
+// =============================================================================
+template <class Exec>
+struct TidalTrees {
+    using Mem = typename Exec::memory_space;
+    // T_tid: compact spatial + 4-bit k-class tree over sources with K[j] < k_cut
+    int j0 = 0, nj = 0;
+    int n_tid = 0, P_tid = 1, nlev_tid = 0;
+    double k_cut_built = 0.0;
+    bool built = false;
+    Kokkos::View<double*, Mem> tpx, tpy, tpz, tm, tk, tkf;
+    Kokkos::View<int*, Mem> tidx, tsid;
+    Kokkos::View<float**, Kokkos::LayoutRight, Mem> tnode;
+
+    // T_mass: spatial + 3-bit mass-class tree over all nj sources (built lazily only when active sinks need T_1!)
+    int n_m = 0, P_m = 1, nlev_m = 0;
+    bool mass_built = false;
+    Kokkos::View<double*, Mem> mpx, mpy, mpz, mm;
+    Kokkos::View<int*, Mem> midx, msid;
+    Kokkos::View<float**, Kokkos::LayoutRight, Mem> mnode;
+
+    // Shared build & sink-compaction scratch
+    Kokkos::View<uint64_t*, Mem> key, key_alt;
+    Kokkos::View<int*, Mem> perm, perm_alt, src_list, act_sinks;
+    Kokkos::View<unsigned char*, Mem> sort_tmp;
+
+    void release() {
+        tpx = tpy = tpz = tm = tk = tkf = Kokkos::View<double*, Mem>();
+        mpx = mpy = mpz = mm = Kokkos::View<double*, Mem>();
+        tidx = tsid = midx = msid = perm = perm_alt = src_list = act_sinks = Kokkos::View<int*, Mem>();
+        tnode = Kokkos::View<float**, Kokkos::LayoutRight, Mem>();
+        mnode = Kokkos::View<float**, Kokkos::LayoutRight, Mem>();
+        key = key_alt = Kokkos::View<uint64_t*, Mem>();
+        sort_tmp = Kokkos::View<unsigned char*, Mem>();
+        n_tid = 0; P_tid = 1; nlev_tid = 0; n_m = 0; P_m = 1; nlev_m = 0; mass_built = false; built = false;
+    }
+
+    void invalidate() { built = false; mass_built = false; k_cut_built = 0.0; }
+
+    void build_tid(int j0_, int nj_, const double* X, const double* Y, const double* Z, const double* M,
+                   const int* SID, const double* K, const double* KF, double k_cut = 1e29,
+                   ScratchArena* arena = nullptr) {
+        j0 = j0_; nj = nj_; k_cut_built = k_cut; mass_built = false; built = true;
+        n_tid = 0;
+        if (!K || nj <= 0) return;
+        arena_or_alloc_1d<Exec>(src_list, (size_t)nj, "tid_src", arena);
+        auto sl = src_list;
+        int nfound = 0;
+        Kokkos::parallel_scan("dtt_tid_compact", Kokkos::RangePolicy<Exec>(0, nj),
+            KOKKOS_LAMBDA(int q, int& upd, const bool final_pass) {
+                const int j = j0_ + q;
+                const int keep = (K[j] < k_cut) ? 1 : 0;
+                if (final_pass && keep) sl(upd) = j;
+                upd += keep;
+            }, nfound);
+        n_tid = nfound;
+        if (n_tid <= 0) return;
+
+        const int nleaf = (n_tid + LEAF - 1) / LEAF;
+        P_tid = 1; nlev_tid = 0;
+        while (P_tid < nleaf) { P_tid *= 2; nlev_tid++; }
+        const size_t tpad = (size_t)(n_tid / 8);
+        for (auto* v : {&tpx, &tpy, &tpz, &tm, &tk, &tkf}) arena_or_alloc_1d<Exec>(*v, (size_t)n_tid, "tid_pt", arena, tpad);
+        arena_or_alloc_1d<Exec>(tidx, (size_t)n_tid, "tid_idx", arena, tpad);
+        arena_or_alloc_1d<Exec>(tsid, (size_t)n_tid, "tid_sid", arena, tpad);
+        arena_or_alloc_2d<Exec>(tnode, (size_t)(2 * P_tid), NB_TID, "tid_node", arena);
+        const auto sort_mark = arena ? arena->mark() : ScratchArena::Mark{};
+        arena_or_alloc_1d<Exec>(key, (size_t)n_tid, "tid_key", arena);
+        arena_or_alloc_1d<Exec>(perm, (size_t)n_tid, "tid_perm", arena);
+
+        double lo[3], hi[3], kmin_g = 1e300;
+        Kokkos::parallel_reduce("dtt_tid_bbox", Kokkos::RangePolicy<Exec>(0, n_tid),
+            KOKKOS_LAMBDA(int q, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2, double& km) {
+                const int j = sl(q);
+                a0 = Kokkos::fmin(a0, X[j]); a1 = Kokkos::fmin(a1, Y[j]); a2 = Kokkos::fmin(a2, Z[j]);
+                b0 = Kokkos::fmax(b0, X[j]); b1 = Kokkos::fmax(b1, Y[j]); b2 = Kokkos::fmax(b2, Z[j]);
+                if (K[j] > 0.0) km = Kokkos::fmin(km, K[j]);
+            }, Kokkos::Min<double>(lo[0]), Kokkos::Min<double>(lo[1]), Kokkos::Min<double>(lo[2]),
+               Kokkos::Max<double>(hi[0]), Kokkos::Max<double>(hi[1]), Kokkos::Max<double>(hi[2]),
+               Kokkos::Min<double>(kmin_g));
+        const double inv_kmin = (kmin_g > 0.0 && kmin_g < 1e299) ? (1.0 / kmin_g) : 0.0;
+        const double kmax = 1048575.0;   // 20-bit spatial Morton (60 bits) + 4-bit k_class
+        double sc[3];
+        for (int d = 0; d < 3; d++) sc[d] = hi[d] > lo[d] ? kmax / (hi[d] - lo[d]) : 0.0;
+        const double l0 = lo[0], l1 = lo[1], l2 = lo[2], s0 = sc[0], s1 = sc[1], sz = sc[2];
+        auto key_ = key; auto perm_ = perm;
+        Kokkos::parallel_for("dtt_tid_keys", Kokkos::RangePolicy<Exec>(0, n_tid), KOKKOS_LAMBDA(int q) {
+            const int j = sl(q);
+            const uint64_t a = (uint64_t)Kokkos::fmin(kmax, (X[j] - l0) * s0);
+            const uint64_t b = (uint64_t)Kokkos::fmin(kmax, (Y[j] - l1) * s1);
+            const uint64_t c = (uint64_t)Kokkos::fmin(kmax, (Z[j] - l2) * sz);
+            uint64_t kk = spread20(a) | (spread20(b) << 1) | (spread20(c) << 2);
+            uint64_t cls = 0;
+            if (inv_kmin > 0.0 && K[j] > 0.0) {
+                const double ratio = K[j] * inv_kmin;
+                for (double t = 4.0; cls < 15 && ratio >= t; t *= 4.0) cls++;
+            }
+            kk |= cls << 60;
+            key_(q) = kk;
+            perm_(q) = q;
+        });
+        sort_pairs_u64_i32<Exec>(n_tid, key, perm, key_alt, perm_alt, sort_tmp, arena);
+        auto px_ = tpx, py_ = tpy, pz_ = tpz, m_ = tm, k_ = tk, kf_ = tkf;
+        auto idx_ = tidx, sid_ = tsid, perm_s = perm;
+        Kokkos::parallel_for("dtt_tid_gather", Kokkos::RangePolicy<Exec>(0, n_tid), KOKKOS_LAMBDA(int q) {
+            const int j = sl(perm_s(q));
+            idx_(q) = j;
+            sid_(q) = SID ? SID[j] : -1;
+            px_(q) = X[j]; py_(q) = Y[j]; pz_(q) = Z[j]; m_(q) = M[j]; k_(q) = K[j]; kf_(q) = KF[j];
+        });
+        if (arena) {
+            key = key_alt = Kokkos::View<uint64_t*, Mem>();
+            perm = perm_alt = Kokkos::View<int*, Mem>();
+            sort_tmp = Kokkos::View<unsigned char*, Mem>();
+            arena->rewind(sort_mark);
         }
+        auto nd = tnode;
+        const int nn = n_tid, PP = P_tid;
+        Kokkos::parallel_for("dtt_tid_leaves", Kokkos::RangePolicy<Exec>(0, P_tid), KOKKOS_LAMBDA(int l) {
+            const int k0 = l * LEAF;
+            const int k1 = Kokkos::min(nn, (l + 1) * LEAF);
+            if (k1 <= k0) {
+                for (int d = 0; d < 3; d++) { nd(PP + l, d) = FLT_MAX; nd(PP + l, 3 + d) = -FLT_MAX; }
+                nd(PP + l, 6) = -1.0f; nd(PP + l, 7) = FLT_MAX;
+                return;
+            }
+            double r[NB_TID];
+            for (int d = 0; d < 3; d++) { r[d] = 1e300; r[3 + d] = -1e300; }
+            r[6] = 1e300; r[7] = 1e300;
+            for (int q = k0; q < k1; q++) {
+                r[0] = Kokkos::fmin(r[0], px_(q)); r[3] = Kokkos::fmax(r[3], px_(q));
+                r[1] = Kokkos::fmin(r[1], py_(q)); r[4] = Kokkos::fmax(r[4], py_(q));
+                r[2] = Kokkos::fmin(r[2], pz_(q)); r[5] = Kokkos::fmax(r[5], pz_(q));
+                r[6] = Kokkos::fmin(r[6], k_(q));
+                r[7] = Kokkos::fmin(r[7], kf_(q));
+            }
+            for (int d = 0; d < 3; d++) {
+                nd(PP + l, d)     = d2f_dn(r[d]);
+                nd(PP + l, 3 + d) = d2f_up(r[3 + d]);
+            }
+            nd(PP + l, 6) = d2f_dn(r[6]);
+            nd(PP + l, 7) = d2f_dn(r[7]);
+        });
+        build_tree_up<Exec, MergeTidNode>(tnode, nlev_tid);
+    }
+
+    void ensure_mass_tree(const double* X, const double* Y, const double* Z, const double* M, const int* SID,
+                          ScratchArena* arena = nullptr) {
+        if (mass_built || nj <= 0) return;
+        mass_built = true;
+        n_m = nj;
+        const int nleaf = (n_m + LEAF - 1) / LEAF;
+        P_m = 1; nlev_m = 0;
+        while (P_m < nleaf) { P_m *= 2; nlev_m++; }
+        const size_t mpad = (size_t)(n_m / 8);
+        for (auto* v : {&mpx, &mpy, &mpz, &mm}) arena_or_alloc_1d<Exec>(*v, (size_t)n_m, "tm_pt", arena, mpad);
+        arena_or_alloc_1d<Exec>(midx, (size_t)n_m, "tm_idx", arena, mpad);
+        arena_or_alloc_1d<Exec>(msid, (size_t)n_m, "tm_sid", arena, mpad);
+        arena_or_alloc_2d<Exec>(mnode, (size_t)(2 * P_m), NB_MASS, "tm_node", arena);
+        const auto sort_mark = arena ? arena->mark() : ScratchArena::Mark{};
+        arena_or_alloc_1d<Exec>(key, (size_t)n_m, "tid_key", arena);
+        arena_or_alloc_1d<Exec>(perm, (size_t)n_m, "tid_perm", arena);
+
+        const int j0_ = j0;
+        double lo[3], hi[3], mmin_g = 1e300;
+        Kokkos::parallel_reduce("dtt_mass_bbox", Kokkos::RangePolicy<Exec>(0, n_m),
+            KOKKOS_LAMBDA(int q, double& a0, double& a1, double& a2, double& b0, double& b1, double& b2, double& mm_) {
+                const int j = j0_ + q;
+                a0 = Kokkos::fmin(a0, X[j]); a1 = Kokkos::fmin(a1, Y[j]); a2 = Kokkos::fmin(a2, Z[j]);
+                b0 = Kokkos::fmax(b0, X[j]); b1 = Kokkos::fmax(b1, Y[j]); b2 = Kokkos::fmax(b2, Z[j]);
+                if (M[j] > 0.0) mm_ = Kokkos::fmin(mm_, M[j]);
+            }, Kokkos::Min<double>(lo[0]), Kokkos::Min<double>(lo[1]), Kokkos::Min<double>(lo[2]),
+               Kokkos::Max<double>(hi[0]), Kokkos::Max<double>(hi[1]), Kokkos::Max<double>(hi[2]),
+               Kokkos::Min<double>(mmin_g));
+        const double inv_mmin = (mmin_g > 0.0 && mmin_g < 1e299) ? (1.0 / mmin_g) : 0.0;
+        const double kmax = 1048575.0;   // 20-bit spatial Morton (60 bits) + 3-bit mass class
+        double sc[3];
+        for (int d = 0; d < 3; d++) sc[d] = hi[d] > lo[d] ? kmax / (hi[d] - lo[d]) : 0.0;
+        const double l0 = lo[0], l1 = lo[1], l2 = lo[2], s0 = sc[0], s1 = sc[1], sz = sc[2];
+        auto key_ = key; auto perm_ = perm;
+        Kokkos::parallel_for("dtt_mass_keys", Kokkos::RangePolicy<Exec>(0, n_m), KOKKOS_LAMBDA(int q) {
+            const int j = j0_ + q;
+            const uint64_t a = (uint64_t)Kokkos::fmin(kmax, (X[j] - l0) * s0);
+            const uint64_t b = (uint64_t)Kokkos::fmin(kmax, (Y[j] - l1) * s1);
+            const uint64_t c = (uint64_t)Kokkos::fmin(kmax, (Z[j] - l2) * sz);
+            uint64_t kk = spread20(a) | (spread20(b) << 1) | (spread20(c) << 2);
+            uint64_t cls = 0;
+            if (inv_mmin > 0.0 && M[j] > 0.0) {
+                const double ratio = M[j] * inv_mmin;
+                for (double t = 2.0; cls < 7 && ratio >= t; t *= 2.0) cls++;
+            }
+            kk |= cls << 60;
+            key_(q) = kk;
+            perm_(q) = q;
+        });
+        sort_pairs_u64_i32<Exec>(n_m, key, perm, key_alt, perm_alt, sort_tmp, arena);
+        auto px_ = mpx, py_ = mpy, pz_ = mpz, m_ = mm;
+        auto idx_ = midx, sid_ = msid, perm_s = perm;
+        Kokkos::parallel_for("dtt_mass_gather", Kokkos::RangePolicy<Exec>(0, n_m), KOKKOS_LAMBDA(int q) {
+            const int j = j0_ + perm_s(q);
+            idx_(q) = j;
+            sid_(q) = SID ? SID[j] : -1;
+            px_(q) = X[j]; py_(q) = Y[j]; pz_(q) = Z[j]; m_(q) = M[j];
+        });
+        if (arena) {
+            key = key_alt = Kokkos::View<uint64_t*, Mem>();
+            perm = perm_alt = Kokkos::View<int*, Mem>();
+            sort_tmp = Kokkos::View<unsigned char*, Mem>();
+            arena->rewind(sort_mark);
+        }
+        auto nd = mnode;
+        const int nn = n_m, PP = P_m;
+        Kokkos::parallel_for("dtt_mass_leaves", Kokkos::RangePolicy<Exec>(0, P_m), KOKKOS_LAMBDA(int l) {
+            const int k0 = l * LEAF;
+            const int k1 = Kokkos::min(nn, (l + 1) * LEAF);
+            if (k1 <= k0) {
+                for (int d = 0; d < 3; d++) { nd(PP + l, d) = FLT_MAX; nd(PP + l, 3 + d) = -FLT_MAX; }
+                nd(PP + l, 6) = -1.0f;
+                return;
+            }
+            double r[NB_MASS];
+            for (int d = 0; d < 3; d++) { r[d] = 1e300; r[3 + d] = -1e300; }
+            r[6] = -1e300;
+            for (int q = k0; q < k1; q++) {
+                r[0] = Kokkos::fmin(r[0], px_(q)); r[3] = Kokkos::fmax(r[3], px_(q));
+                r[1] = Kokkos::fmin(r[1], py_(q)); r[4] = Kokkos::fmax(r[4], py_(q));
+                r[2] = Kokkos::fmin(r[2], pz_(q)); r[5] = Kokkos::fmax(r[5], pz_(q));
+                r[6] = Kokkos::fmax(r[6], m_(q));
+            }
+            for (int d = 0; d < 3; d++) {
+                nd(PP + l, d)     = d2f_dn(r[d]);
+                nd(PP + l, 3 + d) = d2f_up(r[3 + d]);
+            }
+            nd(PP + l, 6) = d2f_up(r[6]);
+        });
+        build_tree_up<Exec, MergeMassNode>(mnode, nlev_m);
     }
 };
 
@@ -389,7 +810,7 @@ struct PointTree {
 struct DtParams {
     double G, soft2, eta_ff, eta_fb;
     double vc_fac;   // V_c = min(sigma, vc_fac * 2 G m mn / R_c^2): split between the velocity and position searches
-    const double* k = nullptr;    // tidal-sampling step of the sinks (PairVelocities::k, kf; the trees must carry it)
+    const double* k = nullptr;    // tidal-sampling step of the sinks (PairVelocities::k, kf)
     const double* kf = nullptr;
 };
 
@@ -398,56 +819,88 @@ struct DtParams {
 template <class Exec>
 void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int ni, const double* X, const double* Y,
                  const double* Z, const double* CVX, const double* CVY, const double* CVZ, const double* M, const int* sid,
-                 double* dt, const DtParams& prm, long long* npairs = nullptr, long long* npairsB = nullptr) {
+                 double* dt, const DtParams& prm, long long* npairs = nullptr, long long* npairsB = nullptr,
+                 TidalTrees<Exec>* tid_opt = nullptr, ScratchArena* arena = nullptr) {
+    if (ni <= 0) return;
     auto tn = T.node; auto tpx = T.px, tpy = T.py, tpz = T.pz, tvx = T.vx, tvy = T.vy, tvz = T.vz, tm = T.m;
-    auto tidx = T.idx;
-    auto tk = T.k, tkf = T.kf, vk = V.k, vkf = V.kf;
+    auto tidx = T.idx, tsid_v = T.sid;
     const double* K = prm.k;
     const double* KF = prm.kf;
-    if (K && !(T.has_k && V.has_k)) Kokkos::abort("dt_tree: tidal-sampling step without the trees' k arrays");
     auto vn = V.node; auto vpx = V.px, vpy = V.py, vpz = V.pz, vvx = V.vx, vvy = V.vy, vvz = V.vz, vm = V.m;
-    auto vidx = V.idx;
+    auto vidx = V.idx, vsid_v = V.sid;
     const int TP = T.P, VP = V.P, Tn = T.n, Vn = V.n;
     const bool same = i0 == T.j0 && ni == T.n;
+    const bool use_tsid = T.has_sid && sid != nullptr;
+    const bool use_vsid = V.has_sid && sid != nullptr;
     const double G = prm.G, soft2 = prm.soft2, eff = prm.eta_ff, efb = prm.eta_fb, vcf = prm.vc_fac;
     const double vmx = T.vmean[0], vmy = T.vmean[1], vmz = T.vmean[2], vsig = T.vsig;
+    const double tiny_k_thr = (G > 0.0) ? (4.0 * eff * eff / (G * 1e29) * 2.0) : 1e30;
     long long cnt = 0, cntB = 0;
+    int any_tiny_mn = 0;
     using TreeSched = std::conditional_t<std::is_same_v<Exec, Kokkos::DefaultHostExecutionSpace>,
                                          Kokkos::Schedule<Kokkos::Dynamic>, Kokkos::Schedule<Kokkos::Static>>;
+
+    // Phase 1: Pure pair_dt branch-and-bound search over T.pos & T.vel (unpoisoned by tidal k_min!)
+    // Uses sorted sid, FP32 leaf pre-reject (pair_dt_reject_f32), and test-before-push direct-descent with stack_lb.
     Kokkos::parallel_reduce("dtt_min_dt", Kokkos::RangePolicy<Exec, TreeSched>(0, ni),
-        KOKKOS_LAMBDA(int ii, long long& npair, long long& npairB) {
+        KOKKOS_LAMBDA(int ii, long long& npair, long long& npairB, int& tiny_cnt) {
         const int i = same ? tidx(ii) : i0 + ii;   // sinks in Morton order when they are the sources (coherent walks)
         const double xi = X[i], yi = Y[i], zi = Z[i], ui = CVX[i], vi = CVY[i], wi = CVZ[i], mi = M[i];
         const int si = sid ? sid[i] : -1;
         const double ki = K ? K[i] : 1e30, fi = K ? KF[i] : 0.0;
+        const float mi_f = (float)mi;
+        const float Gf = (float)G, soft2_f = d2f_dn(soft2), eff_f = (float)eff, efb_f = (float)efb;
         double mn = 1e30;
-        // leaf members k (sorted arrays of one tree): the pair expression of DtK
-        auto eval = [&](const double* qx, const double* qy, const double* qz, const double* qu, const double* qv,
-                        const double* qw, const double* qm, const double* qk, const double* qkf, const int* qi, int k0,
-                        int k1) {
+        float cur3 = 1e30f * N2_DT_REJECT_MARGIN_F;
+
+        auto eval_pair = [&](const double* __restrict__ qx, const double* __restrict__ qy, const double* __restrict__ qz,
+                             const double* __restrict__ qu, const double* __restrict__ qv, const double* __restrict__ qw,
+                             const double* __restrict__ qm, const int* __restrict__ qi, const int* __restrict__ qsid,
+                             bool has_qsid, int k0, int k1, bool also_tidal) {
             for (int k = k0; k < k1; k++) {
                 const int j = qi[k];
-                const bool w = pair_weight(i, j, si, sid ? sid[j] : -1);
-                if (!w) continue;
-                double dx = qx[k] - xi, dy = qy[k] - yi, dz = qz[k] - zi;
-                double r2s = dx * dx + dy * dy + dz * dz + soft2;
-                double ir = fast_rsqrt(r2s);
-                double t = pair_dt_below(mn, r2s, ir, dx, dy, dz, qu[k] - ui, qv[k] - vi, qw[k] - wi, G, mi + qm[k], eff, efb);
-                if (K) t = Kokkos::fmin(t, tidal_sampling_dt(ki, qk[k], mi, qm[k], r2s, fi, qkf[k]));
-                mn = Kokkos::fmin(mn, t);
+                const int sj = sid ? (has_qsid ? qsid[k] : sid[j]) : -1;
+                if (!pair_weight(i, j, si, sj)) continue;
+                const double dx = qx[k] - xi, dy = qy[k] - yi, dz = qz[k] - zi;
+                const double dvx = qu[k] - ui, dvy = qv[k] - vi, dvz = qw[k] - wi;
+                const double r2s = dx * dx + dy * dy + dz * dz + soft2;
+                const double mj = qm[k];
+                bool rp = false;
+#ifdef N2_DT_F32
+                {
+                    const float r2f = (float)r2s, irf = rsqrt_f32_normal(r2f);
+                    rp = pair_dt_reject_f32(cur3, r2f, irf, dvx * dvx + dvy * dvy + dvz * dvz,
+                                            dx * dvx + dy * dvy + dz * dvz, Gf * (mi_f + (float)mj), eff_f, efb_f);
+                }
+#endif
+                if (!rp) {
+                    const double ir = fast_rsqrt(r2s);
+                    const double t = pair_dt_below(mn, r2s, ir, dx, dy, dz, dvx, dvy, dvz, G, mi + mj, eff, efb);
+                    if (t < mn) {
+                        mn = t;
+                        cur3 = (float)mn * N2_DT_REJECT_MARGIN_F;
+                    }
+                }
+                if (also_tidal && K) {
+                    const double tt = tidal_sampling_dt(ki, K[j], mi, mj, r2s, fi, KF[j]);
+                    if (tt < mn) {
+                        mn = tt;
+                        cur3 = (float)mn * N2_DT_REJECT_MARGIN_F;
+                    }
+                }
             }
             npair += k1 - k0;
         };
-        // 1. the leaf of the position tree nearest to the sink: a first estimate of the minimum
+
         const float px_lo[3] = {d2f_dn(xi), d2f_dn(yi), d2f_dn(zi)};
         const float px_hi[3] = {d2f_up(xi), d2f_up(yi), d2f_up(zi)};
         const float pv_lo[3] = {d2f_dn(ui), d2f_dn(vi), d2f_dn(wi)};
         const float pv_hi[3] = {d2f_up(ui), d2f_up(vi), d2f_up(wi)};
         const float mi_dn = d2f_dn(mi), mi_up = d2f_up(mi);
-        const float ki_dn = d2f_dn(ki), fi_dn = d2f_dn(fi);
-        const float Gf = (float)G, soft2_f = d2f_dn(soft2), eff_f = (float)eff, efb_f = (float)efb;
         const float* __restrict__ tn_p = tn.data();
         const float* __restrict__ vn_p = vn.data();
+
+        // 1. Nearest spatial leaf in T.pos: tightens mn immediately (including tidal if K)
         int c = 1;
         while (c < TP) {
             const float* cL = tn_p + (size_t)(2 * c) * NB;
@@ -459,13 +912,11 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
         const int leaf0 = c;
         {
             const int l = leaf0 - TP;
-            eval(tpx.data(), tpy.data(), tpz.data(), tvx.data(), tvy.data(), tvz.data(), tm.data(), tk.data(), tkf.data(),
-                 tidx.data(), l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF));
+            eval_pair(tpx.data(), tpy.data(), tpz.data(), tvx.data(), tvy.data(), tvz.data(), tm.data(),
+                      tidx.data(), tsid_v.data(), use_tsid, l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF), K != nullptr);
         }
-        // 2. V_c: a node of slow particles at distance r is pruned by the fly-by bound at its largest relative speed
-        // (~ |v_i - <v>| + 2 sigma) beyond R_c = mn (2 + eta) v / eta, and by the low-speed end only if
-        // H(R_c, V_c) ~ R_c^2 V_c / (G m) >= mn, i.e. V_c ~ 2 G m mn / R_c^2, times vcf (30: fewest pair evaluations on the
-        // 8192-body cluster with binaries, 0.03-1000 tried); capped at the rms speed. Any V_c keeps the result exact.
+
+        // 2. V_c split between velocity tree and position tree
         const double ux = ui - vmx, uy = vi - vmy, uz = wi - vmz;
         const double vtyp = Kokkos::sqrt(ux * ux + uy * uy + uz * uz) + 2.0 * vsig;
         double Vc = vsig;
@@ -476,75 +927,349 @@ void min_pair_dt(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int
         const float Vc_f = d2f_dn(Vc);
         const float VcB_f = d2f_up(Vc * (1.0 + 1e-5));
         int stack[STACK];
-        // 3. velocity tree: members with |dv| < V_c
+        float stack_lb[STACK];
+
+        // 3. Velocity tree: members with |dv| < V_c (test-before-push + direct-descent)
         if (Vc > 0.0 && Vn > 0) {
-            int sp = 0;
-            stack[sp++] = 1;
-            while (sp > 0) {
-                const int c2 = stack[--sp];
-                const float* nd = vn_p + (size_t)c2 * NB;
-                if (nd[12] < 0.0f) continue;   // empty
+            auto lb_vel = [&](const float* nd) -> float {
+                if (nd[12] < 0.0f) return FLT_MAX;
                 float v2lo, v2hi, r2lo, r2hi;
                 box_dist2_f32(nd + 6, nd + 9, pv_lo, pv_hi, v2lo, v2hi);
                 const float vlo = (v2lo > 1e-36f) ? (v2lo * rsqrt_f32_normal(v2lo)) : 0.0f;
-                if (!(vlo < VcB_f)) continue;
+                if (!(vlo < VcB_f)) return FLT_MAX;
                 box_dist2_f32(nd, nd + 3, px_lo, px_hi, r2lo, r2hi);
                 const float vhi_raw = (v2hi > 1e-36f) ? (v2hi * rsqrt_f32_normal(v2hi)) : Kokkos::sqrt(v2hi);
                 const float mlo = mi_dn + nd[13];
                 const float mhi = (mi_up + nd[12]) * (1.0f + 1e-6f);
-                float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, Kokkos::fmin(vhi_raw, VcB_f), Gf, eff_f, efb_f);
-                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound_f32(r2lo, soft2_f, ki_dn, mi_up, fi_dn, nd[14], nd[12]));
-                if ((double)lb >= mn) continue;
+                return dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, Kokkos::fmin(vhi_raw, VcB_f), Gf, eff_f, efb_f);
+            };
+            int sp = 0;
+            int c2 = ((double)lb_vel(vn_p + (size_t)1 * NB) < mn) ? 1 : 0;
+            while (c2 > 0) {
                 if (c2 >= VP) {
                     const int l = c2 - VP;
-                    eval(vpx.data(), vpy.data(), vpz.data(), vvx.data(), vvy.data(), vvz.data(), vm.data(), vk.data(),
-                         vkf.data(), vidx.data(), l * LEAF, Kokkos::min(Vn, (l + 1) * LEAF));
-                    npairB += Kokkos::min(Vn, (l + 1) * LEAF) - l * LEAF;
-                } else if (sp + 2 <= STACK) {
-                    stack[sp++] = 2 * c2; stack[sp++] = 2 * c2 + 1;
+                    const int k0 = l * LEAF, k1 = Kokkos::min(Vn, (l + 1) * LEAF);
+                    eval_pair(vpx.data(), vpy.data(), vpz.data(), vvx.data(), vvy.data(), vvz.data(), vm.data(),
+                              vidx.data(), vsid_v.data(), use_vsid, k0, k1, false);
+                    npairB += k1 - k0;
+                    c2 = 0;
+                    while (sp > 0) {
+                        --sp;
+                        if ((double)stack_lb[sp] < mn) { c2 = stack[sp]; break; }
+                    }
+                    continue;
+                }
+                const int cL = 2 * c2, cR = cL + 1;
+                const float lbL = lb_vel(vn_p + (size_t)cL * NB);
+                const float lbR = lb_vel(vn_p + (size_t)cR * NB);
+                const bool okL = (double)lbL < mn;
+                const bool okR = (double)lbR < mn;
+                if (okL && okR) {
+                    if (sp >= STACK) Kokkos::abort("dt_tree: stack overflow");
+                    if (lbL <= lbR) { stack[sp] = cR; stack_lb[sp] = lbR; sp++; c2 = cL; }
+                    else            { stack[sp] = cL; stack_lb[sp] = lbL; sp++; c2 = cR; }
+                } else if (okL) {
+                    c2 = cL;
+                } else if (okR) {
+                    c2 = cR;
                 } else {
-                    Kokkos::abort("dt_tree: stack overflow");
+                    c2 = 0;
+                    while (sp > 0) {
+                        --sp;
+                        if ((double)stack_lb[sp] < mn) { c2 = stack[sp]; break; }
+                    }
                 }
             }
         }
-        // 4. position tree with |dv| >= V_c, nearer child first
+
+        // 4. Position tree: members with |dv| >= V_c, nearer child first (test-before-push + direct-descent)
         {
-            int sp = 0;
-            stack[sp++] = 1;
-            while (sp > 0) {
-                const int c2 = stack[--sp];
-                const float* nd = tn_p + (size_t)c2 * NB;
-                if (c2 == leaf0 || nd[12] < 0.0f) continue;
+            auto lb_pos = [&](const float* nd, float& out_r2lo) -> float {
+                if (nd[12] < 0.0f) { out_r2lo = FLT_MAX; return FLT_MAX; }
                 float v2lo, v2hi, r2lo, r2hi;
                 box_dist2_f32(nd, nd + 3, px_lo, px_hi, r2lo, r2hi);
+                out_r2lo = r2lo;
                 box_dist2_f32(nd + 6, nd + 9, pv_lo, pv_hi, v2lo, v2hi);
                 const float vlo_raw = (v2lo > 1e-36f) ? (v2lo * rsqrt_f32_normal(v2lo)) : 0.0f;
                 const float vlo = Kokkos::fmax(vlo_raw, Vc_f);
                 const float vhi = (v2hi > 1e-36f) ? (v2hi * rsqrt_f32_normal(v2hi)) : Kokkos::sqrt(v2hi);
-                if (vlo > vhi) continue;   // all members slower than V_c: found by the velocity tree
+                if (vlo > vhi) return FLT_MAX;
                 const float mlo = mi_dn + nd[13];
                 const float mhi = (mi_up + nd[12]) * (1.0f + 1e-6f);
-                float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, vhi, Gf, eff_f, efb_f);
-                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound_f32(r2lo, soft2_f, ki_dn, mi_up, fi_dn, nd[14], nd[12]));
-                if ((double)lb >= mn) continue;
+                return dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, vhi, Gf, eff_f, efb_f);
+            };
+            int sp = 0;
+            float r_root;
+            int c2 = (1 != leaf0 && (double)lb_pos(tn_p + (size_t)1 * NB, r_root) < mn) ? 1 : 0;
+            while (c2 > 0) {
                 if (c2 >= TP) {
                     const int l = c2 - TP;
-                    eval(tpx.data(), tpy.data(), tpz.data(), tvx.data(), tvy.data(), tvz.data(), tm.data(), tk.data(),
-                         tkf.data(), tidx.data(), l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF));
-                } else if (sp + 2 <= STACK) {
-                    const float* cL = tn_p + (size_t)(2 * c2) * NB;
-                    const float* cR = tn_p + (size_t)(2 * c2 + 1) * NB;
-                    const float a2 = box_dmin2_f32(cL, cL + 3, px_lo, px_hi);
-                    const float b2 = box_dmin2_f32(cR, cR + 3, px_lo, px_hi);
-                    if (a2 <= b2) { stack[sp++] = 2 * c2 + 1; stack[sp++] = 2 * c2; }
-                    else { stack[sp++] = 2 * c2; stack[sp++] = 2 * c2 + 1; }
+                    eval_pair(tpx.data(), tpy.data(), tpz.data(), tvx.data(), tvy.data(), tvz.data(), tm.data(),
+                              tidx.data(), tsid_v.data(), use_tsid, l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF), false);
+                    c2 = 0;
+                    while (sp > 0) {
+                        --sp;
+                        if ((double)stack_lb[sp] < mn) { c2 = stack[sp]; break; }
+                    }
+                    continue;
+                }
+                const int cL = 2 * c2, cR = cL + 1;
+                float rL = FLT_MAX, rR = FLT_MAX;
+                const float lbL = (cL == leaf0) ? FLT_MAX : lb_pos(tn_p + (size_t)cL * NB, rL);
+                const float lbR = (cR == leaf0) ? FLT_MAX : lb_pos(tn_p + (size_t)cR * NB, rR);
+                const bool okL = (double)lbL < mn;
+                const bool okR = (double)lbR < mn;
+                if (okL && okR) {
+                    if (sp >= STACK) Kokkos::abort("dt_tree: stack overflow");
+                    if (rL <= rR) { stack[sp] = cR; stack_lb[sp] = lbR; sp++; c2 = cL; }
+                    else          { stack[sp] = cL; stack_lb[sp] = lbL; sp++; c2 = cR; }
+                } else if (okL) {
+                    c2 = cL;
+                } else if (okR) {
+                    c2 = cR;
                 } else {
-                    Kokkos::abort("dt_tree: stack overflow");
+                    c2 = 0;
+                    while (sp > 0) {
+                        --sp;
+                        if ((double)stack_lb[sp] < mn) { c2 = stack[sp]; break; }
+                    }
                 }
             }
         }
         dt[i] = mn;
-    }, cnt, cntB);
+        if (K && mn < tiny_k_thr) tiny_cnt += 1;
+    }, cnt, cntB, any_tiny_mn);
+
+    // Phase 2: Exact decoupled 0-ULP spatial tidal-sampling step (ONLY when K != nullptr)
+    if (K) {
+        TidalTrees<Exec> local_tid;
+        TidalTrees<Exec>* TT = tid_opt ? tid_opt : &local_tid;
+        const double req_k_cut = (any_tiny_mn > 0) ? 1e300 : 1e29;
+        if (!TT->built || TT->j0 != T.j0 || TT->nj != T.n || TT->k_cut_built < req_k_cut) {
+            TT->build_tid(T.j0, T.n, X, Y, Z, M, sid, K, KF, req_k_cut, arena);
+        }
+
+        // 2A: Compact k-classed tree T_tid (handles T_2 = max((k_j/m_i) r_s^3, max(f_i, f_j)))
+        if (TT->n_tid > 0) {
+            auto tnd = TT->tnode;
+            auto qpx = TT->tpx, qpy = TT->tpy, qpz = TT->tpz, qm = TT->tm, qk = TT->tk, qkf = TT->tkf;
+            auto qidx = TT->tidx, qsid = TT->tsid;
+            const int PT = TT->P_tid, NT = TT->n_tid;
+            long long cnt_t2 = 0;
+            Kokkos::parallel_reduce("dtt_tidal_tid", Kokkos::RangePolicy<Exec, TreeSched>(0, ni),
+                KOKKOS_LAMBDA(int ii, long long& npair) {
+                const int i = same ? tidx(ii) : i0 + ii;
+                double mn = dt[i];
+                const double fi = KF[i];
+                if (fi >= mn) return;
+                const double xi = X[i], yi = Y[i], zi = Z[i], mi = M[i], ki = K[i];
+                const int si = sid ? sid[i] : -1;
+                const float px_lo[3] = {d2f_dn(xi), d2f_dn(yi), d2f_dn(zi)};
+                const float px_hi[3] = {d2f_up(xi), d2f_up(yi), d2f_up(zi)};
+                const float mi_up = d2f_up(mi), fi_dn = d2f_dn(fi), soft2_f = d2f_dn(soft2);
+                const float ki_f = (float)ki, rmi_f = 1.0f / (float)mi;
+                float curt = (float)mn * (1.0f + 4e-5f);
+                const float* __restrict__ nd_p = tnd.data();
+                const double* __restrict__ qpx_p = qpx.data(), * __restrict__ qpy_p = qpy.data(), * __restrict__ qpz_p = qpz.data();
+                const double* __restrict__ qm_p = qm.data(), * __restrict__ qk_p = qk.data(), * __restrict__ qkf_p = qkf.data();
+                const int* __restrict__ qidx_p = qidx.data(), * __restrict__ qsid_p = qsid.data();
+
+                auto lb_tid = [&](const float* nd, float& out_r2lo) -> float {
+                    if (nd[6] < 0.0f) { out_r2lo = FLT_MAX; return FLT_MAX; }
+                    const float ffloor = Kokkos::fmax(fi_dn, nd[7]);
+                    if ((double)ffloor >= mn) { out_r2lo = FLT_MAX; return FLT_MAX; }
+                    const float r2lo = box_dmin2_f32(nd, nd + 3, px_lo, px_hi) * (1.0f - 1e-5f);
+                    out_r2lo = r2lo;
+                    const float r2 = r2lo + soft2_f;
+                    if (!(r2 > 1e-34f)) return ffloor;
+                    const float r3 = r2 * (r2 * rsqrt_f32_normal(r2));
+                    return Kokkos::fmax((1.0f - 1e-4f) * (nd[6] / mi_up) * r3, ffloor);
+                };
+
+                int stack[STACK];
+                float stack_lb[STACK];
+                int sp = 0;
+                float r_root;
+                int c2 = ((double)lb_tid(nd_p + (size_t)1 * NB_TID, r_root) < mn) ? 1 : 0;
+                while (c2 > 0) {
+                    if (c2 >= PT) {
+                        const int l = c2 - PT;
+                        const int k0 = l * LEAF, k1 = Kokkos::min(NT, (l + 1) * LEAF);
+                        for (int k = k0; k < k1; k++) {
+                            const int j = qidx_p[k];
+                            if (!pair_weight(i, j, si, sid ? qsid_p[k] : -1)) continue;
+                            const double dx = qpx_p[k] - xi, dy = qpy_p[k] - yi, dz = qpz_p[k] - zi;
+                            const double r2s = dx * dx + dy * dy + dz * dz + soft2;
+                            const double mj = qm_p[k], kj = qk_p[k];
+                            bool rt = false;
+#ifdef N2_DT_F32
+                            {
+                                const float r2f = (float)r2s, irf = rsqrt_f32_normal(r2f);
+                                rt = tidal_dt_reject_f32(curt, r2f, r2f * irf, ki_f, 1.0f / (float)mj, (float)kj, rmi_f);
+                            }
+#endif
+                            if (!rt) {
+                                const double t = tidal_sampling_dt(ki, kj, mi, mj, r2s, fi, qkf_p[k]);
+                                if (t < mn) {
+                                    mn = t;
+                                    curt = (float)mn * (1.0f + 4e-5f);
+                                }
+                            }
+                        }
+                        npair += k1 - k0;
+                        c2 = 0;
+                        while (sp > 0) {
+                            --sp;
+                            if ((double)stack_lb[sp] < mn) { c2 = stack[sp]; break; }
+                        }
+                        continue;
+                    }
+                    const int cL = 2 * c2, cR = cL + 1;
+                    float rL = FLT_MAX, rR = FLT_MAX;
+                    const float lbL = lb_tid(nd_p + (size_t)cL * NB_TID, rL);
+                    const float lbR = lb_tid(nd_p + (size_t)cR * NB_TID, rR);
+                    const bool okL = (double)lbL < mn;
+                    const bool okR = (double)lbR < mn;
+                    if (okL && okR) {
+                        if (sp >= STACK) Kokkos::abort("dt_tree: stack overflow");
+                        if (rL <= rR) { stack[sp] = cR; stack_lb[sp] = lbR; sp++; c2 = cL; }
+                        else          { stack[sp] = cL; stack_lb[sp] = lbL; sp++; c2 = cR; }
+                    } else if (okL) {
+                        c2 = cL;
+                    } else if (okR) {
+                        c2 = cR;
+                    } else {
+                        c2 = 0;
+                        while (sp > 0) {
+                            --sp;
+                            if ((double)stack_lb[sp] < mn) { c2 = stack[sp]; break; }
+                        }
+                    }
+                }
+                dt[i] = mn;
+            }, cnt_t2);
+            cnt += cnt_t2;
+        }
+
+        // 2B: Mass-classed spatial tree T_mass (handles T_1 = max((k_i/m_j) r_s^3, max(f_i, f_j)))
+        // Only sinks with fi < mn AND mn < 4 * eta_ff^2 / (G * k_i) can ever lower mn via T_1 (exact theorem!).
+        arena_or_alloc_1d<Exec>(TT->act_sinks, (size_t)ni, "tid_act", arena);
+        auto acts = TT->act_sinks;
+        const double four_eff2 = 4.0 * eff * eff * (1.0 + 1e-6);
+        int n_act = 0;
+        Kokkos::parallel_scan("dtt_tidal_act", Kokkos::RangePolicy<Exec>(0, ni),
+            KOKKOS_LAMBDA(int ii, int& upd, const bool final_pass) {
+                const int i = same ? tidx(ii) : i0 + ii;
+                const double mn = dt[i];
+                const double ki = K[i], fi = KF[i];
+                const bool need = (fi < mn) && ((ki <= 0.0 || G <= 0.0) ? true : (mn < four_eff2 / (G * ki)));
+                if (final_pass && need) acts(upd) = i;
+                upd += need ? 1 : 0;
+            }, n_act);
+        if (n_act > 0) {
+            TT->ensure_mass_tree(X, Y, Z, M, sid, arena);
+            auto mnd = TT->mnode;
+            auto qpx = TT->mpx, qpy = TT->mpy, qpz = TT->mpz, qm = TT->mm;
+            auto qidx = TT->midx, qsid = TT->msid;
+            const int PM = TT->P_m, NM = TT->n_m;
+            long long cnt_t1 = 0;
+            Kokkos::parallel_reduce("dtt_tidal_mass", Kokkos::RangePolicy<Exec, TreeSched>(0, n_act),
+                KOKKOS_LAMBDA(int a, long long& npair) {
+                const int i = acts(a);
+                double mn = dt[i];
+                const double fi = KF[i];
+                if (fi >= mn) return;
+                const double xi = X[i], yi = Y[i], zi = Z[i], mi = M[i], ki = K[i];
+                const int si = sid ? sid[i] : -1;
+                const float px_lo[3] = {d2f_dn(xi), d2f_dn(yi), d2f_dn(zi)};
+                const float px_hi[3] = {d2f_up(xi), d2f_up(yi), d2f_up(zi)};
+                const float ki_dn = d2f_dn(ki), fi_dn = d2f_dn(fi), soft2_f = d2f_dn(soft2);
+                const float ki_f = (float)ki;
+                float curt = (float)mn * (1.0f + 4e-5f);
+                const float* __restrict__ nd_p = mnd.data();
+                const double* __restrict__ qpx_p = qpx.data(), * __restrict__ qpy_p = qpy.data(), * __restrict__ qpz_p = qpz.data();
+                const double* __restrict__ qm_p = qm.data();
+                const int* __restrict__ qidx_p = qidx.data(), * __restrict__ qsid_p = qsid.data();
+
+                auto lb_mass = [&](const float* nd, float& out_r2lo) -> float {
+                    if (nd[6] <= 0.0f) { out_r2lo = FLT_MAX; return FLT_MAX; }
+                    const float r2lo = box_dmin2_f32(nd, nd + 3, px_lo, px_hi) * (1.0f - 1e-5f);
+                    out_r2lo = r2lo;
+                    const float r2 = r2lo + soft2_f;
+                    if (!(r2 > 1e-34f)) return fi_dn;
+                    const float r3 = r2 * (r2 * rsqrt_f32_normal(r2));
+                    return Kokkos::fmax((1.0f - 1e-4f) * (ki_dn / nd[6]) * r3, fi_dn);
+                };
+
+                int stack[STACK];
+                float stack_lb[STACK];
+                int sp = 0;
+                float r_root;
+                int c2 = ((double)lb_mass(nd_p + (size_t)1 * NB_MASS, r_root) < mn) ? 1 : 0;
+                while (c2 > 0) {
+                    if (c2 >= PM) {
+                        const int l = c2 - PM;
+                        const int k0 = l * LEAF, k1 = Kokkos::min(NM, (l + 1) * LEAF);
+                        for (int k = k0; k < k1; k++) {
+                            const int j = qidx_p[k];
+                            if (!pair_weight(i, j, si, sid ? qsid_p[k] : -1)) continue;
+                            const double dx = qpx_p[k] - xi, dy = qpy_p[k] - yi, dz = qpz_p[k] - zi;
+                            const double r2s = dx * dx + dy * dy + dz * dz + soft2;
+                            const double mj = qm_p[k];
+                            bool rt = false;
+#ifdef N2_DT_F32
+                            {
+                                const float r2f = (float)r2s;
+                                if (r2f >= 1e-30f) {
+                                    const float rf = r2f * rsqrt_f32_normal(r2f);
+                                    rt = ((ki_f * (1.0f / (float)mj)) * r2f * rf * (1.0f - 4e-5f) >= curt);
+                                }
+                            }
+#endif
+                            if (!rt) {
+                                const double t = tidal_sampling_dt(ki, K[j], mi, mj, r2s, fi, KF[j]);
+                                if (t < mn) {
+                                    mn = t;
+                                    curt = (float)mn * (1.0f + 4e-5f);
+                                }
+                            }
+                        }
+                        npair += k1 - k0;
+                        c2 = 0;
+                        while (sp > 0) {
+                            --sp;
+                            if ((double)stack_lb[sp] < mn) { c2 = stack[sp]; break; }
+                        }
+                        continue;
+                    }
+                    const int cL = 2 * c2, cR = cL + 1;
+                    float rL = FLT_MAX, rR = FLT_MAX;
+                    const float lbL = lb_mass(nd_p + (size_t)cL * NB_MASS, rL);
+                    const float lbR = lb_mass(nd_p + (size_t)cR * NB_MASS, rR);
+                    const bool okL = (double)lbL < mn;
+                    const bool okR = (double)lbR < mn;
+                    if (okL && okR) {
+                        if (sp >= STACK) Kokkos::abort("dt_tree: stack overflow");
+                        if (rL <= rR) { stack[sp] = cR; stack_lb[sp] = lbR; sp++; c2 = cL; }
+                        else          { stack[sp] = cL; stack_lb[sp] = lbL; sp++; c2 = cR; }
+                    } else if (okL) {
+                        c2 = cL;
+                    } else if (okR) {
+                        c2 = cR;
+                    } else {
+                        c2 = 0;
+                        while (sp > 0) {
+                            --sp;
+                            if ((double)stack_lb[sp] < mn) { c2 = stack[sp]; break; }
+                        }
+                    }
+                }
+                dt[i] = mn;
+            }, cnt_t1);
+            cnt += cnt_t1;
+        }
+    }
+
     if (npairs) *npairs += cnt;
     if (npairsB) *npairsB += cntB;
 }
@@ -556,20 +1281,24 @@ template <class Exec>
 void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0, int ni, const double* X, const double* Y,
                      const double* Z, const double* CVX, const double* CVY, const double* CVZ, const double* M,
                      const int* sid, const double* dmin, double pivot, int* ei, int* ej, int* cnt_out, int max_edges,
-                     const DtParams& prm) {
+                     const DtParams& prm, TidalTrees<Exec>* tid_opt = nullptr, ScratchArena* arena = nullptr) {
+    if (ni <= 0) return;
     auto tn = T.node; auto tpx = T.px, tpy = T.py, tpz = T.pz, tvx = T.vx, tvy = T.vy, tvz = T.vz, tm = T.m;
-    auto tidx = T.idx;
-    auto tk = T.k, tkf = T.kf, vk = V.k, vkf = V.kf;
+    auto tidx = T.idx, tsid_v = T.sid;
     const double* K = prm.k;
     const double* KF = prm.kf;
     auto vn = V.node; auto vpx = V.px, vpy = V.py, vpz = V.pz, vvx = V.vx, vvy = V.vy, vvz = V.vz, vm = V.m;
-    auto vidx = V.idx;
+    auto vidx = V.idx, vsid_v = V.sid;
     const int TP = T.P, VP = V.P, Tn = T.n, Vn = V.n;
     const bool same = i0 == T.j0 && ni == T.n;
+    const bool use_tsid = T.has_sid && sid != nullptr;
+    const bool use_vsid = V.has_sid && sid != nullptr;
     const double G = prm.G, soft2 = prm.soft2, eff = prm.eta_ff, efb = prm.eta_fb, vcf = prm.vc_fac;
     const double vmx = T.vmean[0], vmy = T.vmean[1], vmz = T.vmean[2], vsig = T.vsig;
     using TreeSched = std::conditional_t<std::is_same_v<Exec, Kokkos::DefaultHostExecutionSpace>,
                                          Kokkos::Schedule<Kokkos::Dynamic>, Kokkos::Schedule<Kokkos::Static>>;
+
+    // Phase 1: Pure pair_dt edge search over T.pos & T.vel (unpoisoned by tidal k_min!)
     Kokkos::parallel_for("dtt_fast_edges", Kokkos::RangePolicy<Exec, TreeSched>(0, ni),
         KOKKOS_LAMBDA(int ii) {
         const int i = same ? tidx(ii) : i0 + ii;
@@ -580,23 +1309,23 @@ void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0,
         const double thr = Kokkos::fmax(pivot, dmi < 1e29 ? dmi * (1.0 + 1e-12) : 0.0);
         if (thr <= 0.0) return;
 
-        auto eval_leaf = [&](const double* qx, const double* qy, const double* qz, const double* qu, const double* qv,
-                             const double* qw, const double* qm, const double* qk, const double* qkf, const int* qi,
-                             int k0, int k1) {
+        auto eval_leaf = [&](const double* __restrict__ qx, const double* __restrict__ qy, const double* __restrict__ qz,
+                             const double* __restrict__ qu, const double* __restrict__ qv, const double* __restrict__ qw,
+                             const double* __restrict__ qm, const int* __restrict__ qi, const int* __restrict__ qsid,
+                             bool has_qsid, int k0, int k1) {
             for (int k = k0; k < k1; k++) {
                 const int j = qi[k];
                 if (j == i) continue;
-                const int sj = sid ? sid[j] : -1;
+                const int sj = sid ? (has_qsid ? qsid[k] : sid[j]) : -1;
                 if (si >= 0 && sj == si) continue;   // subsystem internal edges are added deterministically in O(N)
-                double dx = qx[k] - xi, dy = qy[k] - yi, dz = qz[k] - zi;
-                double r2s = dx * dx + dy * dy + dz * dz + soft2;
-                double ir = fast_rsqrt(r2s);
+                const double dx = qx[k] - xi, dy = qy[k] - yi, dz = qz[k] - zi;
+                const double r2s = dx * dx + dy * dy + dz * dz + soft2;
+                const double ir = fast_rsqrt(r2s);
                 double t = pair_dt(r2s, ir, dx, dy, dz, qu[k] - ui, qv[k] - vi, qw[k] - wi, G, mi + qm[k], eff, efb);
-                if (K) t = Kokkos::fmin(t, tidal_sampling_dt(ki, qk[k], mi, qm[k], r2s, fi, qkf[k]));
+                if (K) t = Kokkos::fmin(t, tidal_sampling_dt(ki, K[j], mi, qm[k], r2s, fi, KF[j]));
                 const double dmj = dmin[j];
                 const bool is_edge = (t < pivot) || (t <= dmi) || (t <= dmj);
                 if (!is_edge) continue;
-                // Canonical deduplication when symmetrically triggered: emit if i < j, or if j's own threshold wouldn't visit i
                 if (i < j) {
                     const int slot = Kokkos::atomic_fetch_add(cnt_out, 1);
                     if (slot < max_edges) { ei[slot] = i; ej[slot] = j; }
@@ -615,7 +1344,6 @@ void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0,
         const float pv_lo[3] = {d2f_dn(ui), d2f_dn(vi), d2f_dn(wi)};
         const float pv_hi[3] = {d2f_up(ui), d2f_up(vi), d2f_up(wi)};
         const float mi_dn = d2f_dn(mi), mi_up = d2f_up(mi);
-        const float ki_dn = d2f_dn(ki), fi_dn = d2f_dn(fi);
         const float Gf = (float)G, soft2_f = d2f_dn(soft2), eff_f = (float)eff, efb_f = (float)efb;
         const float* __restrict__ tn_p = tn.data();
         const float* __restrict__ vn_p = vn.data();
@@ -645,13 +1373,12 @@ void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0,
                 const float vhi_raw = (v2hi > 1e-36f) ? (v2hi * rsqrt_f32_normal(v2hi)) : Kokkos::sqrt(v2hi);
                 const float mlo = mi_dn + nd[13];
                 const float mhi = (mi_up + nd[12]) * (1.0f + 1e-6f);
-                float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, Kokkos::fmin(vhi_raw, VcB_f), Gf, eff_f, efb_f);
-                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound_f32(r2lo, soft2_f, ki_dn, mi_up, fi_dn, nd[14], nd[12]));
+                const float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, Kokkos::fmin(vhi_raw, VcB_f), Gf, eff_f, efb_f);
                 if ((double)lb > thr) continue;
                 if (c2 >= VP) {
                     const int l = c2 - VP;
                     eval_leaf(vpx.data(), vpy.data(), vpz.data(), vvx.data(), vvy.data(), vvz.data(), vm.data(),
-                              vk.data(), vkf.data(), vidx.data(), l * LEAF, Kokkos::min(Vn, (l + 1) * LEAF));
+                              vidx.data(), vsid_v.data(), use_vsid, l * LEAF, Kokkos::min(Vn, (l + 1) * LEAF));
                 } else if (sp + 2 <= STACK) {
                     stack[sp++] = 2 * c2; stack[sp++] = 2 * c2 + 1;
                 } else {
@@ -675,13 +1402,12 @@ void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0,
                 if (vlo > vhi) continue;
                 const float mlo = mi_dn + nd[13];
                 const float mhi = (mi_up + nd[12]) * (1.0f + 1e-6f);
-                float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, vhi, Gf, eff_f, efb_f);
-                if (K) lb = Kokkos::fmin(lb, tidal_lower_bound_f32(r2lo, soft2_f, ki_dn, mi_up, fi_dn, nd[14], nd[12]));
+                const float lb = dt_lower_bound_f32(r2lo, r2hi, soft2_f, mlo, mhi, vlo, vhi, Gf, eff_f, efb_f);
                 if ((double)lb > thr) continue;
                 if (c2 >= TP) {
                     const int l = c2 - TP;
                     eval_leaf(tpx.data(), tpy.data(), tpz.data(), tvx.data(), tvy.data(), tvz.data(), tm.data(),
-                              tk.data(), tkf.data(), tidx.data(), l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF));
+                              tidx.data(), tsid_v.data(), use_tsid, l * LEAF, Kokkos::min(Tn, (l + 1) * LEAF));
                 } else if (sp + 2 <= STACK) {
                     stack[sp++] = 2 * c2; stack[sp++] = 2 * c2 + 1;
                 } else {
@@ -690,6 +1416,165 @@ void fast_pair_edges(const PointTree<Exec>& T, const PointTree<Exec>& V, int i0,
             }
         }
     });
+
+    // Phase 2: Tidal-triggered fast edges via decoupled TidalTrees (ONLY when K != nullptr)
+    if (K) {
+        TidalTrees<Exec> local_tid;
+        TidalTrees<Exec>* TT = tid_opt ? tid_opt : &local_tid;
+        if (!TT->built || TT->j0 != T.j0 || TT->nj != T.n || TT->k_cut_built < 1e29) {
+            TT->build_tid(T.j0, T.n, X, Y, Z, M, sid, K, KF, 1e29, arena);
+        }
+        if (TT->n_tid > 0) {
+            auto tnd = TT->tnode;
+            auto qpx = TT->tpx, qpy = TT->tpy, qpz = TT->tpz, qm = TT->tm, qk = TT->tk, qkf = TT->tkf;
+            auto qidx = TT->tidx, qsid = TT->tsid;
+            const int PT = TT->P_tid, NT = TT->n_tid;
+            Kokkos::parallel_for("dtt_fast_edges_tid", Kokkos::RangePolicy<Exec, TreeSched>(0, ni), KOKKOS_LAMBDA(int ii) {
+                const int i = same ? tidx(ii) : i0 + ii;
+                const double dmi = dmin[i];
+                const double thr = Kokkos::fmax(pivot, dmi < 1e29 ? dmi * (1.0 + 1e-12) : 0.0);
+                const double fi = KF[i];
+                if (thr <= 0.0 || fi > thr) return;
+                const double xi = X[i], yi = Y[i], zi = Z[i], mi = M[i], ki = K[i];
+                const int si = sid ? sid[i] : -1;
+                const float px_lo[3] = {d2f_dn(xi), d2f_dn(yi), d2f_dn(zi)};
+                const float px_hi[3] = {d2f_up(xi), d2f_up(yi), d2f_up(zi)};
+                const float mi_up = d2f_up(mi), fi_dn = d2f_dn(fi), soft2_f = d2f_dn(soft2);
+                const float* __restrict__ nd_p = tnd.data();
+                int stack[STACK];
+                int sp = 0;
+                stack[sp++] = 1;
+                while (sp > 0) {
+                    const int c2 = stack[--sp];
+                    const float* nd = nd_p + (size_t)c2 * NB_TID;
+                    if (nd[6] < 0.0f) continue;
+                    const float ffloor = Kokkos::fmax(fi_dn, nd[7]);
+                    if ((double)ffloor > thr) continue;
+                    const float r2lo = box_dmin2_f32(nd, nd + 3, px_lo, px_hi) * (1.0f - 1e-5f);
+                    const float r2 = r2lo + soft2_f;
+                    float lb = ffloor;
+                    if (r2 > 1e-34f) {
+                        const float r3 = r2 * (r2 * rsqrt_f32_normal(r2));
+                        lb = Kokkos::fmax((1.0f - 1e-4f) * (nd[6] / mi_up) * r3, ffloor);
+                    }
+                    if ((double)lb > thr) continue;
+                    if (c2 >= PT) {
+                        const int l = c2 - PT;
+                        const int k0 = l * LEAF, k1 = Kokkos::min(NT, (l + 1) * LEAF);
+                        for (int k = k0; k < k1; k++) {
+                            const int j = qidx(k);
+                            if (j == i) continue;
+                            const int sj = sid ? qsid(k) : -1;
+                            if (si >= 0 && sj == si) continue;
+                            const double dx = qpx(k) - xi, dy = qpy(k) - yi, dz = qpz(k) - zi;
+                            const double r2s = dx * dx + dy * dy + dz * dz + soft2;
+                            const double tt = tidal_sampling_dt(ki, qk(k), mi, qm(k), r2s, fi, qkf(k));
+                            const double dmj = dmin[j];
+                            if (!(tt < pivot || tt <= dmi || tt <= dmj)) continue;
+                            const double ir = fast_rsqrt(r2s);
+                            const double tp = pair_dt(r2s, ir, dx, dy, dz, CVX[j] - CVX[i], CVY[j] - CVY[i], CVZ[j] - CVZ[i],
+                                                      G, mi + qm(k), eff, efb);
+                            if (tp < pivot || tp <= dmi || tp <= dmj) continue;   // already emitted in Phase 1
+                            if (i < j) {
+                                const int slot = Kokkos::atomic_fetch_add(cnt_out, 1);
+                                if (slot < max_edges) { ei[slot] = i; ej[slot] = j; }
+                            } else {
+                                const double thr_j = Kokkos::fmax(pivot, dmj < 1e29 ? dmj * (1.0 + 1e-12) : 0.0);
+                                if (tt > thr_j) {
+                                    const int slot = Kokkos::atomic_fetch_add(cnt_out, 1);
+                                    if (slot < max_edges) { ei[slot] = j; ej[slot] = i; }
+                                }
+                            }
+                        }
+                    } else if (sp + 2 <= STACK) {
+                        stack[sp++] = 2 * c2; stack[sp++] = 2 * c2 + 1;
+                    } else {
+                        Kokkos::abort("dt_tree: stack overflow");
+                    }
+                }
+            });
+        }
+        // 2B: active tidal sinks (K[i] < 1e29 && KF[i] <= thr) on T_mass
+        arena_or_alloc_1d<Exec>(TT->act_sinks, (size_t)ni, "tid_act", arena);
+        auto acts = TT->act_sinks;
+        int n_act = 0;
+        Kokkos::parallel_scan("dtt_fe_act", Kokkos::RangePolicy<Exec>(0, ni),
+            KOKKOS_LAMBDA(int ii, int& upd, const bool final_pass) {
+                const int i = same ? tidx(ii) : i0 + ii;
+                const double dmi = dmin[i];
+                const double thr = Kokkos::fmax(pivot, dmi < 1e29 ? dmi * (1.0 + 1e-12) : 0.0);
+                const bool need = (thr > 0.0) && (K[i] < 1e29) && (KF[i] <= thr);
+                if (final_pass && need) acts(upd) = i;
+                upd += need ? 1 : 0;
+            }, n_act);
+        if (n_act > 0) {
+            TT->ensure_mass_tree(X, Y, Z, M, sid, arena);
+            auto mnd = TT->mnode;
+            auto qpx = TT->mpx, qpy = TT->mpy, qpz = TT->mpz, qm = TT->mm;
+            auto qidx = TT->midx, qsid = TT->msid;
+            const int PM = TT->P_m, NM = TT->n_m;
+            Kokkos::parallel_for("dtt_fast_edges_mass", Kokkos::RangePolicy<Exec, TreeSched>(0, n_act), KOKKOS_LAMBDA(int a) {
+                const int i = acts(a);
+                const double dmi = dmin[i];
+                const double thr = Kokkos::fmax(pivot, dmi < 1e29 ? dmi * (1.0 + 1e-12) : 0.0);
+                const double xi = X[i], yi = Y[i], zi = Z[i], mi = M[i], ki = K[i], fi = KF[i];
+                const int si = sid ? sid[i] : -1;
+                const float px_lo[3] = {d2f_dn(xi), d2f_dn(yi), d2f_dn(zi)};
+                const float px_hi[3] = {d2f_up(xi), d2f_up(yi), d2f_up(zi)};
+                const float ki_dn = d2f_dn(ki), fi_dn = d2f_dn(fi), soft2_f = d2f_dn(soft2);
+                const float* __restrict__ nd_p = mnd.data();
+                int stack[STACK];
+                int sp = 0;
+                stack[sp++] = 1;
+                while (sp > 0) {
+                    const int c2 = stack[--sp];
+                    const float* nd = nd_p + (size_t)c2 * NB_MASS;
+                    if (nd[6] <= 0.0f) continue;
+                    const float r2lo = box_dmin2_f32(nd, nd + 3, px_lo, px_hi) * (1.0f - 1e-5f);
+                    const float r2 = r2lo + soft2_f;
+                    float lb = fi_dn;
+                    if (r2 > 1e-34f) {
+                        const float r3 = r2 * (r2 * rsqrt_f32_normal(r2));
+                        lb = Kokkos::fmax((1.0f - 1e-4f) * (ki_dn / nd[6]) * r3, fi_dn);
+                    }
+                    if ((double)lb > thr) continue;
+                    if (c2 >= PM) {
+                        const int l = c2 - PM;
+                        const int k0 = l * LEAF, k1 = Kokkos::min(NM, (l + 1) * LEAF);
+                        for (int k = k0; k < k1; k++) {
+                            const int j = qidx(k);
+                            if (j == i) continue;
+                            const int sj = sid ? qsid(k) : -1;
+                            if (si >= 0 && sj == si) continue;
+                            const double dx = qpx(k) - xi, dy = qpy(k) - yi, dz = qpz(k) - zi;
+                            const double r2s = dx * dx + dy * dy + dz * dz + soft2;
+                            const double tt = tidal_sampling_dt(ki, K[j], mi, qm(k), r2s, fi, KF[j]);
+                            const double dmj = dmin[j];
+                            if (!(tt < pivot || tt <= dmi || tt <= dmj)) continue;
+                            const double ir = fast_rsqrt(r2s);
+                            const double tp = pair_dt(r2s, ir, dx, dy, dz, CVX[j] - CVX[i], CVY[j] - CVY[i], CVZ[j] - CVZ[i],
+                                                      G, mi + qm(k), eff, efb);
+                            if (tp < pivot || tp <= dmi || tp <= dmj) continue;   // already emitted in Phase 1
+                            if (i < j) {
+                                const int slot = Kokkos::atomic_fetch_add(cnt_out, 1);
+                                if (slot < max_edges) { ei[slot] = i; ej[slot] = j; }
+                            } else {
+                                const double thr_j = Kokkos::fmax(pivot, dmj < 1e29 ? dmj * (1.0 + 1e-12) : 0.0);
+                                if (tt > thr_j) {
+                                    const int slot = Kokkos::atomic_fetch_add(cnt_out, 1);
+                                    if (slot < max_edges) { ei[slot] = j; ej[slot] = i; }
+                                }
+                            }
+                        }
+                    } else if (sp + 2 <= STACK) {
+                        stack[sp++] = 2 * c2; stack[sp++] = 2 * c2 + 1;
+                    } else {
+                        Kokkos::abort("dt_tree: stack overflow");
+                    }
+                }
+            });
+        }
+    }
 }
 
 // Neighbour pairs (i < j, array indices) with r2 < r_ngb_max^2 and the criteria of NgbK (ngb_pair_test), appended
@@ -734,29 +1619,35 @@ struct HashCellList {
     uint32_t side_max = 1;
     double lo[3] = {0, 0, 0}, w = 1.0, inv_w = 1.0, r_eff_sq = 0.0;
 
+    void release() {
+        s_cid = Kokkos::View<uint64_t*, Mem>();
+        b_cnt = b_ptr = slot_off = idx = Kokkos::View<int*, Mem>();
+        px = py = pz = vx = vy = vz = m = Kokkos::View<double*, Mem>();
+        n = 0;
+    }
+
     void build(int start, int count, double r_max, const double* X, const double* Y, const double* Z,
                const double* VX, const double* VY, const double* VZ, const double* M,
-               double r_ngb = 0.0, double pivot_dt = 0.0, double inv_mref = 0.0, double r_wide = 0.0) {
+               double r_ngb = 0.0, double pivot_dt = 0.0, double inv_mref = 0.0, double r_wide = 0.0,
+               ScratchArena* arena = nullptr) {
         j0 = start; n = count;
         if (n <= 0) return;
         int h_pow = 64;
         while (h_pow < 4 * n && h_pow < (1 << 24)) h_pow <<= 1;
         H = h_pow;
-        if ((int)idx.extent(0) < n) {
-            const int cap = std::max(256, n * 2);
-            s_cid = Kokkos::View<uint64_t*, Mem>("hcl_cid", cap);
-            slot_off = Kokkos::View<int*, Mem>("hcl_soff", cap);
-            idx = Kokkos::View<int*, Mem>("hcl_idx", cap);
-            px = Kokkos::View<double*, Mem>("hcl_px", cap);
-            py = Kokkos::View<double*, Mem>("hcl_py", cap);
-            pz = Kokkos::View<double*, Mem>("hcl_pz", cap);
-            vx = Kokkos::View<double*, Mem>("hcl_vx", cap);
-            vy = Kokkos::View<double*, Mem>("hcl_vy", cap);
-            vz = Kokkos::View<double*, Mem>("hcl_vz", cap);
-            m  = Kokkos::View<double*, Mem>("hcl_m", cap);
-        }
-        if ((int)b_cnt.extent(0) < H) b_cnt = Kokkos::View<int*, Mem>("hcl_bcnt", H);
-        if ((int)b_ptr.extent(0) < H + 1) b_ptr = Kokkos::View<int*, Mem>("hcl_bptr", H + 1);
+        const size_t pad = (size_t)(n / 8);
+        arena_or_alloc_1d<Exec>(s_cid, (size_t)n, "hcl_cid", arena, pad);
+        arena_or_alloc_1d<Exec>(slot_off, (size_t)n, "hcl_soff", arena, pad);
+        arena_or_alloc_1d<Exec>(idx, (size_t)n, "hcl_idx", arena, pad);
+        arena_or_alloc_1d<Exec>(px, (size_t)n, "hcl_px", arena, pad);
+        arena_or_alloc_1d<Exec>(py, (size_t)n, "hcl_py", arena, pad);
+        arena_or_alloc_1d<Exec>(pz, (size_t)n, "hcl_pz", arena, pad);
+        arena_or_alloc_1d<Exec>(vx, (size_t)n, "hcl_vx", arena, pad);
+        arena_or_alloc_1d<Exec>(vy, (size_t)n, "hcl_vy", arena, pad);
+        arena_or_alloc_1d<Exec>(vz, (size_t)n, "hcl_vz", arena, pad);
+        arena_or_alloc_1d<Exec>(m,  (size_t)n, "hcl_m",  arena, pad);
+        arena_or_alloc_1d<Exec>(b_cnt, (size_t)H, "hcl_bcnt", arena);
+        arena_or_alloc_1d<Exec>(b_ptr, (size_t)(H + 1), "hcl_bptr", arena);
 
         double bx0, bx1, bx2, hx0, hx1, hx2, mvx, mvy, mvz, hvx, hvy, hvz, mmax;
         Kokkos::parallel_reduce("hcl_bbox", Kokkos::RangePolicy<Exec>(0, n),

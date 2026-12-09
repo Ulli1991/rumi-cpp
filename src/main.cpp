@@ -1133,6 +1133,7 @@ int main(int argc, char** argv) {
 
         // Convert initial positions to integer representation (before MPI distribution)
         if (!resuming && use_integer_positions && (my_rank == 0 || !use_distributed)) {
+            p.ensure_int_pos();
             auto h_x = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.x);
             auto h_y = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.y);
             auto h_z = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), p.z);

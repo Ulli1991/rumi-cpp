@@ -54,6 +54,7 @@ int apply_run_settings(const Config& cfg, RunSettings& rs) {
     flyby_cm_velocity = cfg.get_bool("FLYBY_CM_VELOCITY");   // FROST-CLUSTERS II sec. 2.1
     g_eattr.on = std::getenv("NBODY_EATTR") != nullptr;   // per-print energy attribution (diagnostics.h)
     use_integer_positions = cfg.get_bool("INTEGER_POSITIONS");
+    g_particles_int_pos = use_integer_positions;
     use_nonblocking_mpi = cfg.get_bool("MPI_NON_BLOCKING");
     mpi_transport = parse_mpi_transport(cfg.get_str("MPI_TRANSPORT"));   // AUDIT G row 4
 

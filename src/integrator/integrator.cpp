@@ -1504,7 +1504,9 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
             return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(start_loc, start_loc + count_loc)));
         };
         auto hx = sub(p_loc.x), hy = sub(p_loc.y), hz = sub(p_loc.z);
-        auto hix = sub(p_loc.ix), hiy = sub(p_loc.iy), hiz = sub(p_loc.iz);
+        const bool has_ip = p_loc.has_int_pos();
+        Kokkos::View<int64_t*, Kokkos::HostSpace> hix, hiy, hiz;
+        if (has_ip) { hix = sub(p_loc.ix); hiy = sub(p_loc.iy); hiz = sub(p_loc.iz); }
         auto hvx = sub(p_loc.vx), hvy = sub(p_loc.vy), hvz = sub(p_loc.vz);
         auto hcvx = sub(p_loc.cvx), hcvy = sub(p_loc.cvy), hcvz = sub(p_loc.cvz);
         auto hax = sub(p_loc.ax), hay = sub(p_loc.ay), haz = sub(p_loc.az);
@@ -1514,7 +1516,8 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
             auto& q = send_pod[i];
             q.owner_rank = my_rank;
             q.x = hx(i); q.y = hy(i); q.z = hz(i);
-            q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
+            if (has_ip) { q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i); }
+            else { q.ix = 0; q.iy = 0; q.iz = 0; }
             q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
             q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
             q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
@@ -1576,7 +1579,9 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
         p_sub.allocate(tot_sub, coll);
         p_sub.N = tot_sub;
         auto hx = Kokkos::create_mirror_view(p_sub.x), hy = Kokkos::create_mirror_view(p_sub.y), hz = Kokkos::create_mirror_view(p_sub.z);
-        auto hix = Kokkos::create_mirror_view(p_sub.ix), hiy = Kokkos::create_mirror_view(p_sub.iy), hiz = Kokkos::create_mirror_view(p_sub.iz);
+        const bool has_ip = p_sub.has_int_pos();
+        decltype(Kokkos::create_mirror_view(p_sub.ix)) hix, hiy, hiz;
+        if (has_ip) { hix = Kokkos::create_mirror_view(p_sub.ix); hiy = Kokkos::create_mirror_view(p_sub.iy); hiz = Kokkos::create_mirror_view(p_sub.iz); }
         auto hvx = Kokkos::create_mirror_view(p_sub.vx), hvy = Kokkos::create_mirror_view(p_sub.vy), hvz = Kokkos::create_mirror_view(p_sub.vz);
         auto hcvx = Kokkos::create_mirror_view(p_sub.cvx), hcvy = Kokkos::create_mirror_view(p_sub.cvy), hcvz = Kokkos::create_mirror_view(p_sub.cvz);
         auto hax = Kokkos::create_mirror_view(p_sub.ax), hay = Kokkos::create_mirror_view(p_sub.ay), haz = Kokkos::create_mirror_view(p_sub.az);
@@ -1585,7 +1590,7 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
         for (int i = 0; i < tot_sub; i++) {
             const auto& q = all_pod[i];
             hx(i) = q.x; hy(i) = q.y; hz(i) = q.z;
-            hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz;
+            if (has_ip) { hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz; }
             hvx(i) = q.vx; hvy(i) = q.vy; hvz(i) = q.vz;
             hcvx(i) = q.cvx; hcvy(i) = q.cvy; hcvz(i) = q.cvz;
             hax(i) = q.ax; hay(i) = q.ay; haz(i) = q.az;
@@ -1593,7 +1598,7 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
             hlev(i) = q.level; horig(i) = q.orig_index;
         }
         Kokkos::deep_copy(p_sub.x, hx); Kokkos::deep_copy(p_sub.y, hy); Kokkos::deep_copy(p_sub.z, hz);
-        Kokkos::deep_copy(p_sub.ix, hix); Kokkos::deep_copy(p_sub.iy, hiy); Kokkos::deep_copy(p_sub.iz, hiz);
+        if (has_ip) { Kokkos::deep_copy(p_sub.ix, hix); Kokkos::deep_copy(p_sub.iy, hiy); Kokkos::deep_copy(p_sub.iz, hiz); }
         Kokkos::deep_copy(p_sub.vx, hvx); Kokkos::deep_copy(p_sub.vy, hvy); Kokkos::deep_copy(p_sub.vz, hvz);
         Kokkos::deep_copy(p_sub.cvx, hcvx); Kokkos::deep_copy(p_sub.cvy, hcvy); Kokkos::deep_copy(p_sub.cvz, hcvz);
         Kokkos::deep_copy(p_sub.ax, hax); Kokkos::deep_copy(p_sub.ay, hay); Kokkos::deep_copy(p_sub.az, haz);
@@ -1690,7 +1695,9 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
             return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(0, n_after)));
         };
         auto hx = sub(p_sub.x), hy = sub(p_sub.y), hz = sub(p_sub.z);
-        auto hix = sub(p_sub.ix), hiy = sub(p_sub.iy), hiz = sub(p_sub.iz);
+        const bool has_ip = p_sub.has_int_pos();
+        Kokkos::View<int64_t*, Kokkos::HostSpace> hix, hiy, hiz;
+        if (has_ip) { hix = sub(p_sub.ix); hiy = sub(p_sub.iy); hiz = sub(p_sub.iz); }
         auto hvx = sub(p_sub.vx), hvy = sub(p_sub.vy), hvz = sub(p_sub.vz);
         auto hcvx = sub(p_sub.cvx), hcvy = sub(p_sub.cvy), hcvz = sub(p_sub.cvz);
         auto hax = sub(p_sub.ax), hay = sub(p_sub.ay), haz = sub(p_sub.az);
@@ -1715,7 +1722,7 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
             if (dst_r != my_rank) continue;
             DomSubPod q{};
             q.x = hx(i); q.y = hy(i); q.z = hz(i);
-            q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
+            if (has_ip) { q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i); }
             q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
             q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
             q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
@@ -1832,7 +1839,9 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
                     return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Kokkos::subview(v, Kokkos::make_pair(0, n_after)));
                 };
                 auto hx = sub(p_sub.x), hy = sub(p_sub.y), hz = sub(p_sub.z);
-                auto hix = sub(p_sub.ix), hiy = sub(p_sub.iy), hiz = sub(p_sub.iz);
+                const bool has_ip = p_sub.has_int_pos();
+                Kokkos::View<int64_t*, Kokkos::HostSpace> hix, hiy, hiz;
+                if (has_ip) { hix = sub(p_sub.ix); hiy = sub(p_sub.iy); hiz = sub(p_sub.iz); }
                 auto hvx = sub(p_sub.vx), hvy = sub(p_sub.vy), hvz = sub(p_sub.vz);
                 auto hcvx = sub(p_sub.cvx), hcvy = sub(p_sub.cvy), hcvz = sub(p_sub.cvz);
                 auto hax = sub(p_sub.ax), hay = sub(p_sub.ay), haz = sub(p_sub.az);
@@ -1853,7 +1862,7 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
                 for (int i = 0; i < n_after; i++) {
                     DomSubPod q{};
                     q.x = hx(i); q.y = hy(i); q.z = hz(i);
-                    q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i);
+                    if (has_ip) { q.ix = hix(i); q.iy = hiy(i); q.iz = hiz(i); }
                     q.vx = hvx(i); q.vy = hvy(i); q.vz = hvz(i);
                     q.cvx = hcvx(i); q.cvy = hcvy(i); q.cvz = hcvz(i);
                     q.ax = hax(i); q.ay = hay(i); q.az = haz(i);
@@ -1917,7 +1926,7 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
                                   Kokkos::subview(src, Kokkos::make_pair(0, start_loc)));
             };
             cp(grown.x, p_loc.x); cp(grown.y, p_loc.y); cp(grown.z, p_loc.z);
-            cp(grown.ix, p_loc.ix); cp(grown.iy, p_loc.iy); cp(grown.iz, p_loc.iz);
+            if (p_loc.has_int_pos()) { grown.ensure_int_pos(); cp(grown.ix, p_loc.ix); cp(grown.iy, p_loc.iy); cp(grown.iz, p_loc.iz); }
             cp(grown.vx, p_loc.vx); cp(grown.vy, p_loc.vy); cp(grown.vz, p_loc.vz);
             cp(grown.cvx, p_loc.cvx); cp(grown.cvy, p_loc.cvy); cp(grown.cvz, p_loc.cvz);
             cp(grown.ax, p_loc.ax); cp(grown.ay, p_loc.ay); cp(grown.az, p_loc.az);
@@ -1943,7 +1952,9 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
         auto rng = Kokkos::make_pair(start_loc, start_loc + new_count_loc);
         auto sub = [&](auto v) { return Kokkos::subview(v, rng); };
         auto hx = Kokkos::create_mirror_view(sub(p_loc.x)), hy = Kokkos::create_mirror_view(sub(p_loc.y)), hz = Kokkos::create_mirror_view(sub(p_loc.z));
-        auto hix = Kokkos::create_mirror_view(sub(p_loc.ix)), hiy = Kokkos::create_mirror_view(sub(p_loc.iy)), hiz = Kokkos::create_mirror_view(sub(p_loc.iz));
+        const bool has_ip = p_loc.has_int_pos();
+        decltype(Kokkos::create_mirror_view(sub(p_loc.ix))) hix, hiy, hiz;
+        if (has_ip) { hix = Kokkos::create_mirror_view(sub(p_loc.ix)); hiy = Kokkos::create_mirror_view(sub(p_loc.iy)); hiz = Kokkos::create_mirror_view(sub(p_loc.iz)); }
         auto hvx = Kokkos::create_mirror_view(sub(p_loc.vx)), hvy = Kokkos::create_mirror_view(sub(p_loc.vy)), hvz = Kokkos::create_mirror_view(sub(p_loc.vz));
         auto hcvx = Kokkos::create_mirror_view(sub(p_loc.cvx)), hcvy = Kokkos::create_mirror_view(sub(p_loc.cvy)), hcvz = Kokkos::create_mirror_view(sub(p_loc.cvz));
         auto hax = Kokkos::create_mirror_view(sub(p_loc.ax)), hay = Kokkos::create_mirror_view(sub(p_loc.ay)), haz = Kokkos::create_mirror_view(sub(p_loc.az));
@@ -1952,7 +1963,7 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
         for (int i = 0; i < new_count_loc; i++) {
             const auto& q = my_ret[i];
             hx(i) = q.x; hy(i) = q.y; hz(i) = q.z;
-            hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz;
+            if (has_ip) { hix(i) = q.ix; hiy(i) = q.iy; hiz(i) = q.iz; }
             hvx(i) = q.vx; hvy(i) = q.vy; hvz(i) = q.vz;
             hcvx(i) = q.cvx; hcvy(i) = q.cvy; hcvz(i) = q.cvz;
             hax(i) = q.ax; hay(i) = q.ay; haz(i) = q.az;
@@ -1960,7 +1971,7 @@ int run_small_active_subset_exact(DomainParticles& dom, int start_loc, int& coun
             hlev(i) = q.level; horig(i) = q.orig_index;
         }
         Kokkos::deep_copy(sub(p_loc.x), hx); Kokkos::deep_copy(sub(p_loc.y), hy); Kokkos::deep_copy(sub(p_loc.z), hz);
-        Kokkos::deep_copy(sub(p_loc.ix), hix); Kokkos::deep_copy(sub(p_loc.iy), hiy); Kokkos::deep_copy(sub(p_loc.iz), hiz);
+        if (has_ip) { Kokkos::deep_copy(sub(p_loc.ix), hix); Kokkos::deep_copy(sub(p_loc.iy), hiy); Kokkos::deep_copy(sub(p_loc.iz), hiz); }
         Kokkos::deep_copy(sub(p_loc.vx), hvx); Kokkos::deep_copy(sub(p_loc.vy), hvy); Kokkos::deep_copy(sub(p_loc.vz), hvz);
         Kokkos::deep_copy(sub(p_loc.cvx), hcvx); Kokkos::deep_copy(sub(p_loc.cvy), hcvy); Kokkos::deep_copy(sub(p_loc.cvz), hcvz);
         Kokkos::deep_copy(sub(p_loc.ax), hax); Kokkos::deep_copy(sub(p_loc.ay), hay); Kokkos::deep_copy(sub(p_loc.az), haz);

@@ -73,12 +73,10 @@ void get_view(hid_t g, const char* name, const V& v, int n) {
 template <class F>
 void visit_particle_views(Particles& p, F&& f) {
     f("x", p.x); f("y", p.y); f("z", p.z);
-    f("ix", p.ix); f("iy", p.iy); f("iz", p.iz);
     f("vx", p.vx); f("vy", p.vy); f("vz", p.vz);
     f("cvx", p.cvx); f("cvy", p.cvy); f("cvz", p.cvz);     // Kahan compensation of the kicks
     f("ax", p.ax); f("ay", p.ay); f("az", p.az);
     f("mass", p.mass); f("dt_adapt", p.dt_adapt); f("level", p.level); f("orig_index", p.orig_index);
-    f("pos_packed", p.pos_packed); f("vel_packed", p.vel_packed);
     if (p.collisional) {
         f("particle_id", p.particle_id); f("subsystem_id", p.subsystem_id); f("stellar_type", p.stellar_type);
         f("m_zams", p.m_zams); f("stellar_age", p.stellar_age); f("stellar_radius", p.stellar_radius);
@@ -96,6 +94,11 @@ void write_particles(hid_t file, const Particles& p_const) {
     h5::attr(g, "collisional", (int)p.collisional);
     h5::attr(g, "n_levels", p.n_levels);
     visit_particle_views(p, [&](const char* name, const auto& v) { put_view(g, name, v, p.N); });
+    if (p.has_int_pos()) {
+        put_view(g, "ix", p.ix, p.N);
+        put_view(g, "iy", p.iy, p.N);
+        put_view(g, "iz", p.iz, p.N);
+    }
     h5::write(g, "level_start", p.level_start);
     h5::write(g, "level_count", p.level_count);
 }
@@ -111,6 +114,12 @@ void read_particles(hid_t file, Particles& p, bool alloc) {
     }
     p.N = N;
     visit_particle_views(p, [&](const char* name, const auto& v) { get_view(g, name, v, N); });
+    if (h5::exists(g, "ix")) {
+        p.ensure_int_pos();
+        get_view(g, "ix", p.ix, N);
+        get_view(g, "iy", p.iy, N);
+        get_view(g, "iz", p.iz, N);
+    }
     p.n_levels = (int)h5::get_int(g, "n_levels");
     h5::read(g, "level_start", p.level_start);
     h5::read(g, "level_count", p.level_count);

@@ -4,6 +4,7 @@
 #include "fmm_let.h"
 #include "fmm_harmonics.h"
 #include "fmm_p2p.h"
+#include "scratch_arena.h"
 #include <Kokkos_Sort.hpp>
 #include <algorithm>
 #include <chrono>
@@ -20,9 +21,10 @@ double let_now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-template <class V>
-void let_ensure(V& v, size_t n, const char* name) {
-    if (v.extent(0) < n) v = V(name, std::max<size_t>(1, n));
+template <class T>
+void let_ensure(Kokkos::View<T*>& v, size_t n, const char*) {
+    const size_t sz = std::max<size_t>(1, n);
+    if (v.extent(0) < sz) v = ScratchArena::global().view_1d<T>(sz);
 }
 
 struct LetParticlePkt {
@@ -63,6 +65,17 @@ struct LetWorkspace {
     Kokkos::View<int*> child_off;
     Kokkos::View<double**, Kokkos::LayoutRight> M, M1, L;
     Kokkos::View<int*> far_cnt, near_cnt, far_ptr, far_idx, near_ptr, near_idx;
+
+    void release_scratch() {
+        keys = Kokkos::View<uint64_t*>();
+        perm = inv_perm = sorig = leaf_of = ssid = scid = sgrp = Kokkos::View<int*>();
+        sx = sy = sz = sm = ax = ay = az = sphi = sax = say = saz = sw = gx = gy = gz = Kokkos::View<double*>();
+        cbeg = cend = cparent = cfirst = cnchild = cmin_cid = cmax_cid = leaves = child_off = Kokkos::View<int*>();
+        gbox = cz = Kokkos::View<double*[4], Kokkos::LayoutRight>();
+        oct_end = Kokkos::View<int*[8]>();
+        M = M1 = L = Kokkos::View<double**, Kokkos::LayoutRight>();
+        far_cnt = near_cnt = far_ptr = far_idx = near_ptr = near_idx = Kokkos::View<int*>();
+    }
 };
 
 LetWorkspace* g_let = nullptr;
@@ -269,6 +282,9 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
 
     FmmLetStats lst{};
     const double t_start = let_now();
+    ScratchArena::ScopedGuard arena_guard(ScratchArena::global(), "fmm_let");
+    struct LetScratchReset { LetWorkspace& w; ~LetScratchReset() { w.release_scratch(); } } scratch_reset{W};
+    W.release_scratch();
 
     // =========================================================================
     // PHASE 1: Global root box + rank-local octree & upward Pass-1 multipoles
@@ -356,7 +372,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
         let_ensure(W.cbeg, init_cap, "let_cbeg"); let_ensure(W.cend, init_cap, "let_cend");
         let_ensure(W.cparent, init_cap, "let_cpar"); let_ensure(W.cfirst, init_cap, "let_cfirst");
         let_ensure(W.cnchild, init_cap, "let_cnch");
-        if (W.gbox.extent(0) < init_cap) W.gbox = Kokkos::View<double*[4], Kokkos::LayoutRight>("let_gbox", init_cap);
+        if (W.gbox.extent(0) < init_cap) W.gbox = ScratchArena::global().view_2d_fixed<double, 4>(init_cap);
         {
             auto d_cbeg = W.cbeg, d_cend = W.cend, d_cpar = W.cparent, d_cfirst = W.cfirst, d_cnch = W.cnchild;
             auto d_gbox = W.gbox;
@@ -372,7 +388,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
         auto keys = W.keys;
         for (int lev = 0; lev < MORTON_BITS && c1 > c0; lev++) {
             const int n_cur = c1 - c0;
-            if (W.oct_end.extent(0) < (size_t)n_cur) W.oct_end = Kokkos::View<int*[8]>("let_oct_end", n_cur);
+            if (W.oct_end.extent(0) < (size_t)n_cur) W.oct_end = ScratchArena::global().view_2d_fixed_default<int, 8>(n_cur);
             let_ensure(W.child_off, (size_t)(n_cur + 1), "let_child_off");
             auto d_cbeg = W.cbeg, d_cend = W.cend, d_cfirst = W.cfirst, d_cnch = W.cnchild;
             auto d_oct = W.oct_end;
@@ -409,9 +425,16 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
             const int c2 = c1 + n_next;
             if (W.cbeg.extent(0) < (size_t)c2) {
                 const size_t grow = std::max<size_t>((size_t)c2 * 2, 256);
-                Kokkos::resize(W.cbeg, grow); Kokkos::resize(W.cend, grow);
-                Kokkos::resize(W.cparent, grow); Kokkos::resize(W.cfirst, grow);
-                Kokkos::resize(W.cnchild, grow); Kokkos::resize(W.gbox, grow);
+                auto grow1 = [&](Kokkos::View<int*>& v) {
+                    auto nv = ScratchArena::global().view_1d<int>(grow);
+                    Kokkos::deep_copy(Kokkos::subview(nv, Kokkos::make_pair(0, c1)), Kokkos::subview(v, Kokkos::make_pair(0, c1)));
+                    v = nv;
+                };
+                grow1(W.cbeg); grow1(W.cend); grow1(W.cparent); grow1(W.cfirst); grow1(W.cnchild);
+                auto ng = ScratchArena::global().view_2d_fixed<double, 4>(grow);
+                Kokkos::deep_copy(Kokkos::subview(ng, Kokkos::make_pair(0, c1), Kokkos::ALL),
+                                  Kokkos::subview(W.gbox, Kokkos::make_pair(0, c1), Kokkos::ALL));
+                W.gbox = ng;
             }
             auto w_cbeg = W.cbeg, w_cend = W.cend, w_cpar = W.cparent, w_cfirst = W.cfirst, w_cnch = W.cnchild;
             auto w_gbox = W.gbox;
@@ -448,13 +471,13 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
             upd += is_lf;
         }, loc_nl);
 
-        if (W.cz.extent(0) < (size_t)loc_nc) W.cz = Kokkos::View<double*[4], Kokkos::LayoutRight>("let_cz", loc_nc);
+        if (W.cz.extent(0) < (size_t)loc_nc) W.cz = ScratchArena::global().view_2d_fixed<double, 4>(loc_nc);
         if (W.M.extent(0) < (size_t)loc_nc || (int)W.M.extent(1) != NR) {
-            W.M = Kokkos::View<double**, Kokkos::LayoutRight>("let_M", loc_nc, NR);
-            W.L = Kokkos::View<double**, Kokkos::LayoutRight>("let_L", loc_nc, NR);
+            W.M = ScratchArena::global().view_2d<double>(loc_nc, NR);
+            W.L = ScratchArena::global().view_2d<double>(loc_nc, NR);
         }
         if (cross_mode && (W.M1.extent(0) < (size_t)loc_nc || (int)W.M1.extent(1) != NR)) {
-            W.M1 = Kokkos::View<double**, Kokkos::LayoutRight>("let_M1", loc_nc, NR);
+            W.M1 = ScratchArena::global().view_2d<double>(loc_nc, NR);
         }
         using team_policy = Kokkos::TeamPolicy<>;
         using member = team_policy::member_type;
@@ -1190,7 +1213,7 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
         let_ensure(W.scid, tot_np, "let_scid");
         Kokkos::deep_copy(Kokkos::subview(W.scid, Kokkos::make_pair(0, tot_np)), -1);
         if ((int)W.sgrp.extent(0) < tot_np) {
-            Kokkos::View<int*> ngrp("let_sgrp", std::max(1, tot_np));
+            auto ngrp = ScratchArena::global().view_1d<int>(std::max(1, tot_np));
             if (n_owned > 0)
                 Kokkos::deep_copy(Kokkos::subview(ngrp, Kokkos::make_pair(0, n_owned)),
                                   Kokkos::subview(W.sgrp, Kokkos::make_pair(0, n_owned)));
@@ -1201,16 +1224,16 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
 
         if (tot_np > n_owned) {
             if ((int)W.sx.extent(0) < tot_np) {
-                auto grow_preserve = [&](Kokkos::View<double*>& v, const char* nm) {
-                    Kokkos::View<double*> nv(nm, tot_np);
+                auto grow_preserve = [&](Kokkos::View<double*>& v) {
+                    auto nv = ScratchArena::global().view_1d<double>(tot_np);
                     if (n_owned > 0)
                         Kokkos::deep_copy(Kokkos::subview(nv, Kokkos::make_pair(0, n_owned)),
                                           Kokkos::subview(v, Kokkos::make_pair(0, n_owned)));
                     v = nv;
                 };
-                grow_preserve(W.sx, "let_sx"); grow_preserve(W.sy, "let_sy");
-                grow_preserve(W.sz, "let_sz"); grow_preserve(W.sm, "let_sm");
-                Kokkos::View<int*> nsid("let_ssid", tot_np);
+                grow_preserve(W.sx); grow_preserve(W.sy);
+                grow_preserve(W.sz); grow_preserve(W.sm);
+                auto nsid = ScratchArena::global().view_1d<int>(tot_np);
                 if (n_owned > 0)
                     Kokkos::deep_copy(Kokkos::subview(nsid, Kokkos::make_pair(0, n_owned)),
                                       Kokkos::subview(W.ssid, Kokkos::make_pair(0, n_owned)));
@@ -1255,13 +1278,13 @@ void fmm_let_run_core_p(DomainParticles& dom, int i0_loc, int n_loc, int cross_s
         let_ensure(W.cparent, tot_nc, "let_cpar"); let_ensure(W.cfirst, tot_nc, "let_cfirst");
         let_ensure(W.cnchild, tot_nc, "let_cnch");
         let_ensure(W.cmin_cid, tot_nc, "let_cmin"); let_ensure(W.cmax_cid, tot_nc, "let_cmax");
-        if (W.cz.extent(0) < (size_t)tot_nc) W.cz = Kokkos::View<double*[4], Kokkos::LayoutRight>("let_cz", tot_nc);
+        if (W.cz.extent(0) < (size_t)tot_nc) W.cz = ScratchArena::global().view_2d_fixed<double, 4>(tot_nc);
         if (W.M.extent(0) < (size_t)tot_nc || (int)W.M.extent(1) != NR) {
-            W.M = Kokkos::View<double**, Kokkos::LayoutRight>("let_M", tot_nc, NR);
-            W.L = Kokkos::View<double**, Kokkos::LayoutRight>("let_L", tot_nc, NR);
+            W.M = ScratchArena::global().view_2d<double>(tot_nc, NR);
+            W.L = ScratchArena::global().view_2d<double>(tot_nc, NR);
         }
         if (cross_mode && (W.M1.extent(0) < (size_t)tot_nc || (int)W.M1.extent(1) != NR)) {
-            W.M1 = Kokkos::View<double**, Kokkos::LayoutRight>("let_M1", tot_nc, NR);
+            W.M1 = ScratchArena::global().view_2d<double>(tot_nc, NR);
         }
 
         auto m_cbeg = Kokkos::create_mirror_view(Kokkos::subview(W.cbeg, Kokkos::make_pair(0, tot_nc)));

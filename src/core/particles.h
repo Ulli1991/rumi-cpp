@@ -5,13 +5,15 @@
 #include <climits>
 #include <vector>
 
+extern bool g_particles_int_pos;
+
 struct Particles {
     int N = 0;
     bool collisional = false;  // whether collisional fields are allocated
 
     // SoA using Kokkos Views (default memory space)
     Kokkos::View<double*> x, y, z;
-    Kokkos::View<int64_t*> ix, iy, iz;   // Integer positions (source of truth when enabled)
+    Kokkos::View<int64_t*> ix, iy, iz;   // Integer positions (lazily allocated only when INTEGER_POSITIONS=true)
     Kokkos::View<double*> vx, vy, vz;
     Kokkos::View<double*> cvx, cvy, cvz;  // Kahan compensation of the kicks (0 is always valid)
     Kokkos::View<double*> ax, ay, az;
@@ -19,13 +21,6 @@ struct Particles {
     Kokkos::View<double*> dt_adapt;
     Kokkos::View<int*> level;
     Kokkos::View<int*> orig_index;
-
-    // Packed views for vectorized memory access: [N][4] LayoutRight
-    // LayoutRight makes pos(i,0..3) contiguous, enabling double4 loads.
-    // pos_packed[i] = {x, y, z, mass}
-    // vel_packed[i] = {vx, vy, vz, 0}
-    Kokkos::View<double*[4], Kokkos::LayoutRight> pos_packed;
-    Kokkos::View<double*[4], Kokkos::LayoutRight> vel_packed;
 
     // Level partitioning (host-side)
     std::vector<int> level_start;
@@ -35,14 +30,11 @@ struct Particles {
     // Cached device View for level timesteps (avoids reallocation every step)
     Kokkos::View<double*> d_level_dts;
 
-    // Scratch buffers (11 doubles + 3 ints for fused partitioning)
+    // Scratch buffers (6 doubles + 3 ints; scratch1..6 also serve as FMM/GradK acceleration snapshots)
     Kokkos::View<double*> scratch1, scratch2, scratch3;
     Kokkos::View<double*> scratch4, scratch5, scratch6;
-    Kokkos::View<double*> scratch7, scratch8, scratch9;
-    Kokkos::View<double*> scratch10, scratch11;
     Kokkos::View<int*> scratch_i;   // used for permutation
     Kokkos::View<int*> scratch_i2, scratch_i3;
-    Kokkos::View<int64_t*> scratch_l1, scratch_l2, scratch_l3;  // int64 scratch for permutation
 
     // =========================================================================
     // Collisional fields (allocated only when collisional=true)
@@ -84,13 +76,14 @@ struct Particles {
         layout_dirty_hi = std::max(layout_dirty_hi, hi);
     }
 
+    bool has_int_pos() const { return ix.extent(0) > 0; }
+    void ensure_int_pos();
+
     void allocate(int n, bool collisional_mode = false);
     void deallocate();
     void partition_by_level();
-    void pack();    // Copy SoA to packed format
-    void unpack();  // Copy packed back to SoA (for velocities after kick)
-    void pack_pos_range(int start, int count);  // Pack x,y,z,mass into pos_packed for [start, start+count)
-    void pack_vel_range(int start, int count);  // Pack vx,vy,vz into vel_packed for [start, start+count)
+    void pack_pos_range(int, int) {}
+    void pack_vel_range(int, int) {}
 
     // Reorder [start, start+count): slot start+ii receives the particle at global index scratch_i(ii).
     // Every per-particle field moves, so identities and stellar properties stay with their particle.

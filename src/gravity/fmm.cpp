@@ -12,6 +12,7 @@
 #include "fmm.h"
 #include "fmm_harmonics.h"
 #include "fmm_p2p.h"
+#include "scratch_arena.h"
 #include <Kokkos_Sort.hpp>
 #include <chrono>
 #include <cstdio>
@@ -27,22 +28,10 @@ struct State {
     Kokkos::View<double*> fact;                     // j!
     Kokkos::View<int*> pair_n, pair_m;              // (n, m >= 1) pairs for z rotations
     Kokkos::View<int*> tri_k, tri_l;                // (k, l >= 0) for the z translation
-    // per call
-    Kokkos::View<uint64_t*> keys;
-    Kokkos::View<int*> perm, leaf_of;
-    Kokkos::View<double*> sx, sy, sz, sm, ax, ay, az;
-    Kokkos::View<int*> sorig;                       // i0 + perm(i), precomputed once for P2P/L2P/grad
-    Kokkos::View<double*> sax, say, saz, sw, gx, gy, gz, sphi, pphi, aphi;
+    // Only allocated when grid_rotations > 0 (0 bytes in default fixed-box mode)
+    Kokkos::View<double*> pphi, aphi;
     Kokkos::View<double*> px, py, pz, pax, pay, paz, pgx, pgy, pgz;
     Kokkos::View<double*> aax, aay, aaz, agx, agy, agz, eax, eay, eaz;
-    Kokkos::View<int*> ssid, scid, sgrp;
-    Kokkos::View<int*> cbeg, cend, cparent, cfirst, cnchild, cmin_cid, cmax_cid;
-    Kokkos::View<double*[4]> gbox;                  // fixed octant box centre (0..2) and half-width (3)
-    Kokkos::View<int*[8]> oct_end;                  // per-level octant split indices
-    Kokkos::View<int*> child_off;                   // per-level child prefix offsets
-    Kokkos::View<double*[4]> cz;                    // centre of mass (or fixed box centre), rmax
-    Kokkos::View<double**, Kokkos::LayoutRight> M, L;
-    Kokkos::View<int*> far_cnt, near_cnt, far_ptr, far_idx, near_ptr, near_idx, leaves;
 };
 State* g_state = nullptr;
 
@@ -129,12 +118,16 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
     const int pg = (prm.p_grad > 0 && prm.p_grad < p) ? prm.p_grad : p;
     FmmStats st;
     double t0 = now();
+    ScratchArena::ScopedGuard arena_guard(ScratchArena::global(), "fmm");
+    ScratchArena& arena = ScratchArena::global();
 
     // ---- Morton keys, sort, sorted copies -------------------------------------------------------------------
-    ensure(S.keys, n, "fmm_keys"); ensure(S.perm, n, "fmm_perm");
-    ensure(S.sx, n, "fmm_sx"); ensure(S.sy, n, "fmm_sy"); ensure(S.sz, n, "fmm_sz"); ensure(S.sm, n, "fmm_sm");
-    ensure(S.ax, n, "fmm_ax"); ensure(S.ay, n, "fmm_ay"); ensure(S.az, n, "fmm_az"); ensure(S.ssid, n, "fmm_ssid");
-    ensure(S.scid, n, "fmm_scid"); ensure(S.sgrp, n, "fmm_sgrp"); ensure(S.leaf_of, n, "fmm_leaf_of"); ensure(S.sorig, n, "fmm_sorig");
+    auto keys = arena.view_1d<uint64_t>(n);
+    auto perm = arena.view_1d<int>(n);
+    auto sx = arena.view_1d<double>(n), sy = arena.view_1d<double>(n), sz = arena.view_1d<double>(n), sm = arena.view_1d<double>(n);
+    auto ax = arena.view_1d<double>(n), ay = arena.view_1d<double>(n), az = arena.view_1d<double>(n);
+    auto ssid = arena.view_1d<int>(n), scid = arena.view_1d<int>(n), sgrp = arena.view_1d<int>(n);
+    auto leaf_of = arena.view_1d<int>(n), sorig = arena.view_1d<int>(n);
     double lo[3], hi[3];
     {
         const double* __restrict__ xp = x.data();
@@ -171,8 +164,6 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         }
     }
     const double scale = (double)(1u << MORTON_BITS) / size, lx = lo[0], ly = lo[1], lz = lo[2];
-    auto keys = S.keys;
-    auto perm = S.perm;
     Kokkos::parallel_for("fmm_keys", n, KOKKOS_LAMBDA(int i) {
         auto q = [&](double v, double l) {
             int64_t k = (int64_t)((v - l) * scale);
@@ -184,8 +175,6 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
     auto keys_n = Kokkos::subview(keys, Kokkos::make_pair(0, n));
     auto perm_n = Kokkos::subview(perm, Kokkos::make_pair(0, n));
     Kokkos::Experimental::sort_by_key(Kokkos::DefaultExecutionSpace(), keys_n, perm_n);
-    auto sx = S.sx, sy = S.sy, sz = S.sz, sm = S.sm;
-    auto ssid = S.ssid, scid = S.scid, sgrp = S.sgrp;
     const bool has_sid = sid.extent(0) > 0;
     const int* cid_ptr = prm.cid;
     const bool has_cid = (cid_ptr != nullptr);
@@ -201,29 +190,33 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
 
     // ---- tree topology on the device from sorted Morton keys (BFS order: levels contiguous, zero host copies) ----
     const size_t init_cap = std::max<size_t>(256, (size_t)(8 * (n / std::max(1, prm.n_leaf)) + 256));
-    ensure(S.cbeg, init_cap, "fmm_cbeg"); ensure(S.cend, init_cap, "fmm_cend");
-    ensure(S.cparent, init_cap, "fmm_cpar"); ensure(S.cfirst, init_cap, "fmm_cfirst");
-    ensure(S.cnchild, init_cap, "fmm_cnch");
-    if (S.gbox.extent(0) < init_cap) S.gbox = Kokkos::View<double*[4]>("fmm_gbox", init_cap);
+    auto cbeg = arena.view_1d<int>(init_cap);
+    auto cend = arena.view_1d<int>(init_cap);
+    auto cpar = arena.view_1d<int>(init_cap);
+    auto cfirst = arena.view_1d<int>(init_cap);
+    auto cnch = arena.view_1d<int>(init_cap);
+    auto gbox = arena.view_2d_fixed_default<double, 4>(init_cap);
     {
-        auto d_cbeg = S.cbeg, d_cend = S.cend, d_cpar = S.cparent, d_cfirst = S.cfirst, d_cnch = S.cnchild;
-        auto d_gbox = S.gbox;
+        auto d_cbeg = cbeg, d_cend = cend, d_cpar = cpar, d_cfirst = cfirst, d_cnch = cnch;
+        auto d_gbox = gbox;
         const double h0 = 0.5 * size;
         Kokkos::parallel_for("fmm_tree_root", 1, KOKKOS_LAMBDA(int) {
             d_cbeg(0) = 0; d_cend(0) = n; d_cpar(0) = -1; d_cfirst(0) = -1; d_cnch(0) = 0;
             d_gbox(0, 0) = lx + h0; d_gbox(0, 1) = ly + h0; d_gbox(0, 2) = lz + h0; d_gbox(0, 3) = h0;
         });
     }
+    Kokkos::View<int*[8]> oct_end;
+    Kokkos::View<int*> child_off;
     std::vector<int> level_start{0, 1};
     int c0 = 0, c1 = 1;
     const int leaf_cap = prm.n_leaf;
     for (int lev = 0; lev < MORTON_BITS && c1 > c0; lev++) {
         const int n_cur = c1 - c0;
-        if (S.oct_end.extent(0) < (size_t)n_cur) S.oct_end = Kokkos::View<int*[8]>("fmm_oct_end", n_cur);
-        ensure(S.child_off, (size_t)(n_cur + 1), "fmm_child_off");
-        auto d_cbeg = S.cbeg, d_cend = S.cend, d_cfirst = S.cfirst, d_cnch = S.cnchild;
-        auto d_oct = S.oct_end;
-        auto d_off = S.child_off;
+        if (oct_end.extent(0) < (size_t)n_cur) oct_end = arena.view_2d_fixed_default<int, 8>(n_cur);
+        if (child_off.extent(0) < (size_t)(n_cur + 1)) child_off = arena.view_1d<int>(n_cur + 1);
+        auto d_cbeg = cbeg, d_cend = cend, d_cfirst = cfirst, d_cnch = cnch;
+        auto d_oct = oct_end;
+        auto d_off = child_off;
         const int shift = 3 * (MORTON_BITS - 1 - lev);
         int n_next = 0;
         Kokkos::parallel_scan("fmm_tree_scan_level", n_cur, KOKKOS_LAMBDA(int i, int& upd, const bool final_pass) {
@@ -254,14 +247,21 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         }, n_next);
         if (n_next == 0) break;
         const int c2 = c1 + n_next;
-        if (S.cbeg.extent(0) < (size_t)c2) {
+        if (cbeg.extent(0) < (size_t)c2) {
             const size_t grow = std::max<size_t>((size_t)c2 * 2, 256);
-            Kokkos::resize(S.cbeg, grow); Kokkos::resize(S.cend, grow);
-            Kokkos::resize(S.cparent, grow); Kokkos::resize(S.cfirst, grow);
-            Kokkos::resize(S.cnchild, grow); Kokkos::resize(S.gbox, grow);
+            auto grow1 = [&](Kokkos::View<int*>& v) {
+                auto nv = arena.view_1d<int>(grow);
+                Kokkos::deep_copy(Kokkos::subview(nv, Kokkos::make_pair(0, c1)), Kokkos::subview(v, Kokkos::make_pair(0, c1)));
+                v = nv;
+            };
+            grow1(cbeg); grow1(cend); grow1(cpar); grow1(cfirst); grow1(cnch);
+            auto ngbox = arena.view_2d_fixed_default<double, 4>(grow);
+            Kokkos::deep_copy(Kokkos::subview(ngbox, Kokkos::make_pair(0, c1), Kokkos::ALL),
+                              Kokkos::subview(gbox, Kokkos::make_pair(0, c1), Kokkos::ALL));
+            gbox = ngbox;
         }
-        auto w_cbeg = S.cbeg, w_cend = S.cend, w_cpar = S.cparent, w_cfirst = S.cfirst, w_cnch = S.cnchild;
-        auto w_gbox = S.gbox;
+        auto w_cbeg = cbeg, w_cend = cend, w_cpar = cpar, w_cfirst = cfirst, w_cnch = cnch;
+        auto w_gbox = gbox;
         Kokkos::parallel_for("fmm_tree_emit_level", n_cur, KOKKOS_LAMBDA(int i) {
             const int c = c0 + i;
             const int cnt = w_cnch(c);
@@ -288,10 +288,10 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         level_start.push_back(c1);
     }
     const int nc = c1;
-    ensure(S.leaves, std::max(1, nc), "fmm_leaves");
+    auto leaves = arena.view_1d<int>(std::max(1, nc));
     int nl = 0;
     {
-        auto d_cnch = S.cnchild, d_leaves = S.leaves;
+        auto d_cnch = cnch, d_leaves = leaves;
         Kokkos::parallel_scan("fmm_collect_leaves", nc, KOKKOS_LAMBDA(int c, int& upd, const bool final_pass) {
             const int is_lf = (d_cnch(c) == 0) ? 1 : 0;
             if (final_pass && is_lf) d_leaves(upd) = c;
@@ -299,19 +299,11 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         }, nl);
     }
     st.n_cells = nc; st.n_leaves = nl;
-    if (S.cz.extent(0) < (size_t)nc) S.cz = Kokkos::View<double*[4]>("fmm_cz", nc);
-    ensure(S.cmin_cid, (size_t)nc, "fmm_cmin_cid");
-    ensure(S.cmax_cid, (size_t)nc, "fmm_cmax_cid");
-    if (S.M.extent(0) < (size_t)nc || (int)S.M.extent(1) != NR) {
-        S.M = Kokkos::View<double**, Kokkos::LayoutRight>("fmm_M", nc, NR);
-        S.L = Kokkos::View<double**, Kokkos::LayoutRight>("fmm_L", nc, NR);
-    }
-    auto cbeg = S.cbeg, cend = S.cend, cpar = S.cparent, cfirst = S.cfirst, cnch = S.cnchild, leaves = S.leaves;
-    auto cmin_cid = S.cmin_cid, cmax_cid = S.cmax_cid;
-    auto gbox = S.gbox;
-    auto cz = S.cz;
-    auto M = S.M, L = S.L;
-    auto leaf_of = S.leaf_of;
+    auto cz = arena.view_2d_fixed_default<double, 4>(nc);
+    auto cmin_cid = arena.view_1d<int>(nc);
+    auto cmax_cid = arena.view_1d<int>(nc);
+    auto M = arena.view_2d<double>(nc, NR);
+    auto L = arena.view_2d<double>(nc, NR);
 
     // ---- geometry: fixed octree box centre (or centre of mass), rmax, and cid interval per cell -----------------
     using team_policy = Kokkos::TeamPolicy<>;
@@ -467,12 +459,10 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
     const double h_soft = prm.kernel == 2 ? 2.8 * prm.eps : 0.0;
     const double min_sep = std::max(h_soft, prm.min_far_sep);
     const double theta_mac = prm.theta;
-    ensure(S.far_cnt, (size_t)nc, "fmm_fc");
-    ensure(S.near_cnt, (size_t)nc, "fmm_ncnt");
-    ensure(S.far_ptr, (size_t)(nc + 1), "fmm_fp");
-    ensure(S.near_ptr, (size_t)(nc + 1), "fmm_np");
-    auto far_cnt = S.far_cnt, near_cnt = S.near_cnt;
-    auto far_ptr = S.far_ptr, near_ptr = S.near_ptr;
+    auto far_cnt = arena.view_1d<int>(nc);
+    auto near_cnt = arena.view_1d<int>(nc);
+    auto far_ptr = arena.view_1d<int>(nc + 1);
+    auto near_ptr = arena.view_1d<int>(nc + 1);
     Kokkos::parallel_for("fmm_dual_lists_count", nc, KOKKOS_LAMBDA(int a) {
         constexpr int ST_CAP = 128;
         int stk_m[ST_CAP], stk_o[ST_CAP];
@@ -553,9 +543,8 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         upd.n_near += nn_near;
     }, tot_lists);
 
-    ensure(S.far_idx, std::max<size_t>(1, (size_t)tot_lists.n_far), "fmm_fi");
-    ensure(S.near_idx, std::max<size_t>(1, (size_t)tot_lists.n_near), "fmm_ni");
-    auto far_idx = S.far_idx, near_idx = S.near_idx;
+    auto far_idx = arena.view_1d<int>(std::max<size_t>(1, (size_t)tot_lists.n_far));
+    auto near_idx = arena.view_1d<int>(std::max<size_t>(1, (size_t)tot_lists.n_near));
 
     DualStats ds{};
     Kokkos::parallel_reduce("fmm_dual_lists_fill", nc, KOKKOS_LAMBDA(int a, DualStats& acc) {
@@ -938,9 +927,10 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
     }
 
     // ---- P2P: unified leaf-centric near-field dispatch (fmm_p2p.h) -----------------------------------------------
-    if (want_pot) ensure(S.sphi, n, "fmm_sphi");
-    auto ax = S.ax, ay = S.ay, az = S.az, sphi = S.sphi;
-    auto sorig = S.sorig;
+    Kokkos::View<double*> sphi;
+    if (want_pot) sphi = arena.view_1d<double>(n);
+    Kokkos::View<double*> gx, gy, gz;
+    if (want_grad) { gx = arena.view_1d<double>(n); gy = arena.view_1d<double>(n); gz = arena.view_1d<double>(n); }
     Kokkos::parallel_for("fmm_sorig", n, KOKKOS_LAMBDA(int i) { sorig(i) = i0 + perm(i); });
     const bool need_all_p2p_mixed = want_grad && pg < p && pg >= 1 && !(ext_ax.extent(0) > 0) && !prm.accumulate_ax;
     if (s_n > 0 || need_all_p2p_mixed) {
@@ -994,8 +984,7 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
             });
         }
     } else {
-        if (want_grad) { ensure(S.gx, n, "fmm_gx"); ensure(S.gy, n, "fmm_gy"); ensure(S.gz, n, "fmm_gz"); }
-        auto gx_pre = S.gx, gy_pre = S.gy, gz_pre = S.gz;
+        auto gx_pre = gx, gy_pre = gy, gz_pre = gz;
         const bool use_ext_pre = ext_ax.extent(0) > 0;
         const double G = prm.G;
         for (int src_grp = 0; src_grp < 2; src_grp++) {
@@ -1052,9 +1041,8 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
     if (want_grad) {
         const int p = pg;
         const int nr_pg = (pg + 1) * (pg + 1);
-        ensure(S.sax, n, "fmm_sax"); ensure(S.say, n, "fmm_say"); ensure(S.saz, n, "fmm_saz");
-        ensure(S.sw, n, "fmm_sw"); ensure(S.gx, n, "fmm_gx"); ensure(S.gy, n, "fmm_gy"); ensure(S.gz, n, "fmm_gz");
-        auto sax = S.sax, say = S.say, saz = S.saz, sw = S.sw, gx = S.gx, gy = S.gy, gz = S.gz;
+        auto sax = arena.view_1d<double>(n), say = arena.view_1d<double>(n), saz = arena.view_1d<double>(n);
+        auto sw = arena.view_1d<double>(n);
         const double G = prm.G, h = h_soft;
         const int ktype = prm.kernel;
         const bool use_ext_a = ext_ax.extent(0) > 0;

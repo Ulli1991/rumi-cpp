@@ -265,9 +265,13 @@ void DistributedParticles::distribute_initial(Particles& global_particles) {
             auto h_dt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.dt_adapt);
             auto h_level = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.level);
             auto h_orig = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.orig_index);
-            auto h_ix = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.ix);
-            auto h_iy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.iy);
-            auto h_iz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.iz);
+            const bool has_ip = src.has_int_pos();
+            Kokkos::View<int64_t*, Kokkos::HostSpace> h_ix, h_iy, h_iz;
+            if (has_ip) {
+                h_ix = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.ix);
+                h_iy = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.iy);
+                h_iz = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), src.iz);
+            }
             for (int i = 0; i < N_total; i++) {
                 double* dp = &dbl_buf[i * N_DBL_FIELDS];
                 dp[0]=h_x(i); dp[1]=h_y(i); dp[2]=h_z(i);
@@ -276,16 +280,21 @@ void DistributedParticles::distribute_initial(Particles& global_particles) {
                 dp[9]=h_mass(i); dp[10]=h_dt(i);
                 int_buf[i*N_INT_FIELDS+0] = h_level(i);
                 int_buf[i*N_INT_FIELDS+1] = h_orig(i);
-                i64_buf[i*N_I64_FIELDS+0] = h_ix(i);
-                i64_buf[i*N_I64_FIELDS+1] = h_iy(i);
-                i64_buf[i*N_I64_FIELDS+2] = h_iz(i);
+                i64_buf[i*N_I64_FIELDS+0] = has_ip ? h_ix(i) : 0;
+                i64_buf[i*N_I64_FIELDS+1] = has_ip ? h_iy(i) : 0;
+                i64_buf[i*N_I64_FIELDS+2] = has_ip ? h_iz(i) : 0;
             }
         }
 
         // 3 broadcasts instead of 16
         MPI_CHECK(MPI_Bcast(dbl_buf.data(), N_DBL_FIELDS * N_total, MPI_DOUBLE, 0, MPIComm::comm()));
         MPI_CHECK(MPI_Bcast(int_buf.data(), N_INT_FIELDS * N_total, MPI_INT, 0, MPIComm::comm()));
-        MPI_CHECK(MPI_Bcast(i64_buf.data(), N_I64_FIELDS * N_total, MPI_INT64_T, 0, MPIComm::comm()));
+        int has_ip_flag = (MPIComm::rank() == 0 && src.has_int_pos()) ? 1 : 0;
+        MPI_CHECK(MPI_Bcast(&has_ip_flag, 1, MPI_INT, 0, MPIComm::comm()));
+        if (has_ip_flag) {
+            MPI_CHECK(MPI_Bcast(i64_buf.data(), N_I64_FIELDS * N_total, MPI_INT64_T, 0, MPIComm::comm()));
+            local.ensure_int_pos();
+        }
 
         // Unpack into per-field host mirrors and copy to device
         auto h_x = Kokkos::create_mirror_view(local.x);
@@ -301,9 +310,12 @@ void DistributedParticles::distribute_initial(Particles& global_particles) {
         auto h_dt = Kokkos::create_mirror_view(local.dt_adapt);
         auto h_level = Kokkos::create_mirror_view(local.level);
         auto h_orig = Kokkos::create_mirror_view(local.orig_index);
-        auto h_ix = Kokkos::create_mirror_view(local.ix);
-        auto h_iy = Kokkos::create_mirror_view(local.iy);
-        auto h_iz = Kokkos::create_mirror_view(local.iz);
+        decltype(Kokkos::create_mirror_view(local.ix)) h_ix, h_iy, h_iz;
+        if (has_ip_flag) {
+            h_ix = Kokkos::create_mirror_view(local.ix);
+            h_iy = Kokkos::create_mirror_view(local.iy);
+            h_iz = Kokkos::create_mirror_view(local.iz);
+        }
         for (int i = 0; i < N_total; i++) {
             const double* dp = &dbl_buf[i * N_DBL_FIELDS];
             h_x(i)=dp[0]; h_y(i)=dp[1]; h_z(i)=dp[2];
@@ -312,9 +324,11 @@ void DistributedParticles::distribute_initial(Particles& global_particles) {
             h_mass(i)=dp[9]; h_dt(i)=dp[10];
             h_level(i) = int_buf[i*N_INT_FIELDS+0];
             h_orig(i) = int_buf[i*N_INT_FIELDS+1];
-            h_ix(i) = i64_buf[i*N_I64_FIELDS+0];
-            h_iy(i) = i64_buf[i*N_I64_FIELDS+1];
-            h_iz(i) = i64_buf[i*N_I64_FIELDS+2];
+            if (has_ip_flag) {
+                h_ix(i) = i64_buf[i*N_I64_FIELDS+0];
+                h_iy(i) = i64_buf[i*N_I64_FIELDS+1];
+                h_iz(i) = i64_buf[i*N_I64_FIELDS+2];
+            }
         }
         Kokkos::deep_copy(local.x, h_x);
         Kokkos::deep_copy(local.y, h_y);
@@ -330,9 +344,11 @@ void DistributedParticles::distribute_initial(Particles& global_particles) {
         Kokkos::deep_copy(local.dt_adapt, h_dt);
         Kokkos::deep_copy(local.level, h_level);
         Kokkos::deep_copy(local.orig_index, h_orig);
-        Kokkos::deep_copy(local.ix, h_ix);
-        Kokkos::deep_copy(local.iy, h_iy);
-        Kokkos::deep_copy(local.iz, h_iz);
+        if (has_ip_flag) {
+            Kokkos::deep_copy(local.ix, h_ix);
+            Kokkos::deep_copy(local.iy, h_iy);
+            Kokkos::deep_copy(local.iz, h_iz);
+        }
     }
 
     // Broadcast collisional fields if enabled (packed: 9 doubles + 3 ints → 2 broadcasts)
