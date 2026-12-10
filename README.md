@@ -18,6 +18,14 @@ BSD 3-Clause for the core (`LICENSE`); builds configured with `-DENABLE_MSTAR=ON
 
 **(a)** Collisional star-cluster throughput (`Myr / wall-clock day`, unsoftened Kroupa Plummer with $f_{\mathrm{bin}} = 10\%$) on MPCDF Raven (`1×` and `4×` NVIDIA A100-SXM4-40GB) across `RUMI++ Pure N²`, `RUMI++ FMM(12, 6) depth0_slow`, and `RUMI++ FMM + N²` out to $N = 10^7$. **(b)** Peak per-GPU VRAM (`< 3.4 GiB` at $N = 3.2\times 10^6$ on `1× A100`, `11.5 GiB` at $N = 10^7$ on `4× A100`) and marginal `ScratchArena` device footprint (`B/particle`). **(c)** Multi-GPU strong scaling from `1` to `8× A100` (`5.33×` at $N = 10^6$ `Pure N²`). **(d)** Synchronized step wall-time breakdown across direct $N^2$ (`ForceK + GradK`), `FMM` (`P2P + M2L + jerk`), 0-ULP `PointTree + TidalTree`, and regularized subsystems (`SDAR / LogH / secular`).
 
+![Host-coupled librumi.a embedded star-cluster assembly, feedback gas-potential expulsion, and Heggie-Hills binary survival](code_paper_figs/fig9_gas_expulsion_cluster.png)
+
+**(a)** Host-coupled `librumi.a` embedded star-cluster assembly ($N = 32{,}768$ stars, $f_{\mathrm{bin}} = 100\%$ Kroupa IMF, $M_{\mathrm{cloud}} = 6\times 10^4\,M_\odot$, $\epsilon_\star = 0.30$): sequential star spawning over $0\text{–}0.5\text{ Myr}$ (`set_particles`, `E_set`), embedded dense phase (`0.5–1.0 Myr`), and exponential feedback gas-potential expulsion at $t = 1.0\text{ Myr}$ (`kick`, `W_kick`, $\tau_{\mathrm{exp}} = 0.10\text{ Myr}$), with inset showing the host-coupled energy ledger residual $|(E_{\mathrm{bodies}} + E_{\mathrm{books}} - W_{\mathrm{kick}} - E_{\mathrm{set}})/E_{\mathrm{ref}}|$. **(b)** Binary semi-major axis distribution $\mathrm{d}N_b/\mathrm{d}\log_{10}(a/\mathrm{AU})$ at birth ($N_b = 16{,}384$) versus $t = 5.0\text{ Myr}$ bound cluster remnant ($N_b = 12{,}433$) and unbound halo ($N_b = 850$), resolving ionization across the Heggie–Hills hard/soft boundary ($a_{\mathrm{HS}} \approx 3.4\text{ AU}$).
+
+![Escape velocity vs ZAMS stellar mass and dynamical walkaway/runaway OB and BH fractions at t = 5 Myr](code_paper_figs/fig10_gas_expulsion_runaways.png)
+
+**(a)** Asymptotic escape speed $v_\infty$ versus initial stellar mass $m_{\mathrm{ZAMS}}$ of all unbound stars and compact remnants at $t = 5.0\text{ Myr}$, separating the low-velocity gas-expulsion halo ($v_\infty \lesssim 10\text{ km s}^{-1}$) from high-velocity dynamical 3/4-body OB and BH runaways ($v_\infty > 30\text{ km s}^{-1}$). **(b)** Unbound, walkaway ($v_\infty > 10\text{ km s}^{-1}$), and runaway ($v_\infty > 30\text{ km s}^{-1}$) fractions across ZAMS mass bins, peaking strongly in O-stars ($>25\,M_\odot$).
+
 ---
 
 ## Capabilities and validation status
