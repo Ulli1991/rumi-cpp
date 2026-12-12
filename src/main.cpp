@@ -409,15 +409,17 @@ static void dump_particles(const Particles& p, int step) {
     std::snprintf(fn, sizeof fn, "dump_%04d.bin", step);
     auto h = [](const auto& v) { return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), v); };
     auto hx = h(p.x), hy = h(p.y), hz = h(p.z), hvx = h(p.vx), hvy = h(p.vy), hvz = h(p.vz), hm = h(p.mass);
-    // particle_id / subsystem_id exist only in collisional runs: the slot index and -1 otherwise
-    const bool ids = p.particle_id.extent(0) >= (size_t)p.N, subs = p.subsystem_id.extent(0) >= (size_t)p.N;
-    auto hp = h(p.particle_id), hs = h(p.subsystem_id);
+    // particle_id / subsystem_id exist only in collisional runs: fall back to orig_index (survives Morton resorts!) and -1 otherwise
+    const bool ids = p.particle_id.extent(0) >= (size_t)p.N, origs = p.orig_index.extent(0) >= (size_t)p.N;
+    const bool subs = p.subsystem_id.extent(0) >= (size_t)p.N;
+    auto hp = h(p.particle_id), ho = h(p.orig_index), hs = h(p.subsystem_id);
     FILE* f = std::fopen(fn, "wb");
     if (!f) return;
     const int n = p.N;
     std::fwrite(&n, sizeof n, 1, f);
     for (int i = 0; i < n; i++) {
-        const double r[9] = {ids ? (double)hp(i) : (double)i, hm(i), hx(i), hy(i), hz(i), hvx(i), hvy(i), hvz(i),
+        const double pid_val = ids ? (double)hp(i) : (origs ? (double)ho(i) : (double)i);
+        const double r[9] = {pid_val, hm(i), hx(i), hy(i), hz(i), hvx(i), hvy(i), hvz(i),
                              subs ? (double)hs(i) : -1.0};
         std::fwrite(r, sizeof r, 1, f);
     }

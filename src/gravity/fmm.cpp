@@ -198,6 +198,7 @@ __global__ void fmm_m2l_cuda_fast_kernel(
     int nc, int p, int NR, int np, int use_norm_ml, int M_stride, int L_stride,
     int cz_sc, int cz_sd, int gb_sc, int gb_sd,
     int* __restrict__ next_cell,
+    const int* __restrict__ active_p,
     const int* __restrict__ fp_p, const int* __restrict__ fi_p,
     const double* __restrict__ cz_p, const double* __restrict__ gb_p,
     const double* __restrict__ M_p, double* __restrict__ L_p,
@@ -237,8 +238,16 @@ __global__ void fmm_m2l_cuda_fast_kernel(
         c = __shfl_sync(0xffffffffu, c, 0);
         if (c >= nc) break;
 
-        const int f0 = __ldg(fp_p + c), f1 = __ldg(fp_p + c + 1);
         double* __restrict__ Lc = L_p + (size_t)c * L_stride;
+        if (active_p && __ldg(active_p + c) == 0) {
+            #pragma unroll
+            for (int r = 0; r < R_PER_THR; r++) {
+                const int idx = tr + r * 32;
+                if (idx < NR) Lc[idx] = 0.0;
+            }
+            continue;
+        }
+        const int f0 = __ldg(fp_p + c), f1 = __ldg(fp_p + c + 1);
         if (f0 == f1) {
             #pragma unroll
             for (int r = 0; r < R_PER_THR; r++) {
@@ -625,6 +634,7 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         ssid(k) = has_sid ? sid(i) : -1;
         scid(k) = has_cid ? cid_ptr[i] : -1;
         sgrp(k) = cross_mode ? (orig < csplit ? 0 : 1) : 0;
+        sorig(k) = i;
     });
 
     // ---- tree topology on the device from sorted Morton keys (BFS order: levels contiguous, zero host copies) ----
@@ -801,6 +811,39 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         int c = leaves(q);
         for (int k = cbeg(c); k < cend(c); k++) leaf_of(k) = c;
     });
+    // ---- Active target-slice pruning for multi-GPU replicated FMM -------------------------------------------------
+    // When evaluating a proper sink slice [s_i0, s_i1) subset of [i0, i0+n), mark only cells whose subtree contains
+    // at least one owned sink particle in [s_i0, s_i1) and compact active leaves so dual-tree MAC list construction,
+    // M2L, and P2P skip all non-owned target subtrees across MPI ranks!
+    const bool partial_sinks = (s_i0 > i0) || (s_i1 < i0 + n);
+    Kokkos::View<int*> cell_active;
+    Kokkos::View<int*> active_leaves = leaves;
+    int nl_active = nl;
+    if (partial_sinks) {
+        cell_active = arena.view_1d<int>(nc);
+        Kokkos::deep_copy(Kokkos::subview(cell_active, Kokkos::make_pair(0, nc)), 0);
+        if (s_n > 0) {
+            Kokkos::parallel_for("fmm_mark_active_cells", n, KOKKOS_LAMBDA(int k) {
+                const int orig_i = sorig(k);
+                if (orig_i < s_i0 || orig_i >= s_i1) return;
+                int c = leaf_of(k);
+                while (c >= 0) {
+                    if (Kokkos::atomic_exchange(&cell_active(c), 1) == 1) break;
+                    c = cpar(c);
+                }
+            });
+            active_leaves = arena.view_1d<int>(std::max(1, nl));
+            nl_active = 0;
+            Kokkos::parallel_scan("fmm_compact_active_leaves", nl, KOKKOS_LAMBDA(int q, int& upd, const bool final_pass) {
+                const int c = leaves(q);
+                const int act = cell_active(c);
+                if (final_pass && act) active_leaves(upd) = c;
+                upd += act;
+            }, nl_active);
+        } else {
+            nl_active = 0;
+        }
+    }
     Kokkos::fence();
     double t1 = now();
 
@@ -982,7 +1025,15 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
     auto near_cnt = arena.view_1d<int>(nc);
     auto far_ptr = arena.view_1d<int>(nc + 1);
     auto near_ptr = arena.view_1d<int>(nc + 1);
+    const bool need_all_p2p_mixed = want_grad && pg < p && pg >= 1 && !(ext_ax.extent(0) > 0) && !prm.accumulate_ax && !sync_pass1_acc;
+    const bool prune_targets = partial_sinks && !need_all_p2p_mixed;
+    const int* __restrict__ act_cell_p = prune_targets ? cell_active.data() : nullptr;
     Kokkos::parallel_for("fmm_dual_lists_count", nc, KOKKOS_LAMBDA(int a) {
+        if (act_cell_p && act_cell_p[a] == 0) {
+            far_cnt(a) = 0;
+            near_cnt(a) = 0;
+            return;
+        }
         constexpr int ST_CAP = 128;
         int stk_m[ST_CAP], stk_o[ST_CAP];
         int sp = 0;
@@ -1179,7 +1230,7 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
             fmm_m2l_cuda_fast_kernel<R_PER_THR><<<n_blks, WARPS_PER_BLK * 32, shmem_bytes, stream>>>(
                 nc, p_ord, nr_ord, pk.np, use_norm_ml ? 1 : 0, M_stride, L_stride,
                 cz_sc, cz_sd, gb_sc, gb_sd,
-                d_m2l_next_cell.data(), fp_p, fi_p, cz.data(), gbox.data(), M_p, L_p,
+                d_m2l_next_cell.data(), act_cell_p, fp_p, fi_p, cz.data(), gbox.data(), M_p, L_p,
                 deg_v.data(), pk.fact.data(), pk.pair_n.data(), pk.pair_m.data(),
                 pk.tz_off.data(), pk.tz_k.data(), pk.tz_l.data(),
                 pk.fx90.val.data(),  pk.fx90.col.data(),  pk.fx90.dst.data(),  pk.fx90.nsteps,
@@ -1202,6 +1253,7 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         if constexpr (host_space) {
             Kokkos::parallel_for("fmm_m2l_host", Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>>(0, nc),
                 KOKKOS_LAMBDA(int c) {
+                if (act_cell_p && act_cell_p[c] == 0) return;
                 const int f0 = far_ptr(c), f1 = far_ptr(c + 1);
                 if (f0 == f1) return;
                 constexpr int NR_MAX = (PMAX + 1) * (PMAX + 1);
@@ -1332,6 +1384,7 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
             team_policy(nc, M2L_TEAM_SZ).set_scratch_size(0, Kokkos::PerTeam(bytes)),
             KOKKOS_LAMBDA(const member& t) {
             const int c = t.league_rank();
+            if (act_cell_p && act_cell_p[c] == 0) return;
             const int f0 = fp_p[c], f1 = fp_p[c + 1];
             if (f0 == f1) return;
             SV A_v(t.team_scratch(0), NR), B_v(t.team_scratch(0), NR), Lacc_v(t.team_scratch(0), NR);
@@ -1600,18 +1653,22 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
     if (want_pot) sphi = arena.view_1d<double>(n);
     Kokkos::View<double*> gx, gy, gz;
     if (want_grad) { gx = arena.view_1d<double>(n); gy = arena.view_1d<double>(n); gz = arena.view_1d<double>(n); }
-    Kokkos::parallel_for("fmm_sorig", n, KOKKOS_LAMBDA(int i) { sorig(i) = i0 + perm(i); });
-    const bool need_all_p2p_mixed = want_grad && pg < p && pg >= 1 && !(ext_ax.extent(0) > 0) && !prm.accumulate_ax;
     if (s_n > 0 || need_all_p2p_mixed) {
         const bool is_spline = (prm.kernel == 2 && h_soft > 0.0);
         if (want_pot && !want_acc) {
-            launch_fmm_p2p_pot(nl, s_i0, s_i1, prm.G, h_soft, is_spline,
-                               leaves, cbeg, cend, near_ptr, near_idx, sorig, sx, sy, sz, sm, sphi);
+            if (nl_active > 0) {
+                launch_fmm_p2p_pot(nl_active, s_i0, s_i1, prm.G, h_soft, is_spline,
+                                   active_leaves, cbeg, cend, near_ptr, near_idx, sorig, sx, sy, sz, sm, sphi);
+            }
         } else {
             const int p2p_i0 = need_all_p2p_mixed ? i0 : s_i0;
             const int p2p_i1 = need_all_p2p_mixed ? (i0 + n) : s_i1;
-            launch_fmm_p2p_acc(nl, p2p_i0, p2p_i1, prm.G, prm.kernel, h_soft, is_spline, cross_mode, has_sid, has_cid,
-                               leaves, cbeg, cend, near_ptr, near_idx, sorig, sx, sy, sz, sm, ssid, scid, sgrp, ax, ay, az);
+            const auto& p2p_lvs = need_all_p2p_mixed ? leaves : active_leaves;
+            const int p2p_nl = need_all_p2p_mixed ? nl : nl_active;
+            if (p2p_nl > 0) {
+                launch_fmm_p2p_acc(p2p_nl, p2p_i0, p2p_i1, prm.G, prm.kernel, h_soft, is_spline, cross_mode, has_sid, has_cid,
+                                   p2p_lvs, cbeg, cend, near_ptr, near_idx, sorig, sx, sy, sz, sm, ssid, scid, sgrp, ax, ay, az);
+            }
         }
     }
     Kokkos::fence();
@@ -1702,7 +1759,9 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         }
     }
     Kokkos::fence();
-    if (want_grad && sync_pass1_acc) sync_pass1_acc();
+    const bool defer_pass1_sync = want_grad && (pg < p) && (pg >= 1) && !(ext_ax.extent(0) > 0) &&
+                                  !prm.accumulate_ax && partial_sinks && static_cast<bool>(sync_pass1_acc);
+    if (want_grad && sync_pass1_acc && !defer_pass1_sync) sync_pass1_acc();
     double t6 = now();
 
     // ---- Pass 2: Rantala et al. (2021) analytical FSI gradient on the same frozen tree/MAC lists -----------------
@@ -1720,8 +1779,115 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
         // L2P of the order-pg local expansion, not with Pass 1's a^(p). Then g = (1/m) grad W^(pg) is an exact gradient
         // (symmetric Jacobian, exact canonical symplecticity) in self, cross_split, and partial-sink-slice modes.
         const bool consistent_mixed = pg < p_pass1 && pg >= 1 && !use_ext_a && !prm.accumulate_ax;
+        Kokkos::View<double*> pg_ax_src = oax, pg_ay_src = oay, pg_az_src = oaz;
+        bool use_synced_pg_acc = false;
+        if (consistent_mixed && partial_sinks && sync_pass1_acc) {
+            // Compute a^(pg) on our owned slice [s_i0, s_i1) using pruned M2L(pg) + L2P(pg), sync via MPI allgather,
+            // and restore Pass-1 oax..oaz on [s_i0, s_i1)!
+            Kokkos::View<double*> sv_ax, sv_ay, sv_az;
+            if (s_n > 0) {
+                sv_ax = arena.view_1d<double>(s_n);
+                sv_ay = arena.view_1d<double>(s_n);
+                sv_az = arena.view_1d<double>(s_n);
+                Kokkos::parallel_for("fmm_save_p1_slice", s_n, KOKKOS_LAMBDA(int q) {
+                    const int i = s_i0 + q;
+                    sv_ax(q) = oax(i); sv_ay(q) = oay(i); sv_az(q) = oaz(i);
+                });
+            }
+            if (!cross_mode) {
+                run_m2l_ord(pg);
+                run_l2l_ord(pg);
+                if (s_n > 0) {
+                    Kokkos::parallel_for("fmm_pg_l2p_slice", n, KOKKOS_LAMBDA(int k) {
+                        const int i = i0 + perm(k);
+                        if (i < s_i0 || i >= s_i1) return;
+                        const int c = leaf_of(k);
+                        kc Y[TRI_CAP];
+                        reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg, Y);
+                        double fx, fy, fz;
+                        l2p_grad_eval(&L(c, 0), Y, pg, fx, fy, fz);
+                        oax(i) = ax(k) + G * fx;
+                        oay(i) = ay(k) + G * fy;
+                        oaz(i) = az(k) + G * fz;
+                    });
+                }
+            } else {
+                for (int src_grp = 0; src_grp < 2; src_grp++) {
+                    const int sink_grp = 1 - src_grp;
+                    if (src_grp == 0 && slow_count >= 0) {
+                        if (s_n > 0) {
+                            Kokkos::parallel_for("fmm_cross_zero_fast_pg_slice", n, KOKKOS_LAMBDA(int k) {
+                                if (sgrp(k) != sink_grp) return;
+                                const int i = i0 + perm(k);
+                                if (i >= s_i0 && i < s_i1) {
+                                    oax(i) = 0.0; oay(i) = 0.0; oaz(i) = 0.0;
+                                    gx(k) = 0.0;  gy(k) = 0.0;  gz(k) = 0.0;
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                    Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, nc), Kokkos::make_pair(0, nr_pg)), 0.0);
+                    Kokkos::parallel_for("fmm_cross_p2m_pg", nl, KOKKOS_LAMBDA(int q) {
+                        const int c = leaves(q);
+                        kc Y[TRI_CAP];
+                        double* Mc = &M(c, 0);
+                        for (int k = cbeg(c); k < cend(c); k++) {
+                            if (sgrp(k) != src_grp) continue;
+                            reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg, Y);
+                            for (int nn = 0; nn <= pg; nn++)
+                                for (int mm = 0; mm <= nn; mm++) addR(Mc, nn, mm, sm(k) * Kokkos::conj(Y[tri(nn, mm)]));
+                        }
+                    });
+                    run_m2m_ord(pg);
+                    run_m2l_ord(pg);
+                    run_l2l_ord(pg);
+                    if (s_n > 0) {
+                        Kokkos::parallel_for("fmm_cross_l2p_pg_slice", n, KOKKOS_LAMBDA(int k) {
+                            if (sgrp(k) != sink_grp) return;
+                            const int i = i0 + perm(k);
+                            if (i < s_i0 || i >= s_i1) return;
+                            const int c = leaf_of(k);
+                            const double* Lc = &L(c, 0);
+                            kc Y[TRI_CAP];
+                            reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), pg, Y);
+                            double fx, fy, fz;
+                            l2p_grad_eval(Lc, Y, pg, fx, fy, fz);
+                            const double qx = ax(k) + G * fx, qy = ay(k) + G * fy, qz = az(k) + G * fz;
+                            oax(i) = qx; oay(i) = qy; oaz(i) = qz;
+                            if (src_grp == 0) {
+                                if (pg < 2) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
+                                double hxx, hxy, hxz, hyy, hyz, hzz;
+                                l2p_hess_eval(Lc, Y, pg, hxx, hxy, hxz, hyy, hyz, hzz);
+                                gx(k) = G * (hxx * qx + hxy * qy + hxz * qz);
+                                gy(k) = G * (hxy * qx + hyy * qy + hyz * qz);
+                                gz(k) = G * (hxz * qx + hyz * qy + hzz * qz);
+                            }
+                        });
+                    }
+                }
+            }
+            Kokkos::fence();
+            sync_pass1_acc();
+            pg_ax_src = arena.view_1d<double>(i0 + n);
+            pg_ay_src = arena.view_1d<double>(i0 + n);
+            pg_az_src = arena.view_1d<double>(i0 + n);
+            Kokkos::parallel_for("fmm_copy_synced_pg_acc", n, KOKKOS_LAMBDA(int q) {
+                const int i = i0 + q;
+                pg_ax_src(i) = oax(i); pg_ay_src(i) = oay(i); pg_az_src(i) = oaz(i);
+            });
+            if (s_n > 0) {
+                Kokkos::parallel_for("fmm_restore_p1_slice", s_n, KOKKOS_LAMBDA(int q) {
+                    const int i = s_i0 + q;
+                    oax(i) = sv_ax(q); oay(i) = sv_ay(q); oaz(i) = sv_az(q);
+                });
+            }
+            Kokkos::fence();
+            sync_pass1_acc();
+            use_synced_pg_acc = true;
+        }
 
-        if (pg < p_pass1) {
+        if (pg < p_pass1 && !use_synced_pg_acc) {
             if (!cross_mode) {
                 if (pg >= 1) {
                     // Degree <= pg solid-harmonic mass multipoles in M(c, 0..nr_pg-1) are independent of p_pass1;
@@ -1804,14 +1970,18 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
             jz_d = arena.view_1d<double>(n);
         }
         Kokkos::parallel_for("fmm_grad_diag", n, KOKKOS_LAMBDA(int k) {
-            if (cross_mode && consistent_mixed && sgrp(k) != 0) return;
+            if (!use_synced_pg_acc && cross_mode && consistent_mixed && sgrp(k) != 0) return;
             const int orig = perm(k), i = i0 + orig;
             const double wk = (slow_count < 0 || orig < slow_count) ? 1.0 : 0.0;
             const int c = leaf_of(k);
             const double* Lc = &L(c, 0);
             kc Y[TRI_CAP];
             double akx, aky, akz;
-            if (consistent_mixed) {
+            if (use_synced_pg_acc) {
+                akx = pg_ax_src(i);
+                aky = pg_ay_src(i);
+                akz = pg_az_src(i);
+            } else if (consistent_mixed) {
                 reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
                 double fx, fy, fz;
                 l2p_grad_eval(Lc, Y, p, fx, fy, fz);
@@ -1835,7 +2005,7 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
                 return;
             }
             if (wk == 0.0 && !(want_jerk && !cross_mode)) { gx(k) = 0.0; gy(k) = 0.0; gz(k) = 0.0; return; }
-            if (!consistent_mixed) {
+            if (!consistent_mixed || use_synced_pg_acc) {
                 reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p - 2, Y);
             }
             double hxx, hxy, hxz, hyy, hyz, hzz;
@@ -1852,10 +2022,10 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
             }
         });
 
-        if (s_n > 0) {
+        if (s_n > 0 && nl_active > 0) {
             const bool is_spline = (ktype == 2 && h > 0.0);
-            launch_fmm_p2p_grad(nl, s_i0, s_i1, G, ktype, h, is_spline, cross_mode, has_sid, has_cid,
-                                leaves, cbeg, cend, near_ptr, near_idx, sorig,
+            launch_fmm_p2p_grad(nl_active, s_i0, s_i1, G, ktype, h, is_spline, cross_mode, has_sid, has_cid,
+                                active_leaves, cbeg, cend, near_ptr, near_idx, sorig,
                                 sx, sy, sz, sm, sw, sax, say, saz, ssid, scid, sgrp, gx, gy, gz);
         }
 
@@ -1922,10 +2092,10 @@ static void fmm_run_impl_p(const Kokkos::View<double*>& x, const Kokkos::View<do
                 const int i = i0 + perm(k);
                 sax(k) = invx(i); say(k) = invy(i); saz(k) = invz(i); sw(k) = 1.0;
             });
-            if (s_n > 0) {
+            if (s_n > 0 && nl_active > 0) {
                 const bool is_spline = (ktype == 2 && h > 0.0);
-                launch_fmm_p2p_grad(nl, s_i0, s_i1, G, ktype, h, is_spline, false, has_sid, has_cid,
-                                    leaves, cbeg, cend, near_ptr, near_idx, sorig,
+                launch_fmm_p2p_grad(nl_active, s_i0, s_i1, G, ktype, h, is_spline, false, has_sid, has_cid,
+                                    active_leaves, cbeg, cend, near_ptr, near_idx, sorig,
                                     sx, sy, sz, sm, sw, sax, say, saz, ssid, scid, sgrp, jx_d, jy_d, jz_d);
             }
             Kokkos::deep_copy(Kokkos::subview(M, Kokkos::make_pair(0, nc), Kokkos::make_pair(0, nr_pg)), 0.0);

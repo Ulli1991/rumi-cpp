@@ -1,0 +1,54 @@
+name: Checks
+# Deterministic CI for RUMI++: host Kokkos build, unit & physics ctest suite, and cofactor Dual-AD physics gates
+# (.cofactor/checks/fmm_fsi and .cofactor/checks/energy_books, including all planted-bug negative controls).
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpp-and-cofactor:
+    runs-on: ubuntu-24.04
+    env:
+      OMP_NUM_THREADS: '2'
+      OMP_PROC_BIND: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build libhdf5-dev libopenmpi-dev openmpi-bin
+      - name: Run cofactor Dual-AD checks (fmm_fsi & energy_books + negative controls)
+        run: |
+          git clone --depth 1 https://github.com/Ulli1991/cofactor.git /tmp/cofactor
+          cat > /tmp/cofactor_site.ini << 'EOF'
+          [toolchain]
+          prelude =
+          harness_prelude =
+          clang = g++
+          ad_backend = dual
+          [batch]
+          require_batch = no
+          [paths]
+          work = /tmp/cofactor_work
+          EOF
+          COFACTOR_SITE=/tmp/cofactor_site.ini /tmp/cofactor/bin/cofactor run .cofactor/checks/fmm_fsi -s .
+          COFACTOR_SITE=/tmp/cofactor_site.ini /tmp/cofactor/bin/cofactor run .cofactor/checks/energy_books -s .
+          if [ -d extern/mstar/.cofactor/checks ]; then
+            for chk in extern/mstar/.cofactor/checks/*; do
+              [ -d "$chk" ] && COFACTOR_SITE=/tmp/cofactor_site.ini /tmp/cofactor/bin/cofactor run "$chk" -s extern/mstar
+            done
+          fi
+      - name: Build host Kokkos
+        run: |
+          git clone --depth 1 --branch 5.0.2 https://github.com/kokkos/kokkos.git /tmp/kokkos
+          cmake -S /tmp/kokkos -B /tmp/kokkos-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKokkos_ENABLE_OPENMP=ON -DCMAKE_INSTALL_PREFIX=/tmp/kokkos-install
+          cmake --build /tmp/kokkos-build --parallel 2
+          cmake --install /tmp/kokkos-build
+      - name: Configure and build RUMI++
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/tmp/kokkos-install -DBUILD_RUMI_LIBRARY=ON
+          cmake --build build --parallel 2
+      - name: Run fast ctest suite (zero skips allowed on core unit & physics checks)
+        run: |
+          ctest --test-dir build --output-on-failure --parallel 2 -R "^(config_table|units_unit|gw_recoil_unit|sse_vms_unit|fmm_unit|barnes_hut_tree_unit|domain_particles_unit|domain_particles_mpi|grad_force_consistency|kepler_drift_unit|pn1_energy_consistency|pn_highorder|pn_geom_bitwise|spin_pn_consistency|secular_pn|secular_triple|gbs_eta_floor|kepler_near_parabolic|logh_symplectic|gauss_irk|rumi_lib_unit|kepler_e09|barnes_hut_fsi|fmm_fsi|fmm_hhs_collisional|domain_let_hhs_collisional|pn_logh_books|sse_books|tidal_energy_books)$"

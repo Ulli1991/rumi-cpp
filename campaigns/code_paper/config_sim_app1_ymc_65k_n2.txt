@@ -1,0 +1,82 @@
+# ===========================================================================
+# RUMI++ Code Paper — SIM-APP1 (Sec. 5.1, Figures 5-6):
+# Dense Low-Z Young Massive Cluster (Exact Pure N^2 Twin):
+# Core Collapse, Runaway VMS -> IMBH Birth & Spinning GW Mergers Across PISN Gap
+# - ZAMS Kroupa IMF (PLUMMER_AGE_GYR = 0.0), N = 65,536, M = 3.84e4 Msun,
+#   compact r_h = 0.40 pc (t_seg ~ 1.5-2.5 Myr < t_SN ~ 3.8 Myr -> runaway VMS!),
+#   Z = 0.001 = 0.05 Z_sun, f_bin = 50% (flatq_massive, 0.05-100 AU),
+#   STRONG PPISN, PN_ORDER = 63, GPU MSTAR, loghalo tide, T = 15.0 Myr.
+# ===========================================================================
+
+TEST_CASE             = plummer
+TOTAL_TIME_MYR        = 15.0
+DT_MAX_MYR            = 1.0e-3
+PRESET                = production
+
+# ---- Star cluster (ZAMS Kroupa!) ----
+PLUMMER_N             = 65536
+PLUMMER_M_TOTAL       = 3.84e4
+PLUMMER_R_HALF        = 0.40
+PLUMMER_MASS_DIST     = kroupa
+PLUMMER_AGE_GYR       = 0.0
+PLUMMER_METALLICITY   = 0.001
+PLUMMER_SEED          = 42
+REMOVE_BH             = false
+
+# ---- 50% Primordial binaries ----
+BINARY_FRAC           = 0.50
+BINARY_POP            = flatq_massive
+BINARY_A_MIN_AU       = 0.05
+BINARY_A_MAX_AU       = 100.0
+R_BREAK_AU            = 400.0
+
+# ---- Field Gravity: Exact Pure N^2 Twin ----
+USE_FMM               = false
+HHS_CC                = true
+HHS_CC_MIN            = 32
+
+# ---- Collisional & GPU MSTAR regularisation ----
+COLLISIONAL           = true
+SOFTENING_PC          = 0.0
+PN_ORDER              = 63
+MSTAR_THRESHOLD       = 9
+MSTAR_TIDAL_JOIN      = true
+FLYBY_CM_VELOCITY     = true
+TIDAL_FLOOR_ADAPT     = true
+
+# ---- Stellar evolution (Vink + Fryer Delayed + Strong PPISN) ----
+SSE_ENABLED           = true
+SSE_METALLICITY       = 0.001
+SSE_WIND_MODEL        = VINK
+SSE_REMNANT_MODEL     = FRYER_DELAYED
+SSE_PPISN_MODEL       = STRONG
+SSE_ECSN_MODEL        = ON
+SSE_MXNS              = 2.5
+SSE_FLBV              = 1.5
+SSE_NATAL_KICKS       = hobbs
+
+# ---- Collisions, TDEs & GW recoil ----
+COLL_MASS_LOSS_C      = 0.1
+TDE_ACCRETION_FRACTION = 0.5
+BH_MERGE_RADIUS       = total
+GW_CENSUS_TGW_MYR     = 13800
+
+# ---- Logarithmic halo galactic tidal field ----
+TIDAL_FIELD           = loghalo
+GALAXY_R_PC           = 8000.0
+GALAXY_VC_KMS         = 220.0
+GALAXY_RC_PC          = 0.0
+GALAXY_MASS_MSUN      = 0.0
+R_ESCAPE_RJ           = 2.0
+
+# ---- Output & HDF5 Checkpointing ----
+PRINT_INTERVAL        = 10
+PROFILING             = on
+RESTART_INTERVAL      = 100
+WALLTIME_LIMIT        = 23.5
+RESTART_DIR           = restarts
+RESTART_FILE          = auto
+RESTART_KEEP          = 3
+SNAPSHOT_INTERVAL     = 50
+SNAPSHOT_DIR          = snapshots
+CLUSTER_DIAG_INTERVAL = 10

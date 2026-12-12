@@ -1,0 +1,79 @@
+# ===========================================================================
+# RUMI++ Code Paper — SIM-LEDGER (Sec. 3, Figure 2):
+# 7-Channel Energy & Angular-Momentum Ledger Torture Test
+# - Exact hard regime of viper_long_runs_interim_2026-12-07.md (`A_100000_fb100`):
+#   N = 100,000 evolved Kroupa stars (50 Myr, Z = 0.002 -> 197 BHs, 53 BH-BH pairs),
+#   r_h = 1.0 pc, BINARY_FRAC = 1.0, a in [0.01, 100] AU, BINARY_PERI_CHECK = false
+#   (deliberately stressing ~500+ t=0 contact mergers + runtime TDEs + ~10 BH-BH GW
+#   mergers + SSE winds + natal kicks + SDAR kappa-switches), PN_ORDER = 63, 1.0 Myr.
+# ===========================================================================
+
+TEST_CASE             = plummer
+TOTAL_TIME_MYR        = 1.0
+DT_MAX_MYR            = 1.0e-3
+PRESET                = production
+
+# ---- Star cluster ----
+PLUMMER_N             = 100000
+PLUMMER_R_HALF        = 1.0
+PLUMMER_MASS_DIST     = kroupa_evolved
+PLUMMER_AGE_GYR       = 0.050
+PLUMMER_METALLICITY   = 0.002
+PLUMMER_SEED          = 42
+REMOVE_BH             = false
+
+# ---- 100% Primordial binaries down to 0.01 AU without pericentre filtering ----
+BINARY_FRAC           = 1.0
+BINARY_POP            = flatq_massive
+BINARY_A_MIN_AU       = 0.01
+BINARY_A_MAX_AU       = 100.0
+BINARY_PERI_CHECK     = false
+R_BREAK_AU            = 0.0
+
+# ---- Collisional & relativistic physics ----
+COLLISIONAL           = true
+SOFTENING_PC          = 0.0
+PN_ORDER              = 63
+ETA_FF                = 0.2
+ETA_FB                = 0.2
+ETA_GRAD              = 0.1
+ETA_JERK              = 0.1
+FLYBY_CM_VELOCITY     = true
+TIDAL_FLOOR_ADAPT     = true
+HHS_CC                = true
+HHS_CC_MIN            = 32
+MSTAR_THRESHOLD       = 9
+MSTAR_TIDAL_JOIN      = true
+
+# ---- Live runtime SSE ----
+SSE_ENABLED           = true
+SSE_METALLICITY       = 0.002
+SSE_WIND_MODEL        = VINK
+SSE_REMNANT_MODEL     = FRYER_DELAYED
+SSE_PPISN_MODEL       = STRONG
+SSE_ECSN_MODEL        = ON
+SSE_MXNS              = 2.5
+SSE_FLBV              = 1.5
+SSE_NATAL_KICKS       = hobbs
+
+# ---- Collisions, TDEs & GW recoil ----
+COLL_MASS_LOSS_C      = 0.3
+TDE_ACCRETION_FRACTION = 0.5
+BH_MERGE_RADIUS       = total
+GW_CENSUS_TGW_MYR     = 13800
+
+# ---- Escapers ----
+TIDAL_FIELD           = none
+R_ESCAPE_RH           = 20.0
+
+# ---- Output & HDF5 Checkpointing ----
+PRINT_INTERVAL        = 5
+PROFILING             = on
+RESTART_INTERVAL      = 100
+WALLTIME_LIMIT        = 23.5
+RESTART_DIR           = restarts
+RESTART_FILE          = auto
+RESTART_KEEP          = 3
+SNAPSHOT_INTERVAL     = 50
+SNAPSHOT_DIR          = snapshots
+CLUSTER_DIAG_INTERVAL = 10

@@ -9,10 +9,10 @@
 //     primordial binaries (16,384 Kroupa binaries, 0.08-120 Msun, flat-q
 //     above 5 Msun, log-uniform a in [0.05, 200] AU, thermal eccentricity),
 //     live Plummer gas potential Phi_gas(r,t) = -G M_gas(t)/sqrt(r^2 + a_gas^2)
-//     with a_gas = 0.35 pc.
+//     with compact clump scale a_gas = 0.20 pc.
 //   - Phase 1 (0 <= t <= 0.5 Myr): Sequential star-formation assembly in 10
-//     sub-virial (Q_vir = 0.30) primordial-binary batches via
-//     `rumi_lib::set_particles` (booking exact `Ledger::E_set`),converting
+//     virial (Q_vir = 0.50, 2T / |W_star + W_gas| ~= 1.0) primordial-binary batches via
+//     `rumi_lib::set_particles` (booking exact `Ledger::E_set`), converting
 //     gas into stars at fixed total clump mass M_gas(t) + M_spawned(t) = 6e4 Msun.
 //   - Phase 2 (0.5 < t <= 1.0 Myr): Embedded dense phase inside the live gas
 //     potential well; symmetric Strang half-step kicks via `rumi_lib::kick`
@@ -196,9 +196,10 @@ std::vector<StarBirth> generate_star_forming_catalog(int N_tot, int n_batches, d
         out[2] = mag * ct;
     };
 
-    // Sample CoM positions & sub-virial velocities in the total clump potential (M_cloud0, a_gas_pc)
-    // For Plummer density inside Plummer background, 1D dispersion sigma^2(r) ~ G M_cloud0 / (6 sqrt(r^2 + a_gas^2));
-    // rescale kinetic energy of binary CoMs so T_com / |W_com_total| = Q_subvirial (= 0.30, cold filamentary collapse).
+    // Sample CoM positions & virial velocities in the combined gas + stellar clump potential.
+    // Exact virial normalization: after sampling local isotropic Plummer velocities, compute
+    // total CoM gravitational potential energy W_com = W_star_com + W_gas_com and rescale
+    // CoM velocities so T_com / |W_com| = Q_vir (= 0.50 => 2 T_com / |W_com| = 1.00).
     struct BinCoM { double x[3], v[3], m_bin; };
     std::vector<BinCoM> coms(N_bin);
     double M_tot_actual = 0.0;
@@ -213,9 +214,9 @@ std::vector<StarBirth> generate_star_forming_catalog(int N_tot, int n_batches, d
         const double r = a_star / std::sqrt(std::pow(U, -2.0 / 3.0) - 1.0);
         iso_dir(r, coms[b].x);
 
-        // Local virial speed in the combined gas + stellar clump potential, scaled by sqrt(2 * Q_subvirial)
-        const double v_loc_vir = std::sqrt(G_ASTRO * M_cloud0 / (2.0 * std::sqrt(r * r + a_gas_pc * a_gas_pc)));
-        std::normal_distribution<double> gauss(0.0, std::sqrt(2.0 * Q_subvirial) * v_loc_vir / std::sqrt(3.0));
+        // Local 1D Plummer Jeans dispersion sigma^2(r) = G M_cloud0 / (6 sqrt(r^2 + a_gas^2))
+        const double sig_1d = std::sqrt(G_ASTRO * M_cloud0 / (6.0 * std::sqrt(r * r + a_gas_pc * a_gas_pc)));
+        std::normal_distribution<double> gauss(0.0, sig_1d);
         coms[b].v[0] = gauss(rng);
         coms[b].v[1] = gauss(rng);
         coms[b].v[2] = gauss(rng);
@@ -230,6 +231,44 @@ std::vector<StarBirth> generate_star_forming_catalog(int N_tot, int n_batches, d
         coms[b].v[0] -= px_tot / M_tot_actual;
         coms[b].v[1] -= py_tot / M_tot_actual;
         coms[b].v[2] -= pz_tot / M_tot_actual;
+    }
+
+    // Exact global virial calibration T_com = Q_subvirial * |W_star_com + W_gas_com|
+    // where M_gas_rem = M_cloud0 - M_tot_actual is the remaining embedded gas potential well
+    // and W_gas_com = -sum_b G M_gas_rem m_b / sqrt(r_b^2 + a_gas^2) (virial work sum -sum m_b r_b . grad Phi_gas):
+    {
+        const double M_gas_rem = std::max(0.0, M_cloud0 - M_tot_actual);
+        double T_com = 0.0;
+        double vir_tot = 0.0;  // virial Clausius sum: sum_b m_b |r_b . (-grad Phi_tot)|
+        // Radial shell approximation for stellar self-gravity + exact Plummer gas Clausius virial
+        struct RBin { double r; int idx; };
+        std::vector<RBin> rb(N_bin);
+        for (int b = 0; b < N_bin; b++) {
+            const double r2 = coms[b].x[0]*coms[b].x[0] + coms[b].x[1]*coms[b].x[1] + coms[b].x[2]*coms[b].x[2];
+            rb[b] = {std::sqrt(r2), b};
+            T_com += 0.5 * coms[b].m_bin * (coms[b].v[0]*coms[b].v[0] + coms[b].v[1]*coms[b].v[1] + coms[b].v[2]*coms[b].v[2]);
+        }
+        std::sort(rb.begin(), rb.end(), [](const RBin& a, const RBin& b) { return a.r < b.r; });
+        double m_enc = 0.0;
+        for (int k = 0; k < N_bin; k++) {
+            const int b = rb[k].idx;
+            const double r = std::max(rb[k].r, 1e-6);
+            const double r2 = r * r;
+            const double ag2 = a_gas_pc * a_gas_pc;
+            // Clausius virial 2 T_vir = sum_b m_b r_b |a_rad(r_b)| = sum_b G m_b [ M_star(<r)/r + M_gas_rem r^2 / (r^2 + a_gas^2)^{3/2} ]
+            const double vir_star = G_ASTRO * coms[b].m_bin * (m_enc + 0.5 * coms[b].m_bin) / r;
+            const double vir_gas  = G_ASTRO * coms[b].m_bin * M_gas_rem * r2 / std::pow(r2 + ag2, 1.5);
+            vir_tot += vir_star + vir_gas;
+            m_enc += coms[b].m_bin;
+        }
+        // Q_subvirial = 0.50 corresponds to exact virial equilibrium 2 T_com = vir_tot => T_com = Q_subvirial * vir_tot
+        const double T_target = Q_subvirial * vir_tot;
+        const double v_scale = (T_com > 0.0) ? std::sqrt(T_target / T_com) : 1.0;
+        for (int b = 0; b < N_bin; b++) {
+            coms[b].v[0] *= v_scale;
+            coms[b].v[1] *= v_scale;
+            coms[b].v[2] *= v_scale;
+        }
     }
 
     // Build ordered StarBirth array (2 * N_bin stars, grouped cleanly into `n_batches` batches)
@@ -617,17 +656,17 @@ int main(int argc, char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 #endif
 
-    // CLI overrides: ./gas_expulsion_driver [out_dir] [N_stars=32768] [dt_host_myr=0.0025] [t_end_myr=5.0]
+    // CLI overrides: ./gas_expulsion_driver [out_dir] [N_stars=32768] [dt_host_myr=0.00125] [t_end_myr=5.0]
     const std::string out_dir = (argc > 1) ? argv[1] : "/ptmp/uli/rumi-paper-out/app3_gas_expulsion";
     const int N_tot           = (argc > 2) ? std::atoi(argv[2]) : 32768;
-    const double dt_host_myr  = (argc > 3) ? std::atof(argv[3]) : 0.0025;
+    const double dt_host_myr  = (argc > 3) ? std::atof(argv[3]) : 0.00125;
     const double t_end_myr    = (argc > 4) ? std::atof(argv[4]) : 5.0;
 
     const int n_batches       = 10;
     const double M_cloud0     = 6.0e4;
     const double eps_star     = 0.30;
-    const double a_gas_pc     = 0.35;
-    const double Q_subvirial  = 0.30;
+    const double a_gas_pc     = 0.20;
+    const double Q_subvirial  = 0.50;
     const double dt_code      = dt_host_myr / TU_MYR;
 
     if (mpi_rank == 0) {
@@ -831,13 +870,32 @@ int main(int argc, char** argv) {
         fts.open(out_dir + "/timeseries.tsv");
         fts << "# step\tt_myr\tn_alive\tM_star\tM_gas\tf_bound\tr_h_bound_pc\tr_h_all_pc\t"
                "E_bodies\tE_books\tW_kick\tE_set\tE_ref\trel_ledger_err\t"
-               "E_escape\tE_gw\tE_merge\tE_sse\tE_pn\tE_sd\tE_tidal\tn_mergers_cum\twall_s\n";
+               "E_escape\tE_gw\tE_merge\tE_sse\tE_pn\tE_sd\tE_tidal\tn_mergers_cum\twall_s\tdP_over_M_kms\tdL_over_L0\n";
         fmerg.open(out_dir + "/mergers.tsv");
         fmerg << "# step\tt_myr\tkept_id\tgone_id\tm_product\n";
     }
 
     int total_mergers_cum = 0;
     double M_gas_at_1myr = M_cloud0 * (1.0 - eps_star);
+    double P_kick_cum[3] = {0.0, 0.0, 0.0};
+    double P_set_cum[3]  = {0.0, 0.0, 0.0};
+    double L_set_cum[3]  = {0.0, 0.0, 0.0};
+    double L_ref_mag     = 0.0;
+    // Account for batch 0 initial P_set, L_set
+    {
+        m_buf.resize(n_active_slots);
+        x_buf.resize(3 * (size_t)n_active_slots);
+        v_buf.resize(3 * (size_t)n_active_slots);
+        rumi_lib::get_state(m_buf.data(), x_buf.data(), v_buf.data());
+        for (int s = 0; s < n_active_slots; s++) {
+            if (m_buf[s] <= 0.0) continue;
+            for (int c = 0; c < 3; c++) P_set_cum[c] += m_buf[s] * v_buf[3*s+c];
+            L_set_cum[0] += m_buf[s] * (x_buf[3*s+1]*v_buf[3*s+2] - x_buf[3*s+2]*v_buf[3*s+1]);
+            L_set_cum[1] += m_buf[s] * (x_buf[3*s+2]*v_buf[3*s+0] - x_buf[3*s+0]*v_buf[3*s+2]);
+            L_set_cum[2] += m_buf[s] * (x_buf[3*s+0]*v_buf[3*s+1] - x_buf[3*s+1]*v_buf[3*s+0]);
+        }
+        L_ref_mag = std::max(1.0, std::sqrt(L_set_cum[0]*L_set_cum[0] + L_set_cum[1]*L_set_cum[1] + L_set_cum[2]*L_set_cum[2]));
+    }
     const auto t_wall_start = std::chrono::steady_clock::now();
 
     auto log_diagnostics = [&](int step, double t_myr) {
@@ -857,7 +915,27 @@ int main(int argc, char** argv) {
 
         if (mpi_rank == 0) {
             double M_star_now = 0.0;
-            for (int s = 0; s < n_active_slots; s++) if (m_buf[s] > 0.0) M_star_now += m_buf[s];
+            double Px = 0.0, Py = 0.0, Pz = 0.0, Lx = 0.0, Ly = 0.0, Lz = 0.0;
+            for (int s = 0; s < n_active_slots; s++) {
+                if (m_buf[s] <= 0.0) continue;
+                M_star_now += m_buf[s];
+                Px += m_buf[s] * v_buf[3*s];
+                Py += m_buf[s] * v_buf[3*s+1];
+                Pz += m_buf[s] * v_buf[3*s+2];
+                Lx += m_buf[s] * (x_buf[3*s+1]*v_buf[3*s+2] - x_buf[3*s+2]*v_buf[3*s+1]);
+                Ly += m_buf[s] * (x_buf[3*s+2]*v_buf[3*s+0] - x_buf[3*s+0]*v_buf[3*s+2]);
+                Lz += m_buf[s] * (x_buf[3*s+0]*v_buf[3*s+1] - x_buf[3*s+1]*v_buf[3*s+0]);
+            }
+            const double dPx = Px - P_set_cum[0] - P_kick_cum[0];
+            const double dPy = Py - P_set_cum[1] - P_kick_cum[1];
+            const double dPz = Pz - P_set_cum[2] - P_kick_cum[2];
+            const double dP_over_M = std::sqrt(dPx*dPx + dPy*dPy + dPz*dPz) / std::max(1.0, M_star_now);
+            // Central Plummer gas exerts zero torque r x a_gas(r) = 0 about the origin!
+            const double dLx = Lx - L_set_cum[0];
+            const double dLy = Ly - L_set_cum[1];
+            const double dLz = Lz - L_set_cum[2];
+            const double dL_over_L0 = std::sqrt(dLx*dLx + dLy*dLy + dLz*dLz) / std::max(1.0, L_ref_mag);
+
             const double M_gas_now = gas_mass_msun(t_myr, M_cloud0, M_spawned_cum, M_gas_at_1myr);
             const BoundDiag bd = compute_bound_diagnostics(n_active_slots, m_buf.data(), x_buf.data(), v_buf.data(),
                                                            M_gas_now, a_gas_pc);
@@ -870,7 +948,8 @@ int main(int argc, char** argv) {
                 << E_ref << "\t" << rel_err << "\t"
                 << bk[0] << "\t" << bk[1] << "\t" << bk[2] << "\t" << bk[3] << "\t"
                 << bk[4] << "\t" << bk[5] << "\t" << bk[6] << "\t"
-                << total_mergers_cum << "\t" << wall_s << "\n";
+                << total_mergers_cum << "\t" << wall_s << "\t"
+                << dP_over_M << "\t" << dL_over_L0 << "\n";
             fts.flush();
 
             if (step % 40 == 0 || step == n_steps_total) {
@@ -928,6 +1007,10 @@ int main(int argc, char** argv) {
             rumi_lib::get_state(m_buf.data(), x_buf.data(), v_buf.data());
             if (mpi_rank == 0) {
                 compute_gas_kick(n_active_slots, m_buf.data(), x_buf.data(), M_gas_prev, a_gas_pc, 0.5 * dt_code, dv_buf);
+                for (int s = 0; s < n_active_slots; s++) {
+                    if (m_buf[s] <= 0.0) continue;
+                    for (int c = 0; c < 3; c++) P_kick_cum[c] += m_buf[s] * dv_buf[3*s+c];
+                }
             }
             rumi_lib::kick(mpi_rank == 0 ? dv_buf.data() : nullptr);
         }
@@ -974,6 +1057,10 @@ int main(int argc, char** argv) {
             rumi_lib::get_state(m_buf.data(), x_buf.data(), v_buf.data());
             if (mpi_rank == 0) {
                 compute_gas_kick(n_active_slots, m_buf.data(), x_buf.data(), M_gas_now, a_gas_pc, 0.5 * dt_code, dv_buf);
+                for (int s = 0; s < n_active_slots; s++) {
+                    if (m_buf[s] <= 0.0) continue;
+                    for (int c = 0; c < 3; c++) P_kick_cum[c] += m_buf[s] * dv_buf[3*s+c];
+                }
             }
             rumi_lib::kick(mpi_rank == 0 ? dv_buf.data() : nullptr);
         }
@@ -1000,6 +1087,12 @@ int main(int argc, char** argv) {
                 stellar_mass_radius_at_age(slot_mzams[cidx], age, mt, rt, kwt);
                 // Only apply monotone mass loss
                 if (mt < m_buf[s] - 1e-7) {
+                    const double dm = mt - m_buf[s];
+                    // Isotropic wind mass loss at star's velocity removes linear & angular momentum dm * v, dm * (r x v)
+                    for (int c = 0; c < 3; c++) P_set_cum[c] += dm * v_buf[3*s+c];
+                    L_set_cum[0] += dm * (x_buf[3*s+1]*v_buf[3*s+2] - x_buf[3*s+2]*v_buf[3*s+1]);
+                    L_set_cum[1] += dm * (x_buf[3*s+2]*v_buf[3*s+0] - x_buf[3*s+0]*v_buf[3*s+2]);
+                    L_set_cum[2] += dm * (x_buf[3*s+0]*v_buf[3*s+1] - x_buf[3*s+1]*v_buf[3*s+0]);
                     m_upd[s] = mt;
                     r_upd[s] = rt;
                     slot_kw_cur[cidx] = kwt;
@@ -1022,7 +1115,17 @@ int main(int argc, char** argv) {
 
         // 5. Phase 1 sequential star-formation spawning: batches 1..9 over 0 < t <= 0.5 Myr
         if (next_batch < n_batches && step % spawn_stride == 0 && step <= steps_phase1) {
-            do_spawn_batch(next_batch++, t_now_myr);
+            const int b_id = next_batch++;
+            for (size_t cidx = 0; cidx < catalog.size(); cidx++) {
+                if (catalog[cidx].batch != b_id) continue;
+                const auto& sb = catalog[cidx];
+                for (int c = 0; c < 3; c++) P_set_cum[c] += sb.m_zams * sb.v0[c];
+                L_set_cum[0] += sb.m_zams * (sb.x0[1]*sb.v0[2] - sb.x0[2]*sb.v0[1]);
+                L_set_cum[1] += sb.m_zams * (sb.x0[2]*sb.v0[0] - sb.x0[0]*sb.v0[2]);
+                L_set_cum[2] += sb.m_zams * (sb.x0[0]*sb.v0[1] - sb.x0[1]*sb.v0[0]);
+            }
+            L_ref_mag = std::max(L_ref_mag, std::sqrt(L_set_cum[0]*L_set_cum[0] + L_set_cum[1]*L_set_cum[1] + L_set_cum[2]*L_set_cum[2]));
+            do_spawn_batch(b_id, t_now_myr);
             if (next_batch == n_batches) {
                 M_gas_at_1myr = std::max(0.0, M_cloud0 - M_spawned_cum);
                 dump_snapshot("t0p5_spawned", t_now_myr);

@@ -31,7 +31,7 @@ def spec(X, B):
         "const double* Mc = &M(ch, 0);",
         "addR(Mp, nn, mm, v);",
         include_stop=True,
-        start_after='Kokkos::parallel_for("fmm_m2m", Kokkos::RangePolicy<>(c0, c1)',
+        start_after="reg_pos(cz(ch, 0) - cz(c, 0), cz(ch, 1) - cz(c, 1), cz(ch, 2) - cz(c, 2), p, Y);",
         suffix="}\n",
     )
     X.block(
@@ -48,7 +48,7 @@ def spec(X, B):
         "for (int qn = 0; qn <= p; qn++)",
         "addR(Lc, qn, r, v);",
         include_stop=True,
-        start_after='Kokkos::parallel_for("fmm_l2l", Kokkos::RangePolicy<>(c0, c1)',
+        start_after="reg_pos(cz(c, 0) - cz(pa, 0), cz(c, 1) - cz(pa, 1), cz(c, 2) - cz(pa, 2), p, Y);",
         suffix="}\n",
     )
     X.block(
@@ -61,14 +61,14 @@ def spec(X, B):
     X.block(
         "ext_l2p_body.inc",
         "src/gravity/fmm.cpp",
-        "// Pass-1 L2P solid-harmonic gradient contraction",
+        "// Pass-1 L2P half-range real solid-harmonic gradient contraction",
         "// end_ext_l2p_body",
         include_stop=False,
     )
     X.block(
         "ext_grad_diag.inc",
         "src/gravity/fmm.cpp",
-        "double hxx = 0.0, hxy = 0.0, hxz = 0.0",
+        "double hxx, hxy, hxz, hyy, hyz, hzz;",
         "gz(k) = fac * (hxz * akx + hyz * aky + hzz * akz);",
         include_stop=True,
         start_after='Kokkos::parallel_for("fmm_grad_diag"',

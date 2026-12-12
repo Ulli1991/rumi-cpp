@@ -1,0 +1,90 @@
+# ===========================================================================
+# RUMI++ Code Paper — SIM-APP1-FMM (Sec. 5.1, Figures 5-6):
+# Mandatory Identical-IC Twin of SIM-APP1 with Conservative Solid-Harmonic FMM(12,6)
+# - Bit-identical PLUMMER_SEED = 42 initial condition to `config_sim_app1_ymc_65k_n2.txt`!
+# - Integrates field gravity with `USE_FMM = true, FMM_THRESHOLD = 16384,
+#   FMM_HHS_MODE = depth0_slow, FMM_ORDER = 12, FMM_GRAD_ORDER = 6` + Round-3 FMM-jerk
+#   to prove `FMM(12,6) == Pure N^2` across core collapse, mass segregation, VMS runaway,
+#   and spinning BH-BH GW mergers!
+# ===========================================================================
+
+TEST_CASE             = plummer
+TOTAL_TIME_MYR        = 15.0
+DT_MAX_MYR            = 1.0e-3
+PRESET                = production
+
+# ---- Star cluster (Bit-identical ZAMS Kroupa Seed 42!) ----
+PLUMMER_N             = 65536
+PLUMMER_M_TOTAL       = 3.84e4
+PLUMMER_R_HALF        = 0.40
+PLUMMER_MASS_DIST     = kroupa
+PLUMMER_AGE_GYR       = 0.0
+PLUMMER_METALLICITY   = 0.001
+PLUMMER_SEED          = 42
+REMOVE_BH             = false
+
+# ---- 50% Primordial binaries ----
+BINARY_FRAC           = 0.50
+BINARY_POP            = flatq_massive
+BINARY_A_MIN_AU       = 0.05
+BINARY_A_MAX_AU       = 100.0
+R_BREAK_AU            = 400.0
+
+# ---- Field Gravity: Conservative FMM(12,6) depth0_slow Twin ----
+USE_FMM               = true
+FMM_THRESHOLD         = 16384
+FMM_HHS_MODE          = depth0_slow
+FMM_ORDER             = 12
+FMM_GRAD_ORDER        = 6
+FMM_THETA             = 0.5
+FMM_N_LEAF            = 128
+FMM_MIN_FAR_SEP_PC    = 0.05
+FMM_POTENTIAL         = on
+HHS_CC                = true
+HHS_CC_MIN            = 32
+
+# ---- Collisional & GPU MSTAR regularisation ----
+COLLISIONAL           = true
+SOFTENING_PC          = 0.0
+PN_ORDER              = 63
+MSTAR_THRESHOLD       = 9
+MSTAR_TIDAL_JOIN      = true
+FLYBY_CM_VELOCITY     = true
+TIDAL_FLOOR_ADAPT     = true
+
+# ---- Stellar evolution (Vink + Fryer Delayed + Strong PPISN) ----
+SSE_ENABLED           = true
+SSE_METALLICITY       = 0.001
+SSE_WIND_MODEL        = VINK
+SSE_REMNANT_MODEL     = FRYER_DELAYED
+SSE_PPISN_MODEL       = STRONG
+SSE_ECSN_MODEL        = ON
+SSE_MXNS              = 2.5
+SSE_FLBV              = 1.5
+SSE_NATAL_KICKS       = hobbs
+
+# ---- Collisions, TDEs & GW recoil ----
+COLL_MASS_LOSS_C      = 0.1
+TDE_ACCRETION_FRACTION = 0.5
+BH_MERGE_RADIUS       = total
+GW_CENSUS_TGW_MYR     = 13800
+
+# ---- Logarithmic halo galactic tidal field ----
+TIDAL_FIELD           = loghalo
+GALAXY_R_PC           = 8000.0
+GALAXY_VC_KMS         = 220.0
+GALAXY_RC_PC          = 0.0
+GALAXY_MASS_MSUN      = 0.0
+R_ESCAPE_RJ           = 2.0
+
+# ---- Output & HDF5 Checkpointing ----
+PRINT_INTERVAL        = 10
+PROFILING             = on
+RESTART_INTERVAL      = 100
+WALLTIME_LIMIT        = 23.5
+RESTART_DIR           = restarts
+RESTART_FILE          = auto
+RESTART_KEEP          = 3
+SNAPSHOT_INTERVAL     = 50
+SNAPSHOT_DIR          = snapshots
+CLUSTER_DIAG_INTERVAL = 10

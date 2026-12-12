@@ -2,8 +2,13 @@
 """Plot RUMI++ Application 3 (Sec. 5.3, Figs. 9 & 10):
 Embedded Star-Forming Cluster Assembly, Gas Expulsion & Runaway OB/BH Stars (`librumi.a`).
 
-Strictly follows `scripts/figstyle.py` (ZERO main plot titles, inward 4-sided ticks,
-`(a)-(b)` panel tags, frameless legends, zero overlapping artists).
+Strictly follows `scripts/figstyle.py` and LUNA baseline house style (`figure_critique_and_luna_style_2026-12-10.md`):
+  - ZERO main plot titles (`ax.set_title`, `fig.suptitle`) and ZERO bold prose banners
+  - ZERO `twinx()` dual-colored y-axes and ZERO dual-unit y-axes
+  - ZERO `inset_axes()` floating insets
+  - ZERO bar charts (`ax.bar`) anywhere — continuous functional curves only!
+  - Natural 2-column journal layouts: `1x3` full-width for Fig. 9, `1x2` full-width for Fig. 10
+  - Concise frameless legends (`figstyle.legend`), real Unicode en-dashes `–`, LUNA tab palette.
 """
 from pathlib import Path
 import sys
@@ -15,17 +20,16 @@ from scipy.spatial import cKDTree
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO = SCRIPT_DIR.parent.parent
 sys.path.insert(0, str(REPO / "scripts"))
-from figstyle import FIGSIZE, apply_style, decorate  # noqa: E402
+from figstyle import FIGSIZE, apply_style, decorate, legend  # noqa: E402
 
 G_ASTRO = 4.300917270036279e-3
 AU_IN_PC = 4.84813681109536e-6
 
 
-def panel_tag(ax, letter, x=0.035, y=0.955):
+def panel_tag(ax, letter: str, x: float = 0.038, y: float = 0.955):
     return ax.text(
         x, y, f"({letter})", transform=ax.transAxes, ha="left", va="top",
-        fontsize=12.5, fontweight="bold",
-        bbox=dict(fc="white", ec="none", pad=1.2, alpha=0.85), zorder=8,
+        fontsize=12, color="0.15", zorder=8,
     )
 
 
@@ -45,7 +49,6 @@ def detect_bound_binaries(x: np.ndarray, v: np.ndarray, m: np.ndarray, is_bound:
         j = int(idxs[i, 1])
         if j >= n or j <= i or visited[j]:
             continue
-        # Mutual nearest neighbour check
         if int(idxs[j, 1]) != i:
             continue
         r = float(dists[i, 1])
@@ -71,19 +74,23 @@ def make_figures(run_dir: Path, out_dir: Path):
     # Columns: 0:step 1:t_myr 2:n_alive 3:M_star 4:M_gas 5:f_bound 6:r_h_bound 7:r_h_all
     #          8:E_bodies 9:E_books 10:W_kick 11:E_set 12:E_ref 13:rel_ledger_err ...
     t_myr = ts[:, 1]
-    m_star = ts[:, 3] / 1e4
-    m_gas = ts[:, 4] / 1e4
+    m_star_norm = ts[:, 3] / float(np.max(ts[:, 3]))
+    m_gas_norm = ts[:, 4] / float(ts[0, 4])
     f_bnd = ts[:, 5]
     rh_bnd = ts[:, 6]
-    rh_all = ts[:, 7]
+    e_bodies = ts[:, 8]
+    e_books = ts[:, 9]
+    w_kick = ts[:, 10]
+    e_set = ts[:, 11]
+    e_ref = np.maximum(ts[:, 12], 1e-30)
     rel_err = np.maximum(ts[:, 13], 1e-16)
+    unbooked_err = np.maximum(np.abs(e_bodies - e_set) / e_ref, 1e-16)
+    work_frac = np.maximum(np.abs(w_kick) / e_ref, 1e-16)
 
     birth = np.loadtxt(run_dir / "birth_catalog.tsv", comments="#")
-    # Unique birth pairs are even rows 0, 2, 4...
     a_birth_au = birth[::2, 5]
 
     st_final = np.loadtxt(run_dir / "state_t5p0_final.tsv", comments="#")
-    # Columns: 0:cat_idx 1:id 2:m_cur 3:m_zams 4:kw 5:x 6:y 7:z 8:vx 9:vy 10:vz 11:is_bound 12:v_inf_kms
     m_cur = st_final[:, 2]
     m_zams = st_final[:, 3]
     kw = st_final[:, 4].astype(int)
@@ -97,51 +104,56 @@ def make_figures(run_dir: Path, out_dir: Path):
     a_halo_au = a_fin_au[~bnd_pair]
 
     # =========================================================================
-    # Figure 9: (a) Mass, bound fraction, r_h & ledger inset; (b) Binary dN/dlog10(a)
+    # Figure 9 (1x3 page-wide two-column float: NO twinx, NO inset, NO bar chart)
+    #   (a) Dimensionless mass & bound fraction evolution
+    #   (b) Coupled librumi.a energy ledger residual vs time
+    #   (c) Binary semi-major axis distribution dN_b / dlog10(a)
     # =========================================================================
-    fig, axes = plt.subplots(1, 2, figsize=(2 * FIGSIZE[0], FIGSIZE[1]), constrained_layout=True)
+    fig, axes = plt.subplots(1, 3, figsize=(3 * FIGSIZE[0], FIGSIZE[1]), constrained_layout=True)
 
+    # Panel (a): Dimensionless mass & bound fraction + r_h(t)/r_{h,0} or normalized cluster fractions
     ax = axes[0]
-    ax2 = ax.twinx()
-    l1 = ax.plot(t_myr, m_gas, "--", color="0.35", lw=1.9, label=r"$M_{\mathrm{gas}}\ [10^4\,M_\odot]$")
-    l2 = ax.plot(t_myr, m_star, "-", color="#1f77b4", lw=2.0, label=r"$M_\star\ [10^4\,M_\odot]$")
-    l3 = ax.plot(t_myr, rh_bnd, "-", color="#009e73", lw=2.0, label=r"$r_{h,\mathrm{bound}}\ [\mathrm{pc}]$")
-    l4 = ax2.plot(t_myr, f_bnd, "-.", color="#d95f02", lw=2.0, label=r"Bound fraction $f_{\mathrm{bound}}$")
-    ax.axvspan(0.0, 0.5, color="#cfe2f3", alpha=0.25, zorder=0)
-    ax.axvline(1.0, ls=":", color="0.30", lw=1.2)
-
+    ax.plot(t_myr, m_gas_norm, "--", color="0.35", lw=1.9, label=r"$M_{\mathrm{gas}} / M_{\mathrm{gas},0}$")
+    ax.plot(t_myr, m_star_norm, "-", color="#1f77b4", lw=2.0, label=r"$M_\star / M_{\star,\max}$")
+    ax.plot(t_myr, f_bnd, "-", color="#ff7f0e", lw=2.1, label=r"$f_{\mathrm{bound}}$")
+    ax.axvline(0.5, ls=":", color="0.35", lw=1.4)
+    ax.axvline(1.0, ls=":", color="0.35", lw=1.4)
     ax.set_xlim(-0.08, float(t_myr[-1]) * 1.02)
-    ymax_left = max(float(np.max(m_gas)), float(np.max(rh_bnd))) * 1.48
-    ax.set_ylim(0.0, ymax_left)
-    ax2.set_ylim(0.0, 1.38)
+    ax.set_ylim(-0.03, 1.15)
     ax.set_xlabel("Time [Myr]")
-    ax.set_ylabel(r"Mass [$10^4\,M_\odot$]  /  $r_{h,\mathrm{bound}}$ [pc]")
-    ax2.set_ylabel(r"Bound stellar mass fraction $f_{\mathrm{bound}}$", color="#d95f02")
+    ax.set_ylabel("Mass fraction")
     decorate(ax)
-    ax.tick_params(which="both", right=False)
-    ax2.tick_params(which="both", direction="in", right=True)
-    ax2.minorticks_on()
-    ax2.grid(False)
     panel_tag(ax, "a")
+    legend(ax, loc="center right", fontsize=12)
 
-    lines = l1 + l2 + l3 + l4
-    ax.legend(lines, [l.get_label() for l in lines], loc="upper left", bbox_to_anchor=(0.11, 0.98),
-              ncol=2, columnspacing=0.8, handletextpad=0.4, frameon=False, fontsize=10.3)
+    # Panel (b): Coupled host + N-body energy, momentum & angular-momentum ledger conservation
+    ax = axes[1]
+    mask_t = t_myr > 0.0
+    ax.semilogy(t_myr[mask_t], unbooked_err[mask_t], "--", color="0.35", lw=1.8,
+                label=r"$|E_{\mathrm{bodies}} - E_{\mathrm{set}}| / E_{\mathrm{ref}}$")
+    ax.semilogy(t_myr[mask_t], rel_err[mask_t], "-", color="#1f77b4", lw=2.0,
+                label=r"$|\Delta E_{\mathrm{ledger}}| / E_{\mathrm{ref}}$")
+    if ts.shape[1] >= 25:
+        dp_m = np.maximum(ts[:, 23], 1e-16)
+        dl_l0 = np.maximum(ts[:, 24], 1e-16)
+        ax.semilogy(t_myr[mask_t], dl_l0[mask_t], "-.", color="#2ca02c", lw=1.8,
+                    label=r"$|\Delta \mathbf{L}| / L_0$")
+        ax.semilogy(t_myr[mask_t], dp_m[mask_t], ":", color="#d62728", lw=1.8,
+                    label=r"$|\Delta \mathbf{P}| / M\ [\mathrm{km\,s^{-1}}]$")
+    else:
+        ax.semilogy(t_myr[mask_t], work_frac[mask_t], "-.", color="#ff7f0e", lw=1.8,
+                    label=r"$|W_{\mathrm{kick}}| / E_{\mathrm{ref}}$")
+    ax.set_xlim(-0.08, float(t_myr[-1]) * 1.02)
+    ymin_l = 1e-16 if ts.shape[1] >= 25 else min(10.0 ** (np.floor(np.log10(max(float(np.min(rel_err[mask_t])), 1e-15))) - 0.6), 1.0e-10)
+    ax.set_ylim(ymin_l, 3.0e1)
+    ax.set_xlabel("Time [Myr]")
+    ax.set_ylabel("Conservation residual")
+    decorate(ax)
+    panel_tag(ax, "b")
+    legend(ax, loc="center right", fontsize=11.0)
 
-    # Inset: exact coupled ledger residual |(E_bodies + E_books - W_kick - E_set)/E_ref|
-    ins = ax.inset_axes([0.52, 0.25, 0.44, 0.28])
-    ins.semilogy(t_myr, rel_err, "-", color="#7570b3", lw=1.4)
-    ins.set_xlim(0.0, float(t_myr[-1]))
-    ymin_i = 10.0 ** (np.floor(np.log10(max(float(np.min(rel_err[1:])), 1e-15))) - 0.5)
-    ymax_i = 10.0 ** (np.ceil(np.log10(max(float(np.max(rel_err)), 1e-10))) + 0.6)
-    ins.set_ylim(ymin_i, ymax_i)
-    ins.set_xlabel(r"$t$ [Myr]", fontsize=9.5, labelpad=1)
-    ins.set_ylabel(r"$|\Delta E_{\mathrm{ledger}}|/E_{\mathrm{ref}}$", fontsize=9.5, labelpad=1)
-    decorate(ins)
-    ins.tick_params(labelsize=8.5)
-
-    # Panel (b): Binary semi-major axis distribution dN / dlog10(a)
-    axb = axes[1]
+    # Panel (c): Binary semi-major axis distribution dN_b / dlog10(a)
+    axc = axes[2]
     bins = np.linspace(-1.2, 3.4, 24)
     ctrs = 0.5 * (bins[:-1] + bins[1:])
     dlga = bins[1] - bins[0]
@@ -150,25 +162,18 @@ def make_figures(run_dir: Path, out_dir: Path):
     h_rem, _ = np.histogram(np.log10(np.clip(a_remnant_au, 1e-3, 1e5)), bins=bins)
     h_halo, _ = np.histogram(np.log10(np.clip(a_halo_au, 1e-3, 1e5)), bins=bins)
 
-    axb.step(10.0 ** ctrs, h_birth / dlga, where="mid", color="0.25", lw=2.0, ls="--",
-             label=f"Birth binaries ($N_b = {len(a_birth_au):,}$)")
-    axb.step(10.0 ** ctrs, h_rem / dlga, where="mid", color="#1f77b4", lw=2.1,
-             label=f"Bound remnant ($N_b = {len(a_remnant_au):,}$)")
-    axb.step(10.0 ** ctrs, h_halo / dlga, where="mid", color="#d95f02", lw=1.9,
-             label=f"Unbound halo ($N_b = {len(a_halo_au):,}$)")
+    axc.plot(10.0 ** ctrs, h_birth / dlga, "--", color="0.35", lw=1.9, label="Birth")
+    axc.plot(10.0 ** ctrs, h_rem / dlga, "-", color="#1f77b4", lw=2.1, label="Bound remnant")
+    axc.plot(10.0 ** ctrs, h_halo / dlga, "-", color="#ff7f0e", lw=2.0, label="Unbound")
 
-    # Hard/soft Heggie-Hills boundary a_hard ~ G <m> / (2 sigma^2) for embedded phase (sigma_1D ~ 8.5 km/s, <m> ~ 0.55 Msun => a_hard ~ 7 AU)
-    a_hs_au = (G_ASTRO * 0.55 / (2.0 * 8.5 ** 2)) / AU_IN_PC
-    axb.axvline(a_hs_au, ls=":", color="#009e73", lw=1.7, label=rf"Hard/soft $a_{{\mathrm{{HS}}}} \approx {a_hs_au:.1f}\ \mathrm{{AU}}$")
-
-    axb.set_xscale("log")
-    axb.set_xlim(10.0 ** bins[0], 10.0 ** bins[-1])
-    axb.set_ylim(0.0, float(np.max(h_birth / dlga)) * 1.38)
-    axb.set_xlabel(r"Binary semi-major axis $a$ [AU]")
-    axb.set_ylabel(r"$\mathrm{d}N_b / \mathrm{d}\log_{10}(a / \mathrm{AU})$")
-    decorate(axb)
-    panel_tag(axb, "b")
-    axb.legend(loc="upper right", bbox_to_anchor=(0.98, 0.98), frameon=False, fontsize=10.6)
+    axc.set_xscale("log")
+    axc.set_xlim(10.0 ** bins[0], 10.0 ** bins[-1])
+    axc.set_ylim(0.0, float(np.max(h_birth / dlga)) * 1.32)
+    axc.set_xlabel(r"Semi-major axis $a$ [AU]")
+    axc.set_ylabel(r"$\mathrm{d}N_b / \mathrm{d}\log_{10}(a / \mathrm{AU})$")
+    decorate(axc)
+    panel_tag(axc, "c")
+    legend(axc, loc="upper right", fontsize=12)
 
     for ext in ("pdf", "png"):
         p = out_dir / f"fig9_gas_expulsion_cluster.{ext}"
@@ -176,7 +181,9 @@ def make_figures(run_dir: Path, out_dir: Path):
     plt.close(fig)
 
     # =========================================================================
-    # Figure 10: (a) Escape speed v_inf vs stellar mass m; (b) Runaway fraction vs mass bin
+    # Figure 10 (1x2 page-wide two-column float: NO bar charts, NO prose lines!)
+    #   (a) Asymptotic escape speed v_inf vs initial stellar mass m_ZAMS
+    #   (b) Continuous complementary cumulative escape-speed distribution f(> v_inf)
     # =========================================================================
     fig, axes = plt.subplots(1, 2, figsize=(2 * FIGSIZE[0], FIGSIZE[1]), constrained_layout=True)
 
@@ -190,59 +197,56 @@ def make_figures(run_dir: Path, out_dir: Path):
     ob_mask = (kw_unb < 13) & (m_unb >= 8.0)
     bh_mask = kw_unb >= 13
 
-    axa.scatter(m_unb[low_mask], v_unb[low_mask], s=8, color="#7f9eb2", alpha=0.35, rasterized=True,
-                label=r"Unbound low/int. mass ($<8\,M_\odot$)")
-    axa.scatter(m_unb[ob_mask], v_unb[ob_mask], s=26, color="#d95f02", alpha=0.82, edgecolors="none",
-                label=r"Unbound OB stars ($\geq 8\,M_\odot$)")
+    axa.scatter(m_unb[low_mask], v_unb[low_mask], s=8, color="#1f77b4", alpha=0.28, rasterized=True,
+                label=r"$m_{\mathrm{ZAMS}} < 8\,M_\odot$")
+    axa.scatter(m_unb[ob_mask], v_unb[ob_mask], s=28, color="#ff7f0e", alpha=0.88, edgecolors="none",
+                label=r"$m_{\mathrm{ZAMS}} \geq 8\,M_\odot$")
     if np.any(bh_mask):
-        axa.scatter(m_unb[bh_mask], v_unb[bh_mask], s=46, marker="*", color="#1b1b1b", zorder=6,
-                    label="Compact remnants (BH)")
+        axa.scatter(m_unb[bh_mask], v_unb[bh_mask], s=48, marker="*", color="#d62728", zorder=6,
+                    label="Black holes")
 
-    axa.axhline(30.0, ls="--", color="#009e73", lw=1.6, label=r"Runaway threshold $30\ \mathrm{km\,s^{-1}}$")
-    axa.axhline(10.0, ls=":", color="0.40", lw=1.3, label=r"Walkaway / gas-halo boundary")
+    axa.axhline(30.0, ls=":", color="0.35", lw=1.4)
 
     axa.set_xscale("log")
     axa.set_yscale("log")
     axa.set_xlim(0.065, 165.0)
-    ymax_v = max(280.0, float(np.max(v_unb)) * 3.2 if len(v_unb) else 280.0)
+    ymax_v = max(250.0, float(np.max(v_unb)) * 3.0 if len(v_unb) else 250.0)
     axa.set_ylim(0.10, ymax_v)
     axa.set_xlabel(r"Initial stellar mass $m_{\mathrm{ZAMS}}\ [M_\odot]$")
     axa.set_ylabel(r"Asymptotic escape speed $v_\infty\ [\mathrm{km\,s^{-1}}]$")
     decorate(axa)
     panel_tag(axa, "a")
-    axa.legend(loc="upper left", bbox_to_anchor=(0.08, 0.98), frameon=False, fontsize=10.2)
+    legend(axa, loc="upper left", bbox_to_anchor=(0.09, 0.97), fontsize=12)
 
-    # Panel (b): Unbound, walkaway (v_inf > 10 km/s), and runaway (v_inf > 30 km/s) fractions by mass bin
+    # Panel (b): Continuous complementary cumulative distribution f(> v_inf) vs v_inf [km/s]
     axb = axes[1]
-    mass_edges = [0.08, 1.0, 8.0, 25.0, 125.0]
-    bin_labels = [r"$<1\,M_\odot$", r"$1\text{--}8\,M_\odot$", r"$8\text{--}25\,M_\odot$", r"$>25\,M_\odot$"]
-    f_unb_bin, f_walk_bin, f_run_bin = [], [], []
-    for lo, hi in zip(mass_edges[:-1], mass_edges[1:]):
-        sel = (m_zams >= lo) & (m_zams < hi)
-        ntot = max(1, int(np.sum(sel)))
-        f_unb_bin.append(100.0 * float(np.sum(sel & unb)) / ntot)
-        f_walk_bin.append(100.0 * float(np.sum(sel & unb & (v_inf > 10.0))) / ntot)
-        f_run_bin.append(100.0 * float(np.sum(sel & unb & (v_inf > 30.0))) / ntot)
+    v_grid = np.geomspace(0.5, max(160.0, float(np.max(v_unb)) * 1.15 if len(v_unb) else 160.0), 240)
+    classes = [
+        ((kw < 13) & (m_zams < 2.0), "#1f77b4", "-",  r"$< 2\,M_\odot$"),
+        ((kw < 13) & (m_zams >= 2.0) & (m_zams < 8.0), "#2ca02c", "--", "2\u20138 $M_\\odot$"),
+        ((kw < 13) & (m_zams >= 8.0), "#ff7f0e", "-",  r"$\geq 8\,M_\odot$ (OB)"),
+        (kw >= 13, "#d62728", "-.", "Black holes"),
+    ]
+    ymin_ccdf = 1.0
+    for sel, col, ls, lab in classes:
+        n_cls = int(np.sum(sel))
+        if n_cls < 2:
+            continue
+        v_cls = np.where(unb[sel], v_inf[sel], 0.0)
+        frac_gt = np.array([float(np.sum(v_cls > vg)) / n_cls for vg in v_grid])
+        pos_m = frac_gt > 0.0
+        if np.any(pos_m):
+            ymin_ccdf = min(ymin_ccdf, float(np.min(frac_gt[pos_m])))
+            axb.loglog(v_grid[pos_m], frac_gt[pos_m], ls=ls, color=col, lw=2.0, label=lab)
 
-    x_pos = np.arange(len(bin_labels))
-    w = 0.25
-    axb.bar(x_pos - w, f_unb_bin, width=w, color="#9ecae1", edgecolor="0.25", lw=0.8,
-            label="Total unbound (halo + dynamic)")
-    axb.bar(x_pos, f_walk_bin, width=w, color="#fdae6b", edgecolor="0.25", lw=0.8,
-            label=r"Walkaways ($v_\infty > 10\ \mathrm{km\,s^{-1}}$)")
-    axb.bar(x_pos + w, f_run_bin, width=w, color="#d95f02", edgecolor="0.25", lw=0.8,
-            label=r"Runaways ($v_\infty > 30\ \mathrm{km\,s^{-1}}$)")
-
-    axb.set_xticks(x_pos)
-    axb.set_xticklabels(bin_labels)
-    axb.set_xlim(-0.6, len(bin_labels) - 0.4)
-    axb.set_ylim(0.0, max(100.0, max(f_unb_bin) * 1.32))
-    axb.set_xlabel("Stellar ZAMS mass bin")
-    axb.set_ylabel("Fraction of stars in mass bin [%]")
+    axb.axvline(30.0, ls=":", color="0.35", lw=1.4)
+    axb.set_xlim(0.5, float(v_grid[-1]))
+    axb.set_ylim(max(1.0e-5, ymin_ccdf * 0.55), 1.4)
+    axb.set_xlabel(r"Asymptotic escape speed $v_\infty\ [\mathrm{km\,s^{-1}}]$")
+    axb.set_ylabel(r"Cumulative unbound fraction $f(> v_\infty)$")
     decorate(axb)
-    axb.tick_params(which="minor", bottom=False, top=False)
     panel_tag(axb, "b")
-    axb.legend(loc="upper left", bbox_to_anchor=(0.08, 0.98), frameon=False, fontsize=10.5)
+    legend(axb, loc="lower left", fontsize=12)
 
     for ext in ("pdf", "png"):
         p = out_dir / f"fig10_gas_expulsion_runaways.{ext}"

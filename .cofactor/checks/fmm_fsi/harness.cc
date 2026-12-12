@@ -40,37 +40,37 @@ struct Dual {
     double v = 0.0, d = 0.0;
     constexpr Dual() = default;
     constexpr Dual(double v_, double d_ = 0.0) : v(v_), d(d_) {}
-    Dual operator+() const { return *this; }
-    Dual operator-() const { return {-v, -d}; }
-    Dual& operator+=(const Dual& o) { v += o.v; d += o.d; return *this; }
-    Dual& operator-=(const Dual& o) { v -= o.v; d -= o.d; return *this; }
-    Dual& operator*=(const Dual& o) { d = d * o.v + v * o.d; v *= o.v; return *this; }
-    Dual& operator/=(const Dual& o) { d = (d * o.v - v * o.d) / (o.v * o.v); v /= o.v; return *this; }
+    constexpr Dual operator+() const { return *this; }
+    constexpr Dual operator-() const { return {-v, -d}; }
+    constexpr Dual& operator+=(const Dual& o) { v += o.v; d += o.d; return *this; }
+    constexpr Dual& operator-=(const Dual& o) { v -= o.v; d -= o.d; return *this; }
+    constexpr Dual& operator*=(const Dual& o) { d = d * o.v + v * o.d; v *= o.v; return *this; }
+    constexpr Dual& operator/=(const Dual& o) { d = (d * o.v - v * o.d) / (o.v * o.v); v /= o.v; return *this; }
 };
-inline Dual operator+(Dual a, Dual b) { return a += b; }
-inline Dual operator+(double a, Dual b) { return Dual(a) += b; }
-inline Dual operator+(Dual a, double b) { return a += Dual(b); }
-inline Dual operator-(Dual a, Dual b) { return a -= b; }
-inline Dual operator-(double a, Dual b) { return Dual(a) -= b; }
-inline Dual operator-(Dual a, double b) { return a -= Dual(b); }
-inline Dual operator*(Dual a, Dual b) { return a *= b; }
-inline Dual operator*(double a, Dual b) { return Dual(a) *= b; }
-inline Dual operator*(Dual a, double b) { return a *= Dual(b); }
-inline Dual operator*(Dual a, int b) { return a *= Dual((double)b); }
-inline Dual operator*(int a, Dual b) { return Dual((double)a) *= b; }
-inline Dual operator/(Dual a, Dual b) { return a /= b; }
-inline Dual operator/(double a, Dual b) { return Dual(a) /= b; }
-inline Dual operator/(Dual a, double b) { return a /= Dual(b); }
-inline bool operator<(Dual a, Dual b)  { return a.v < b.v; }
-inline bool operator<(Dual a, double b) { return a.v < b; }
-inline bool operator>(Dual a, Dual b)  { return a.v > b.v; }
-inline bool operator>(Dual a, double b) { return a.v > b; }
-inline bool operator<=(Dual a, Dual b) { return a.v <= b.v; }
-inline bool operator>=(Dual a, Dual b) { return a.v >= b.v; }
-inline bool operator>=(Dual a, double b) { return a.v >= b; }
-inline bool operator==(Dual a, Dual b) { return a.v == b.v; }
-inline bool operator==(Dual a, double b) { return a.v == b; }
-inline bool operator!=(Dual a, Dual b) { return a.v != b.v; }
+constexpr Dual operator+(Dual a, Dual b) { return a += b; }
+constexpr Dual operator+(double a, Dual b) { return Dual(a) += b; }
+constexpr Dual operator+(Dual a, double b) { return a += Dual(b); }
+constexpr Dual operator-(Dual a, Dual b) { return a -= b; }
+constexpr Dual operator-(double a, Dual b) { return Dual(a) -= b; }
+constexpr Dual operator-(Dual a, double b) { return a -= Dual(b); }
+constexpr Dual operator*(Dual a, Dual b) { return a *= b; }
+constexpr Dual operator*(double a, Dual b) { return Dual(a) *= b; }
+constexpr Dual operator*(Dual a, double b) { return a *= Dual(b); }
+constexpr Dual operator*(Dual a, int b) { return a *= Dual((double)b); }
+constexpr Dual operator*(int a, Dual b) { return Dual((double)a) *= b; }
+constexpr Dual operator/(Dual a, Dual b) { return a /= b; }
+constexpr Dual operator/(double a, Dual b) { return Dual(a) /= b; }
+constexpr Dual operator/(Dual a, double b) { return a /= Dual(b); }
+constexpr bool operator<(Dual a, Dual b)  { return a.v < b.v; }
+constexpr bool operator<(Dual a, double b) { return a.v < b; }
+constexpr bool operator>(Dual a, Dual b)  { return a.v > b.v; }
+constexpr bool operator>(Dual a, double b) { return a.v > b; }
+constexpr bool operator<=(Dual a, Dual b) { return a.v <= b.v; }
+constexpr bool operator>=(Dual a, Dual b) { return a.v >= b.v; }
+constexpr bool operator>=(Dual a, double b) { return a.v >= b; }
+constexpr bool operator==(Dual a, Dual b) { return a.v == b.v; }
+constexpr bool operator==(Dual a, double b) { return a.v == b; }
+constexpr bool operator!=(Dual a, Dual b) { return a.v != b.v; }
 
 struct DualComplex {
     Dual re = 0.0, im = 0.0;
@@ -111,8 +111,14 @@ inline DualComplex conj(DualComplex c) { return {c.re, -c.im}; }
 namespace Kokkos {
 using std::acos;
 using std::atan2;
+using std::sqrt;
 inline std::complex<double> conj(std::complex<double> c) { return std::conj(c); }
 }  // namespace Kokkos
+
+template <typename T>
+inline T fast_rsqrt(T x) {
+    return T(1.0) / Kokkos::sqrt(x);
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Fixed 2-level octree fixture with both far-field M2L cell pairs and near-field spline + sid-excluded P2P pairs.
@@ -375,9 +381,9 @@ static void eval_pass1_and_pot(const double* x, const TreeFixture& F, double* ou
         reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
         const double* Lc = &L(c, 0);
 #include "ext_l2p_body.inc"
-        out_a[3 * k + 0] += G * fx.real();
-        out_a[3 * k + 1] += G * fy.real();
-        out_a[3 * k + 2] += G * fz.real();
+        out_a[3 * k + 0] += G * fx;
+        out_a[3 * k + 1] += G * fy;
+        out_a[3 * k + 2] += G * fz;
 #include "ext_l2p_pot.inc"
         U_tot += -0.5 * G * sm(k) * pot;
     }
@@ -479,9 +485,9 @@ static void eval_pass2_grad(const double* x, const TreeFixture& F, int slow_coun
         reg_pos(sx(k) - cz(c, 0), sy(k) - cz(c, 1), sz(k) - cz(c, 2), p, Y);
         const double* Lc = &L(c, 0);
 #include "ext_l2p_body.inc"
-        out_g[3 * k + 0] = gx(k) + G * fx.real();
-        out_g[3 * k + 1] = gy(k) + G * fy.real();
-        out_g[3 * k + 2] = gz(k) + G * fz.real();
+        out_g[3 * k + 0] = gx(k) + G * fx;
+        out_g[3 * k + 1] = gy(k) + G * fy;
+        out_g[3 * k + 2] = gz(k) + G * fz;
     }
 }
 
@@ -497,9 +503,9 @@ static void l2p_at_y(const double y[3], const double* Lc, int p, double G, doubl
     kc Y[TRI_MAX];
     reg_pos(y[0], y[1], y[2], p, Y);
 #include "ext_l2p_body.inc"
-    out[0] = G * fx.real();
-    out[1] = G * fy.real();
-    out[2] = G * fz.real();
+    out[0] = G * fx;
+    out[1] = G * fy;
+    out[2] = G * fz;
 }
 
 static double soft_w_r(double r, int ktype, double h) {
@@ -740,9 +746,9 @@ static void eval_pass1_and_pot(const Dual* x, const TreeFixture& F, Dual* out_a,
 #include "ext_l2p_body.inc"
 #include "ext_l2p_pot.inc"
 #undef double
-        out_a[3 * k + 0] += G * fx.real();
-        out_a[3 * k + 1] += G * fy.real();
-        out_a[3 * k + 2] += G * fz.real();
+        out_a[3 * k + 0] += G * fx;
+        out_a[3 * k + 1] += G * fy;
+        out_a[3 * k + 2] += G * fz;
         U_tot += Dual(-0.5) * G * sm(k) * pot;
     }
     if (out_U) *out_U = U_tot;
@@ -879,9 +885,9 @@ static void eval_pass2_grad_ad(const Dual* x, const TreeFixture& F, int slow_cou
 #define double Dual
 #include "ext_l2p_body.inc"
 #undef double
-        out_g[3 * k + 0] = gx(k) + G * fx.real();
-        out_g[3 * k + 1] = gy(k) + G * fy.real();
-        out_g[3 * k + 2] = gz(k) + G * fz.real();
+        out_g[3 * k + 0] = gx(k) + G * fx;
+        out_g[3 * k + 1] = gy(k) + G * fy;
+        out_g[3 * k + 2] = gz(k) + G * fz;
     }
 }
 
@@ -944,17 +950,11 @@ static void ad_jacobian_l2p(const double y[3], const double* Lc, int p, double G
         std::vector<Dual> Lcd((p + 1) * (p + 1));
         for (size_t i = 0; i < Lcd.size(); i++) Lcd[i] = Lc[i];
         const Dual* Lc_ptr = Lcd.data();
-        fmm_ad::kc fx(0.0), fy(0.0), fz(0.0);
-        for (int kk = 1; kk <= p; kk++)
-            for (int l = -kk; l <= kk; l++) {
-                const fmm_ad::kc Lk = fmm_ad::getR(Lc_ptr, kk, l);
-                fmm_ad::kc dxY, dyY, dzY;
-                fmm_ad::grad_conjY(Y, kk, l, dxY, dyY, dzY);
-                fx += Lk * dxY; fy += Lk * dyY; fz += Lk * dzY;
-            }
-        J[0][col] = G * fx.real().d;
-        J[1][col] = G * fy.real().d;
-        J[2][col] = G * fz.real().d;
+        Dual fx = 0.0, fy = 0.0, fz = 0.0;
+        fmm_ad::l2p_grad_eval(Lc_ptr, Y, p, fx, fy, fz);
+        J[0][col] = G * fx.d;
+        J[1][col] = G * fy.d;
+        J[2][col] = G * fz.d;
 #else
         double dy[3] = {0, 0, 0}, out[3] = {0, 0, 0}, dout[3] = {0, 0, 0};
         dy[col] = 1.0;
@@ -1063,6 +1063,7 @@ int main(int argc, char** argv) {
             using kc = fmm_d::kc;
             using fmm_d::getR;
             using fmm_d::getY;
+            using fmm_d::l2p_hess_eval;
 #include "ext_grad_diag.inc"
         }
         const double code_g[3] = {gx_buf[0], gy_buf[0], gz_buf[0]};
