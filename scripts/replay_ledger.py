@@ -17,6 +17,7 @@ the replay is the run's own step), and the class:
   merger          a merger inside the step (the ledger does not attribute it)
 Pure Python; the jobs need the slurm partition names of raven.
 """
+
 import argparse
 import re
 import subprocess
@@ -37,15 +38,19 @@ def blocks(log):
         elif line.startswith("STALL step "):
             cur = None if (cur is None or not line.startswith(f"STALL step {cur[0]}:")) else cur
         elif cur is not None and line.startswith("STALL tidal "):
-            cur[3].append(line.strip()[len("STALL tidal "):])
+            cur[3].append(line.strip()[len("STALL tidal ") :])
         elif cur is not None and line.startswith("STALL restart "):
             cur[2] = line.split()[2]
     return out
 
 
 def h5_time_myr(path):
-    out = subprocess.run(["h5dump", "-m", "%.17g", "-a", "/time", str(path)], capture_output=True, text=True,
-                         check=True).stdout
+    out = subprocess.run(
+        ["h5dump", "-m", "%.17g", "-a", "/time", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
     return float(re.search(r"\(0\): (\S+)", out).group(1)) * TU_MYR
 
 
@@ -56,23 +61,40 @@ def setup(a):
     for log in a.logs:
         run_dir = Path(log).resolve().parent
         cfg_src = run_dir / "config.txt"
-        cfg_lines = [l for l in cfg_src.read_text().splitlines()
-                     if not ("=" in l and not l.lstrip().startswith("#") and l.split("=")[0].strip() in skip)]
+        cfg_lines = [
+            l
+            for l in cfg_src.read_text().splitlines()
+            if not ("=" in l and not l.lstrip().startswith("#") and l.split("=")[0].strip() in skip)
+        ]
         dt_max = 1e-3
         for l in cfg_lines:
             if l.split("=")[0].strip() == "DT_MAX_MYR":
                 dt_max = float(l.split("=")[1].split("#")[0])
         kept = [b for b in blocks(log) if b[2] is not None]
-        kept = sorted(kept, key=lambda b: -abs(b[1]))[:a.max_per_run]   # the largest jumps of the run
+        kept = sorted(kept, key=lambda b: -abs(b[1]))[
+            : a.max_per_run
+        ]  # the largest jumps of the run
         for step, val, rst, tidal in kept:
             rst_path = Path(rst) if Path(rst).is_absolute() else run_dir / rst
             d = out / f"{run_dir.name}_s{step}"
             d.mkdir(exist_ok=True)
             t_end = h5_time_myr(rst_path) + dt_max
-            (d / "config.txt").write_text("\n".join(cfg_lines + [
-                f"RESTART_FILE = {rst_path}", f"TOTAL_TIME_MYR = {t_end:.12g}", "STALL_RESTART = false",
-                "PRINT_INTERVAL = 1", "RESTART_INTERVAL = 0"]) + "\n")
-            (d / "jump.txt").write_text(f"{run_dir.name} {step} {val}\n" + "".join(t + "\n" for t in tidal))
+            (d / "config.txt").write_text(
+                "\n".join(
+                    cfg_lines
+                    + [
+                        f"RESTART_FILE = {rst_path}",
+                        f"TOTAL_TIME_MYR = {t_end:.12g}",
+                        "STALL_RESTART = false",
+                        "PRINT_INTERVAL = 1",
+                        "RESTART_INTERVAL = 0",
+                    ]
+                )
+                + "\n"
+            )
+            (d / "jump.txt").write_text(
+                f"{run_dir.name} {step} {val}\n" + "".join(t + "\n" for t in tidal)
+            )
             job = d / "job.sh"
             job.write_text(f"""#!/bin/bash -l
 #SBATCH -J led_{run_dir.name}_{step}
@@ -90,7 +112,7 @@ export OMP_NUM_THREADS=36 OMP_PROC_BIND=spread OMP_PLACES=threads
 NBODY_ELEDGER=1 NBODY_EATTR=1 timeout 14m srun -n 1 {Path(a.exe).resolve()} --config config.txt > run.log 2>&1
 """)
             print(d)
-            if a.submit:   # gpudev takes at most 10 queued jobs per user: fall back to gpu
+            if a.submit:  # gpudev takes at most 10 queued jobs per user: fall back to gpu
                 if subprocess.run(["sbatch", str(job)]).returncode != 0:
                     subprocess.run(["sbatch", "--partition=gpu", str(job)])
 
@@ -114,14 +136,28 @@ def classify(a):
             continue
         r0 = float(root[0][0])
         merger = "merger inside" in root[0][1]
-        adv = float(re.findall(r"^ELEDGER subsystem advances: members' energy change \+ books change (\S+)", txt, re.M)[0])
-        pr = re.findall(r"^ELEDGER path residues: secular binaries (\S+) .*?secular triples (\S+)", txt, re.M)[0]
+        adv = float(
+            re.findall(
+                r"^ELEDGER subsystem advances: members' energy change \+ books change (\S+)",
+                txt,
+                re.M,
+            )[0]
+        )
+        pr = re.findall(
+            r"^ELEDGER path residues: secular binaries (\S+) .*?secular triples (\S+)", txt, re.M
+        )[0]
         sec2, sec3 = float(pr[0]), float(pr[1])
         own = re.findall(r"^ELEDGER own (\S+) total \S+ depth (\d+) n (\d+)", txt, re.M)
         if abs(adv) >= 0.5 * abs(r0):
             other = adv - sec2 - sec3
-            path = max((("secular binaries", sec2), ("secular triples", sec3), ("other (LogH/SDAR/coll)", other)),
-                       key=lambda kv: abs(kv[1]))[0]
+            path = max(
+                (
+                    ("secular binaries", sec2),
+                    ("secular triples", sec3),
+                    ("other (LogH/SDAR/coll)", other),
+                ),
+                key=lambda kv: abs(kv[1]),
+            )[0]
             cls, detail = f"booking:{path}", f"adv {adv:.2e} sec2 {sec2:.1e} sec3 {sec3:.1e}"
         else:
             depth = own[0][1] if own else "?"
@@ -133,11 +169,15 @@ def classify(a):
     rows.sort(key=lambda r: -abs(r[1]))
     print(f"{'case':<26} {'jump':>10} {'ledger':>10}  class / detail")
     for name, val, r0, cls, det in rows:
-        print(f"{name:<26} {val:>10.2e} {('%.2e' % r0) if r0 is not None else '-':>10}  {cls}  {det[:150]}")
+        print(
+            f"{name:<26} {val:>10.2e} {('%.2e' % r0) if r0 is not None else '-':>10}  {cls}  {det[:150]}"
+        )
     counts = {}
     for r in rows:
         counts[r[3].split(" ")[0]] = counts.get(r[3].split(" ")[0], 0) + 1
-    print("classes:", ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])))
+    print(
+        "classes:", ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
+    )
 
 
 def main():
@@ -148,7 +188,9 @@ def main():
     s.add_argument("--out", required=True)
     s.add_argument("--exe", required=True)
     s.add_argument("--submit", action="store_true")
-    s.add_argument("--max-per-run", type=int, default=10, help="replay only the largest jumps of each run")
+    s.add_argument(
+        "--max-per-run", type=int, default=10, help="replay only the largest jumps of each run"
+    )
     c = sub.add_parser("classify")
     c.add_argument("dir")
     a = ap.parse_args()

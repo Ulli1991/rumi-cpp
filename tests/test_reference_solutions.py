@@ -11,6 +11,7 @@ When present, strictly verifies MANIFEST.json SHA-256 + byte size for every nbod
 entry and runs nbody-kokkos against the stored trajectories using only the Python
 standard library (no numpy required).
 """
+
 import hashlib
 import itertools
 import json
@@ -100,21 +101,33 @@ def verify_manifest_nbody(ref_root: Path) -> bool:
         size_ok = len(raw) == int(entry["size"])
         sha_ok = digest == entry["sha256"]
         if not (size_ok and sha_ok):
-            print(f"  FAIL integrity mismatch on {rel}: size={len(raw)} (exp {entry['size']}), sha={digest[:12]}")
+            print(
+                f"  FAIL integrity mismatch on {rel}: size={len(raw)} (exp {entry['size']}), sha={digest[:12]}"
+            )
             ok = False
         else:
             print(f"  ok   SHA-256 verified: {rel:<52} ({len(raw)} B)")
     return ok
 
 
-def run_nbody_ic(exe: str, m, x0, v0, t_end: float, n_steps: int, print_every: int, extra_cfg: dict, extra_env: dict = None):
+def run_nbody_ic(
+    exe: str,
+    m,
+    x0,
+    v0,
+    t_end: float,
+    n_steps: int,
+    print_every: int,
+    extra_cfg: dict,
+    extra_env: dict = None,
+):
     dt = t_end / n_steps
     with tempfile.TemporaryDirectory() as d:
         ic = Path(d, "ic.txt")
         ic.write_text(
             "".join(
-                f"{m[i]:.17g} {x0[3*i]:.17g} {x0[3*i+1]:.17g} {x0[3*i+2]:.17g} "
-                f"{v0[3*i]:.17g} {v0[3*i+1]:.17g} {v0[3*i+2]:.17g}\n"
+                f"{m[i]:.17g} {x0[3 * i]:.17g} {x0[3 * i + 1]:.17g} {x0[3 * i + 2]:.17g} "
+                f"{v0[3 * i]:.17g} {v0[3 * i + 1]:.17g} {v0[3 * i + 2]:.17g}\n"
                 for i in range(len(m))
             )
         )
@@ -144,7 +157,9 @@ def run_nbody_ic(exe: str, m, x0, v0, t_end: float, n_steps: int, print_every: i
             env=run_env,
         )
         if res.returncode != 0:
-            raise RuntimeError(f"nbody-kokkos exited {res.returncode}:\n{res.stdout[-1500:]}{res.stderr[-1500:]}")
+            raise RuntimeError(
+                f"nbody-kokkos exited {res.returncode}:\n{res.stdout[-1500:]}{res.stderr[-1500:]}"
+            )
         dumps = sorted(Path(d).glob("dump_*.bin"), key=lambda f: int(f.stem.split("_")[1]))
         snaps = []
         for f in dumps:
@@ -163,8 +178,14 @@ def has_collisional_support(exe: str) -> bool:
             "DT_MAX_MYR = 1e-12\nDT_MIN_MYR = 1e-15\nSOFTENING_PC = 0\nSSE_ENABLED = false\n"
             "PN_ORDER = 0\nPROFILING = false\n"
         )
-        r = subprocess.run([exe], cwd=d, capture_output=True, text=True, timeout=30,
-                           env={**os.environ, "OMP_NUM_THREADS": "1"})
+        r = subprocess.run(
+            [exe],
+            cwd=d,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "OMP_NUM_THREADS": "1"},
+        )
         return r.returncode == 0
 
 
@@ -175,8 +196,14 @@ def has_mstar_support(exe: str) -> bool:
             "DT_MAX_MYR = 1e-12\nDT_MIN_MYR = 1e-15\nSOFTENING_PC = 0\nSSE_ENABLED = false\n"
             "PN_ORDER = 0\nPROFILING = false\n"
         )
-        r = subprocess.run([exe], cwd=d, capture_output=True, text=True, timeout=30,
-                           env={**os.environ, "OMP_NUM_THREADS": "1", "NBODY_MSTAR": "1"})
+        r = subprocess.run(
+            [exe],
+            cwd=d,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "OMP_NUM_THREADS": "1", "NBODY_MSTAR": "1"},
+        )
         return r.returncode == 0 and "MSTAR: groups of" in r.stdout
 
 
@@ -208,7 +235,9 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     ref_root = find_ref_root(repo_root)
     if ref_root is None:
-        print("SKIP: numerical-reference-solutions repository not found (set $NUMERICAL_REFERENCE_SOLUTIONS)")
+        print(
+            "SKIP: numerical-reference-solutions repository not found (set $NUMERICAL_REFERENCE_SOLUTIONS)"
+        )
         return 77
 
     print(f"Using reference solutions at: {ref_root}")
@@ -223,12 +252,22 @@ def main() -> int:
     xf_f8, vf_f8 = f8["pos"][1][-9:], f8["vel"][1][-9:]
     t_f8 = f8["t"][1][-1]
 
-    snaps_cl, de_cl = run_nbody_ic(exe, m_f8, x0_f8, v0_f8, t_f8, 600, 600, dict(COLLISIONAL="false", ETA="0.02"))
+    snaps_cl, de_cl = run_nbody_ic(
+        exe, m_f8, x0_f8, v0_f8, t_f8, 600, 600, dict(COLLISIONAL="false", ETA="0.02")
+    )
     # Collisionless builds do not track persistent particle_id across level partitions; match equal-mass bodies
     dx_cl, dv_cl = min(
         (
-            max(abs(snaps_cl[-1][p[i]][2 + k] - xf_f8[3 * i + k]) for i in range(3) for k in range(3)),
-            max(abs(snaps_cl[-1][p[i]][5 + k] - vf_f8[3 * i + k]) for i in range(3) for k in range(3)),
+            max(
+                abs(snaps_cl[-1][p[i]][2 + k] - xf_f8[3 * i + k])
+                for i in range(3)
+                for k in range(3)
+            ),
+            max(
+                abs(snaps_cl[-1][p[i]][5 + k] - vf_f8[3 * i + k])
+                for i in range(3)
+                for k in range(3)
+            ),
         )
         for p in itertools.permutations(range(3))
     )
@@ -241,9 +280,24 @@ def main() -> int:
         return 0 if ok else 1
 
     snaps_f8, de_f8 = run_nbody_ic(
-        exe, m_f8, x0_f8, v0_f8, t_f8, 12, 12,
-        dict(COLLISIONAL="true", R_NGB="10", R_NGB_MAX="10", ETA_GBS="1e-13", PN_ORDER="0",
-             SSE_ENABLED="false", TEST_STELLAR_RADIUS_RSUN="0", R_ESCAPE_RH="0", R_ESCAPE_RJ="0"),
+        exe,
+        m_f8,
+        x0_f8,
+        v0_f8,
+        t_f8,
+        12,
+        12,
+        dict(
+            COLLISIONAL="true",
+            R_NGB="10",
+            R_NGB_MAX="10",
+            ETA_GBS="1e-13",
+            PN_ORDER="0",
+            SSE_ENABLED="false",
+            TEST_STELLAR_RADIUS_RSUN="0",
+            R_ESCAPE_RH="0",
+            R_ESCAPE_RJ="0",
+        ),
     )
     dx_f8 = max(abs(snaps_f8[-1][i][2 + k] - xf_f8[3 * i + k]) for i in range(3) for k in range(3))
     dv_f8 = max(abs(snaps_f8[-1][i][5 + k] - vf_f8[3 * i + k]) for i in range(3) for k in range(3))
@@ -257,9 +311,24 @@ def main() -> int:
     x0_p, v0_p = pyth["pos"][1][:9], pyth["vel"][1][:9]
     xf_p, vf_p = pyth["pos"][1][-9:], pyth["vel"][1][-9:]
     snaps_p, de_p = run_nbody_ic(
-        exe, m_p, x0_p, v0_p, pyth["t"][1][-1], 20, 20,
-        dict(COLLISIONAL="true", R_NGB="20", R_NGB_MAX="20", ETA_GBS="1e-13", PN_ORDER="0",
-             SSE_ENABLED="false", TEST_STELLAR_RADIUS_RSUN="0", R_ESCAPE_RH="0", R_ESCAPE_RJ="0"),
+        exe,
+        m_p,
+        x0_p,
+        v0_p,
+        pyth["t"][1][-1],
+        20,
+        20,
+        dict(
+            COLLISIONAL="true",
+            R_NGB="20",
+            R_NGB_MAX="20",
+            ETA_GBS="1e-13",
+            PN_ORDER="0",
+            SSE_ENABLED="false",
+            TEST_STELLAR_RADIUS_RSUN="0",
+            R_ESCAPE_RH="0",
+            R_ESCAPE_RJ="0",
+        ),
     )
     dx_p = max(abs(snaps_p[-1][i][2 + k] - xf_p[3 * i + k]) for i in range(3) for k in range(3))
     dv_p = max(abs(snaps_p[-1][i][5 + k] - vf_p[3 * i + k]) for i in range(3) for k in range(3))
@@ -274,10 +343,28 @@ def main() -> int:
     ci_ref = ekl["cos_imut"][1]
     ei_ref = ekl["ecc_in"][1]
     snaps_e, de_e = run_nbody_ic(
-        exe, m_e, x0_e, v0_e, ekl["t"][1][55], 55, 1,
-        dict(COLLISIONAL="true", R_NGB="5000", R_NGB_MAX="5000", SECULAR_TRIPLES="false", SDAR="false",
-             ETA_GBS="1e-13", PN_ORDER="0", SSE_ENABLED="false", TEST_STELLAR_RADIUS_RSUN="0",
-             R_ESCAPE_RH="0", R_ESCAPE_RJ="0", ETA_RESTART="0", DT_MIN_MYR="1e-12"),
+        exe,
+        m_e,
+        x0_e,
+        v0_e,
+        ekl["t"][1][55],
+        55,
+        1,
+        dict(
+            COLLISIONAL="true",
+            R_NGB="5000",
+            R_NGB_MAX="5000",
+            SECULAR_TRIPLES="false",
+            SDAR="false",
+            ETA_GBS="1e-13",
+            PN_ORDER="0",
+            SSE_ENABLED="false",
+            TEST_STELLAR_RADIUS_RSUN="0",
+            R_ESCAPE_RH="0",
+            R_ESCAPE_RJ="0",
+            ETA_RESTART="0",
+            DT_MIN_MYR="1e-12",
+        ),
     )
     series = [triple_imut_ecc(m_e, rw) for rw in snaps_e]
     pre_cos_err = max(abs(series[k][0] - ci_ref[k]) for k in range(21))
@@ -295,24 +382,62 @@ def main() -> int:
     if has_mstar_support(exe):
         m_env = {"NBODY_MSTAR": "1"}
         snaps_mf8, de_mf8 = run_nbody_ic(
-            exe, m_f8, x0_f8, v0_f8, t_f8, 12, 12,
-            dict(COLLISIONAL="true", MSTAR_THRESHOLD="3", R_NGB="10", R_NGB_MAX="10", ETA_GBS="1e-13",
-                 PN_ORDER="0", SSE_ENABLED="false", TEST_STELLAR_RADIUS_RSUN="0", R_ESCAPE_RH="0", R_ESCAPE_RJ="0"),
+            exe,
+            m_f8,
+            x0_f8,
+            v0_f8,
+            t_f8,
+            12,
+            12,
+            dict(
+                COLLISIONAL="true",
+                MSTAR_THRESHOLD="3",
+                R_NGB="10",
+                R_NGB_MAX="10",
+                ETA_GBS="1e-13",
+                PN_ORDER="0",
+                SSE_ENABLED="false",
+                TEST_STELLAR_RADIUS_RSUN="0",
+                R_ESCAPE_RH="0",
+                R_ESCAPE_RJ="0",
+            ),
             extra_env=m_env,
         )
-        dx_mf8 = max(abs(snaps_mf8[-1][i][2 + k] - xf_f8[3 * i + k]) for i in range(3) for k in range(3))
-        dv_mf8 = max(abs(snaps_mf8[-1][i][5 + k] - vf_f8[3 * i + k]) for i in range(3) for k in range(3))
+        dx_mf8 = max(
+            abs(snaps_mf8[-1][i][2 + k] - xf_f8[3 * i + k]) for i in range(3) for k in range(3)
+        )
+        dv_mf8 = max(
+            abs(snaps_mf8[-1][i][5 + k] - vf_f8[3 * i + k]) for i in range(3) for k in range(3)
+        )
         ok &= check("figure8_3T (MSTAR subsystem) max|x - x_ref|", dx_mf8, 1e-9)
         ok &= check("figure8_3T (MSTAR subsystem) max|v - v_ref|", dv_mf8, 1e-9)
         ok &= check("figure8_3T (MSTAR subsystem) max|dE/E0|", de_mf8, 1e-11)
 
         snaps_mp, de_mp = run_nbody_ic(
-            exe, m_p, x0_p, v0_p, pyth["t"][1][-1], 20, 20,
-            dict(COLLISIONAL="true", MSTAR_THRESHOLD="3", R_NGB="20", R_NGB_MAX="20", ETA_GBS="1e-13",
-                 PN_ORDER="0", SSE_ENABLED="false", TEST_STELLAR_RADIUS_RSUN="0", R_ESCAPE_RH="0", R_ESCAPE_RJ="0"),
+            exe,
+            m_p,
+            x0_p,
+            v0_p,
+            pyth["t"][1][-1],
+            20,
+            20,
+            dict(
+                COLLISIONAL="true",
+                MSTAR_THRESHOLD="3",
+                R_NGB="20",
+                R_NGB_MAX="20",
+                ETA_GBS="1e-13",
+                PN_ORDER="0",
+                SSE_ENABLED="false",
+                TEST_STELLAR_RADIUS_RSUN="0",
+                R_ESCAPE_RH="0",
+                R_ESCAPE_RJ="0",
+            ),
             extra_env=m_env,
         )
-        dx_mp = max(abs(snaps_mp[-1][i][2 + k] - xf_p[3 * i + k]) for i in range(3) for k in range(3))
+        dx_mp = max(
+            abs(snaps_mp[-1][i][2 + k] - xf_p[3 * i + k]) for i in range(3) for k in range(3)
+        )
         ok &= check("pythagorean_t20 (MSTAR subsystem) max|x - x_ref|", dx_mp, 1e-7)
         ok &= check("pythagorean_t20 (MSTAR subsystem) max|dE/E0|", de_mp, 1e-9)
 

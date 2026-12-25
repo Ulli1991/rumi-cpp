@@ -13,6 +13,7 @@ Panels in cluster_evolution_summary.png:
       remnant mass growth from merger_tree.dat / gw_events.dat / run.log
   (c) 7-channel booked energy ledger |dE/E0|, |dL/L0| & active physical sinks
 """
+
 from __future__ import annotations
 
 import argparse
@@ -21,6 +22,7 @@ import sys
 from pathlib import Path
 
 import matplotlib as mpl
+
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.path import Path as MplPath
@@ -51,8 +53,15 @@ CHANNEL_LABELS = {
 
 def panel_tag(ax, letter: str, x: float = 0.035, y: float = 0.955):
     txt = ax.text(
-        x, y, f"({letter})", transform=ax.transAxes, ha="left", va="top",
-        fontsize=12, bbox=dict(fc="white", ec="none", pad=1.2), zorder=6,
+        x,
+        y,
+        f"({letter})",
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        fontsize=12,
+        bbox=dict(fc="white", ec="none", pad=1.2),
+        zorder=6,
     )
     txt._is_panel_tag = True  # type: ignore[attr-defined]
     return txt
@@ -165,12 +174,17 @@ def parse_cluster_diag(run_dir: Path) -> dict[str, np.ndarray]:
                 hdr = f["Header"].attrs
                 if "Cluster_LagrangianRadii_pc" in hdr:
                     rlag = np.asarray(hdr["Cluster_LagrangianRadii_pc"], dtype=float)
-                    rows.append((
-                        float(hdr.get("Step", 0)),
-                        float(hdr.get("Time_Myr", 0.0)),
-                        float(hdr.get("Cluster_CoreRadius_pc", np.nan)),
-                        rlag[0], rlag[2], rlag[4], rlag[6],
-                    ))
+                    rows.append(
+                        (
+                            float(hdr.get("Step", 0)),
+                            float(hdr.get("Time_Myr", 0.0)),
+                            float(hdr.get("Cluster_CoreRadius_pc", np.nan)),
+                            rlag[0],
+                            rlag[2],
+                            rlag[4],
+                            rlag[6],
+                        )
+                    )
         if rows:
             arr = np.asarray(rows, dtype=float)
             return {
@@ -186,7 +200,9 @@ def parse_cluster_diag(run_dir: Path) -> dict[str, np.ndarray]:
     return {}
 
 
-def parse_events_and_masses(run_dir: Path, log_text: str) -> tuple[list[tuple[float, str, float]], float]:
+def parse_events_and_masses(
+    run_dir: Path, log_text: str
+) -> tuple[list[tuple[float, str, float]], float]:
     """Return sorted (t_myr, type_str, m_rem) events and initial maximum object mass M0_max."""
     m0_max = 1.0
     for pat in (
@@ -451,8 +467,14 @@ def make_summary_figure(run_dir: Path, out_path: Path, explicit_log: Path | None
             i_min = valid_rc[int(np.argmin(rc_arr[valid_rc]))]
             if i_min > valid_rc[0] and rc_arr[i_min] < 0.90 * rc_arr[valid_rc[0]]:
                 ax_a.plot(
-                    [t_a[i_min]], [rc_arr[i_min]], marker="v", ms=6.5, ls="None",
-                    color="#222222", label=r"$t_{\mathrm{cc}}$", zorder=5,
+                    [t_a[i_min]],
+                    [rc_arr[i_min]],
+                    marker="v",
+                    ms=6.5,
+                    ls="None",
+                    color="#222222",
+                    label=r"$t_{\mathrm{cc}}$",
+                    zorder=5,
                 )
 
         if pos_vals:
@@ -475,7 +497,9 @@ def make_summary_figure(run_dir: Path, out_path: Path, explicit_log: Path | None
     # -----------------------------------------------------------------------
     decorate(ax_b)
     ax_b_r = ax_b.twinx()
-    ax_b_r.tick_params(which="both", direction="in", right=True, left=False, top=False, bottom=False)
+    ax_b_r.tick_params(
+        which="both", direction="in", right=True, left=False, top=False, bottom=False
+    )
     ax_b_r.minorticks_on()
     ax_b_r.grid(False)
 
@@ -514,9 +538,7 @@ def make_summary_figure(run_dir: Path, out_path: Path, explicit_log: Path | None
             cur_m = m_rem
     mx_t.append(t_end)
     mx_m.append(cur_m)
-    ln4 = ax_b_r.plot(
-        mx_t, mx_m, color="#1d3557", ls="--", lw=1.8, label=r"$M_{\mathrm{max}}$"
-    )
+    ln4 = ax_b_r.plot(mx_t, mx_m, color="#1d3557", ls="--", lw=1.8, label=r"$M_{\mathrm{max}}$")
 
     # Disjoint vertical bands guarantee zero curve-curve & zero legend-curve overlap:
     #   - Cumulative counts occupy y_frac in [0.03, 0.48]
@@ -540,8 +562,14 @@ def make_summary_figure(run_dir: Path, out_path: Path, explicit_log: Path | None
     handles_b = ln1 + ln2 + ln3 + ln4
     labels_b = [h.get_label() for h in handles_b]
     ax_b.legend(
-        handles_b, labels_b, frameon=False, loc="upper right",
-        ncol=2, fontsize=11, columnspacing=0.8, handlelength=1.5,
+        handles_b,
+        labels_b,
+        frameon=False,
+        loc="upper right",
+        ncol=2,
+        fontsize=11,
+        columnspacing=0.8,
+        handlelength=1.5,
     )
 
     # -----------------------------------------------------------------------
@@ -612,13 +640,25 @@ def make_summary_figure(run_dir: Path, out_path: Path, explicit_log: Path | None
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Plot Viper MI300A star-cluster summary figure.")
-    ap.add_argument("run_dir", nargs="?", default=".", help="Run directory containing cluster_diag.dat / run.log")
-    ap.add_argument("-o", "--output", default=None, help="Output PNG path (default: <run_dir>/cluster_evolution_summary.png)")
+    ap.add_argument(
+        "run_dir",
+        nargs="?",
+        default=".",
+        help="Run directory containing cluster_diag.dat / run.log",
+    )
+    ap.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output PNG path (default: <run_dir>/cluster_evolution_summary.png)",
+    )
     ap.add_argument("--log", default=None, help="Explicit stdout log path if not <run_dir>/run.log")
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir).resolve()
-    out_path = Path(args.output).resolve() if args.output else (run_dir / "cluster_evolution_summary.png")
+    out_path = (
+        Path(args.output).resolve() if args.output else (run_dir / "cluster_evolution_summary.png")
+    )
     log_path = Path(args.log).resolve() if args.log else None
 
     saved = make_summary_figure(run_dir, out_path, log_path)

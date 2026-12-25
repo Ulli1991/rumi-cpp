@@ -11,6 +11,7 @@ Strictly follows `scripts/figstyle.py` and `figure_critique_and_luna_style_2026-
   - Bare quiet `(a)`, `(b)`, `(c)` panel tags (`fontsize=12`, no `bbox`, no prose banners)
   - Real Unicode en-dashes `–`, LUNA tab palette (`#1f77b4`, `#2ca02c`, `#ff7f0e`, `#d62728`).
 """
+
 import json
 import sys
 from pathlib import Path
@@ -31,8 +32,15 @@ C_KMS = 299792.458
 
 def panel_tag(ax, letter: str, x: float = 0.038, y: float = 0.955):
     return ax.text(
-        x, y, f"({letter})", transform=ax.transAxes, ha="left", va="top",
-        fontsize=12, color="0.15", zorder=8,
+        x,
+        y,
+        f"({letter})",
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        fontsize=12,
+        color="0.15",
+        zorder=8,
     )
 
 
@@ -46,7 +54,11 @@ def plot_ledger(work_dir: Path, out_dir: Path, cusp_json: Path | None = None):
         with h5py.File(sp, "r") as f:
             t_s.append(float(f["Header"].attrs["Time"]) * T_UNIT_MYR)
             if "Diagnostics" in f:
-                eb = f["Diagnostics"]["EnergyBooks"].attrs if "EnergyBooks" in f["Diagnostics"] else f["Diagnostics"].attrs
+                eb = (
+                    f["Diagnostics"]["EnergyBooks"].attrs
+                    if "EnergyBooks" in f["Diagnostics"]
+                    else f["Diagnostics"].attrs
+                )
                 e_esc.append(abs(float(eb.get("E_escape", 0.0))))
                 e_gw.append(abs(float(eb.get("E_gw", 0.0))))
                 e_mrg.append(abs(float(eb.get("E_merge", 0.0))))
@@ -57,7 +69,11 @@ def plot_ledger(work_dir: Path, out_dir: Path, cusp_json: Path | None = None):
                 e_init = float(eb.get("E_total_initial", 1.0))
                 de_unbooked.append(max(abs(e_tot - e_init) / max(abs(e_init), 1e-30), 1e-16))
 
-    log_txt = (work_dir / "run.log").read_text(errors="replace") if (work_dir / "run.log").exists() else ""
+    log_txt = (
+        (work_dir / "run.log").read_text(errors="replace")
+        if (work_dir / "run.log").exists()
+        else ""
+    )
     t_l0, de_l0, dp_l0, dl_l0 = [], [], [], []
     for line in log_txt.splitlines():
         cols = line.split()
@@ -76,11 +92,11 @@ def plot_ledger(work_dir: Path, out_dir: Path, cusp_json: Path | None = None):
     # Panel (a): Booked channel energies
     ax = axes[0]
     for arr, col, ls, lab in (
-        (e_sse, "#1f77b4", "-",  r"$|E_{\mathrm{sse}}|$"),
-        (e_mrg, "#ff7f0e", "-",  r"$|E_{\mathrm{merge}}|$"),
-        (e_gw,  "#2ca02c", "--", r"$|E_{\mathrm{gw}}|$"),
-        (e_pn,  "#d62728", "-.", r"$|E_{\mathrm{pn}}|$"),
-        (e_esc, "0.35",    ":",  r"$|E_{\mathrm{escape}}|$"),
+        (e_sse, "#1f77b4", "-", r"$|E_{\mathrm{sse}}|$"),
+        (e_mrg, "#ff7f0e", "-", r"$|E_{\mathrm{merge}}|$"),
+        (e_gw, "#2ca02c", "--", r"$|E_{\mathrm{gw}}|$"),
+        (e_pn, "#d62728", "-.", r"$|E_{\mathrm{pn}}|$"),
+        (e_esc, "0.35", ":", r"$|E_{\mathrm{escape}}|$"),
     ):
         if len(arr) == len(t_s) and len(t_s) > 0 and max(arr) > 0:
             ax.semilogy(t_s, np.maximum(arr, 1e-6), ls=ls, color=col, lw=1.9, label=lab)
@@ -93,15 +109,34 @@ def plot_ledger(work_dir: Path, out_dir: Path, cusp_json: Path | None = None):
     # Panel (b): Time evolution of |Delta E/E_0| (unbooked & booked), |Delta L/L_0|, and |Delta P|/M in SIM-LEDGER
     axb = axes[1]
     if len(de_unbooked) == len(t_s) and len(t_s) > 0:
-        axb.semilogy(t_s, de_unbooked, "--", color="0.35", lw=1.7,
-                     label=r"$|E_{\mathrm{bodies}} - E_0| / |E_0|$")
+        axb.semilogy(
+            t_s,
+            de_unbooked,
+            "--",
+            color="0.35",
+            lw=1.7,
+            label=r"$|E_{\mathrm{bodies}} - E_0| / |E_0|$",
+        )
     if t_l0:
-        axb.semilogy(t_l0, de_l0, "-", color="#1f77b4", lw=1.9,
-                     label=r"$|\Delta E_{\mathrm{ledger}} / E_0|$")
-        axb.semilogy(t_l0, dl_l0, "-.", color="#2ca02c", lw=1.8,
-                     label=r"$|\Delta \mathbf{L} / \mathbf{L}_0|$")
-        axb.semilogy(t_l0, dp_l0, ":", color="#d62728", lw=1.8,
-                     label=r"$|\Delta \mathbf{P}| / M\ [\mathrm{km\,s^{-1}}]$")
+        axb.semilogy(
+            t_l0, de_l0, "-", color="#1f77b4", lw=1.9, label=r"$|\Delta E_{\mathrm{ledger}} / E_0|$"
+        )
+        axb.semilogy(
+            t_l0,
+            dl_l0,
+            "-.",
+            color="#2ca02c",
+            lw=1.8,
+            label=r"$|\Delta \mathbf{L} / \mathbf{L}_0|$",
+        )
+        axb.semilogy(
+            t_l0,
+            dp_l0,
+            ":",
+            color="#d62728",
+            lw=1.8,
+            label=r"$|\Delta \mathbf{P}| / M\ [\mathrm{km\,s^{-1}}]$",
+        )
     axb.set_ylim(1e-16, 10.0)
     axb.set_xlabel("Time [Myr]")
     axb.set_ylabel("Conservation residual")
@@ -118,11 +153,27 @@ def plot_ledger(work_dir: Path, out_dir: Path, cusp_json: Path | None = None):
             tc = np.array(cd["t_cusp_yr"], dtype=float)
             dec = np.maximum(np.array(cd["de_cusp"], dtype=float), 1e-16)
             dlc = np.maximum(np.array(cd["dl_cusp"], dtype=float), 1e-16)
-            axc.semilogy(tc, dec, "-", color="#1f77b4", lw=1.9, label=r"$|\Delta E_{\mathrm{ledger}} / E_0|$")
-            axc.semilogy(tc, dlc, "--", color="#2ca02c", lw=1.8, label=r"$|\Delta \mathbf{L} / \mathbf{L}_0|$")
+            axc.semilogy(
+                tc, dec, "-", color="#1f77b4", lw=1.9, label=r"$|\Delta E_{\mathrm{ledger}} / E_0|$"
+            )
+            axc.semilogy(
+                tc,
+                dlc,
+                "--",
+                color="#2ca02c",
+                lw=1.8,
+                label=r"$|\Delta \mathbf{L} / \mathbf{L}_0|$",
+            )
             if "dp_cusp" in cd:
                 dpc = np.maximum(np.array(cd["dp_cusp"], dtype=float), 1e-17)
-                axc.semilogy(tc, dpc, ":", color="#d62728", lw=1.8, label=r"$|\Delta \mathbf{P}| / M\ [\mathrm{km\,s^{-1}}]$")
+                axc.semilogy(
+                    tc,
+                    dpc,
+                    ":",
+                    color="#d62728",
+                    lw=1.8,
+                    label=r"$|\Delta \mathbf{P}| / M\ [\mathrm{km\,s^{-1}}]$",
+                )
     axc.set_ylim(1e-17, 1e-4)
     axc.set_xlabel("Time [yr]")
     axc.set_ylabel("IMBH cusp residual")
@@ -158,10 +209,16 @@ def plot_app1(dir_n2: Path, dir_fmm: Path, out_dir: Path):
     ax = axes[0]
     if len(dn2) > 0:
         ax.semilogy(dn2[:, 1], dn2[:, 6], "-", color="#ff7f0e", lw=1.9, label=r"$r_c$ (Pure $N^2$)")
-        ax.semilogy(dn2[:, 1], dn2[:, 11], "-", color="#1f77b4", lw=1.9, label=r"$r_{10\%}$ (Pure $N^2$)")
-        ax.semilogy(dn2[:, 1], dn2[:, 13], "-", color="#2ca02c", lw=1.9, label=r"$r_{50\%}$ (Pure $N^2$)")
+        ax.semilogy(
+            dn2[:, 1], dn2[:, 11], "-", color="#1f77b4", lw=1.9, label=r"$r_{10\%}$ (Pure $N^2$)"
+        )
+        ax.semilogy(
+            dn2[:, 1], dn2[:, 13], "-", color="#2ca02c", lw=1.9, label=r"$r_{50\%}$ (Pure $N^2$)"
+        )
     if len(dfmm) > 0:
-        ax.semilogy(dfmm[:, 1], dfmm[:, 6], "--", color="0.20", lw=1.6, label=r"$\mathrm{FMM}(12,6)$")
+        ax.semilogy(
+            dfmm[:, 1], dfmm[:, 6], "--", color="0.20", lw=1.6, label=r"$\mathrm{FMM}(12,6)$"
+        )
         ax.semilogy(dfmm[:, 1], dfmm[:, 11], "--", color="0.20", lw=1.6)
         ax.semilogy(dfmm[:, 1], dfmm[:, 13], "--", color="0.20", lw=1.6)
     ax.set_ylim(3.0e-2, 8.2e-1)
@@ -172,10 +229,15 @@ def plot_app1(dir_n2: Path, dir_fmm: Path, out_dir: Path):
     legend(ax, loc="lower right", ncol=2, fontsize=10.0)
 
     axb = axes[1]
-    for d, ls, col, tag in ((dir_n2, "-", "#1f77b4", r"Pure $N^2$"), (dir_fmm, "--", "#ff7f0e", r"$\mathrm{FMM}(12,6)$")):
+    for d, ls, col, tag in (
+        (dir_n2, "-", "#1f77b4", r"Pure $N^2$"),
+        (dir_fmm, "--", "#ff7f0e", r"$\mathrm{FMM}(12,6)$"),
+    ):
         mt = d / "merger_tree.dat"
         if mt.exists():
-            rows = [ln.split() for ln in mt.read_text().splitlines() if ln and not ln.startswith("#")]
+            rows = [
+                ln.split() for ln in mt.read_text().splitlines() if ln and not ln.startswith("#")
+            ]
             if rows:
                 t_m = [float(r[1]) for r in rows]
                 m_rem = np.maximum.accumulate([float(r[7]) for r in rows])
@@ -201,4 +263,6 @@ if __name__ == "__main__":
     elif mode == "app1":
         plot_app1(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]))
     else:
-        print("Usage: plot_code_paper_apps.py [ledger <work> <out> | app1 <dir_n2> <dir_fmm> <out>]")
+        print(
+            "Usage: plot_code_paper_apps.py [ledger <work> <out> | app1 <dir_n2> <dir_fmm> <out>]"
+        )

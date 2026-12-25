@@ -7,6 +7,7 @@ time, step), the profiler's per-report "Total wall" (s per step; from the PROFIL
 PROFILING = off), and the chain markers "=== segment n start|end <epoch>" written by the production job scripts
 (total wall = sum of the segments; otherwise the RESULTS "Wall:" line). Pure Python + grep.
 """
+
 import os
 import re
 import statistics as st
@@ -15,8 +16,13 @@ import sys
 
 
 def grep(pattern, path):
-    out = subprocess.run(["grep", "-E", pattern, path], capture_output=True, text=True, errors="replace",
-                         env={**os.environ, "LC_ALL": "C"})
+    out = subprocess.run(
+        ["grep", "-E", pattern, path],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        env={**os.environ, "LC_ALL": "C"},
+    )
     return out.stdout.splitlines()
 
 
@@ -32,7 +38,7 @@ def summary(path):
             last = p
         elif l.startswith("  Total wall ") and len(p) >= 4:
             try:
-                walls.append(float(p[2]) / float(p[3]))   # seconds over the steps of the report
+                walls.append(float(p[2]) / float(p[3]))  # seconds over the steps of the report
             except ValueError:
                 pass
         elif l.startswith("=== segment ") and len(p) >= 5:
@@ -41,8 +47,10 @@ def summary(path):
             wall_line = l
     s = f"{path}:"
     if last:
-        s += f" t={float(last[6]):.3f} Myr step={last[7]} dE/E={float(last[3]):.2e} dP/M={float(last[4]):.1e}" \
-             f" dL/L={float(last[5]):.1e}"
+        s += (
+            f" t={float(last[6]):.3f} Myr step={last[7]} dE/E={float(last[3]):.2e} dP/M={float(last[4]):.1e}"
+            f" dL/L={float(last[5]):.1e}"
+        )
     done = [v["end"] - v["start"] for v in seg.values() if "start" in v and "end" in v]
     if done:
         s += f" wall={sum(done) / 3600:.2f} h ({len(done)} seg)"

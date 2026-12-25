@@ -18,10 +18,9 @@ are computed identically across every code!
 Strictly follows `scripts/figstyle.py` (NO main plot titles, inward 4-sided ticks,
 `(a)-(b)` panel tags, frameless legends, zero overlaps).
 """
-import glob
+
 import json
 import math
-import os
 import re
 import sys
 from pathlib import Path
@@ -45,8 +44,15 @@ AU_IN_PC = 4.84813681109536e-6
 
 def panel_tag(ax, letter, x=0.038, y=0.955):
     return ax.text(
-        x, y, f"({letter})", transform=ax.transAxes, ha="left", va="top",
-        fontsize=12, color="0.15", zorder=8,
+        x,
+        y,
+        f"({letter})",
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        fontsize=12,
+        color="0.15",
+        zorder=8,
     )
 
 
@@ -101,13 +107,13 @@ def analyze_snapshot(m: np.ndarray, pos: np.ndarray, vel_kms: np.ndarray):
     d6, nn6 = tree_obj.query(obj_x, k=7)  # index 0 is self, 1..6 are 6 nearest neighbours
     r6 = np.maximum(d6[:, 6], 1e-6)
     m5 = np.sum(obj_m[nn6[:, 1:6]], axis=1)  # mass of interior j-1 = 5 neighbours
-    rho = 3.0 * m5 / (4.0 * math.pi * (r6 ** 3))
+    rho = 3.0 * m5 / (4.0 * math.pi * (r6**3))
 
     w_sum = float(np.sum(rho))
     rd_center = np.sum(rho[:, None] * obj_x, axis=0) / w_sum
     dr_obj = np.linalg.norm(obj_x - rd_center[None, :], axis=1)
     # Casertano & Hut Eq. (II.4) density-weighted core radius
-    rc = math.sqrt(float(np.sum((rho ** 2) * (dr_obj ** 2))) / max(float(np.sum(rho ** 2)), 1e-30))
+    rc = math.sqrt(float(np.sum((rho**2) * (dr_obj**2))) / max(float(np.sum(rho**2)), 1e-30))
 
     # Individual-star Lagrange radii around the same Casertano-Hut density center
     dr_star = np.linalg.norm(pos - rd_center[None, :], axis=1)
@@ -192,9 +198,19 @@ def load_rumi_series(run_dir: Path) -> dict:
             wall_s = float(m_w[-1])
 
     return {
-        "t": times, "rc": rcs, "r01": r01s, "r10": r10s, "r50": r50s, "r90": r90s,
-        "r50_heavy": r50hs, "n_hard_bin": nbins, "e_bin": ebins,
-        "t_cons": t_cons, "de": de_cons, "dp_kms": dp_cons, "dl": dl_cons,
+        "t": times,
+        "rc": rcs,
+        "r01": r01s,
+        "r10": r10s,
+        "r50": r50s,
+        "r90": r90s,
+        "r50_heavy": r50hs,
+        "n_hard_bin": nbins,
+        "e_bin": ebins,
+        "t_cons": t_cons,
+        "de": de_cons,
+        "dp_kms": dp_cons,
+        "dl": dl_cons,
         "wall_s": wall_s,
     }
 
@@ -267,9 +283,19 @@ def load_petar_series(run_dir: Path, prefix: str = "data") -> dict:
             pass
 
     return {
-        "t": times, "rc": rcs, "r01": r01s, "r10": r10s, "r50": r50s, "r90": r90s,
-        "r50_heavy": r50hs, "n_hard_bin": nbins, "e_bin": ebins,
-        "t_cons": t_cons, "de": de_cons, "dp_kms": dp_cons, "dl": dl_cons,
+        "t": times,
+        "rc": rcs,
+        "r01": r01s,
+        "r10": r10s,
+        "r50": r50s,
+        "r90": r90s,
+        "r50_heavy": r50hs,
+        "n_hard_bin": nbins,
+        "e_bin": ebins,
+        "t_cons": t_cons,
+        "de": de_cons,
+        "dp_kms": dp_cons,
+        "dl": dl_cons,
         "wall_s": wall_s,
     }
 
@@ -301,10 +327,10 @@ def plot_fig3(base_dir: Path, out_dir: Path):
     fig.subplots_adjust(left=0.052, right=0.992, bottom=0.145, top=0.965, wspace=0.25)
 
     styles = {
-        "rumi_n2":   dict(ls="-",  lw=2.0, color="#1f77b4", label=r"RUMI++ Pure $N^2$"),
-        "rumi_fmm":  dict(ls="--", lw=1.9, color="#2ca02c", label=r"RUMI++ $\mathrm{FMM} + N^2$"),
+        "rumi_n2": dict(ls="-", lw=2.0, color="#1f77b4", label=r"RUMI++ Pure $N^2$"),
+        "rumi_fmm": dict(ls="--", lw=1.9, color="#2ca02c", label=r"RUMI++ $\mathrm{FMM} + N^2$"),
         "petar_t03": dict(ls="-.", lw=1.8, color="#ff7f0e", label=r"PeTar ($\theta = 0.3$)"),
-        "petar_t00": dict(ls=":",  lw=1.9, color="#d62728", label=r"PeTar ($\theta = 0$)"),
+        "petar_t00": dict(ls=":", lw=1.9, color="#d62728", label=r"PeTar ($\theta = 0$)"),
     }
 
     # Panel (a): Structural radii r_50%, r_50%,heavy (top 5% mass segregation), and Casertano-Hut core radius r_c
@@ -318,18 +344,48 @@ def plot_fig3(base_dir: Path, out_dir: Path):
         t = np.array(d["t"])
         tmax = max(tmax, float(t[-1]))
         ax.semilogy(t, d["r50"], ls=st["ls"], lw=st["lw"], color=st["color"], label=st["label"])
-        ax.semilogy(t, d["r50_heavy"], ls=st["ls"], lw=st["lw"] * 0.9, color=st["color"], alpha=0.82)
+        ax.semilogy(
+            t, d["r50_heavy"], ls=st["ls"], lw=st["lw"] * 0.9, color=st["color"], alpha=0.82
+        )
         ax.semilogy(t, d["rc"], ls=st["ls"], lw=st["lw"] * 0.85, color=st["color"], alpha=0.65)
 
-    ref_k = "rumi_fmm" if ("rumi_fmm" in runs and runs["rumi_fmm"]["t"]) else next(
-        (k for k in ("rumi_n2", "petar_t03", "petar_t00") if k in runs and runs[k]["t"]), None
+    ref_k = (
+        "rumi_fmm"
+        if ("rumi_fmm" in runs and runs["rumi_fmm"]["t"])
+        else next(
+            (k for k in ("rumi_n2", "petar_t03", "petar_t00") if k in runs and runs[k]["t"]), None
+        )
     )
     if ref_k:
         d0 = runs[ref_k]
         tx = float(d0["t"][-1]) * 0.99
-        ax.text(tx, float(d0["r50"][-1]) * 1.13, r"$r_{50\%}$", ha="right", va="bottom", fontsize=10.5, color="0.20")
-        ax.text(tx, float(d0["r50_heavy"][-1]) * 0.88, r"$r_{50\%,\mathrm{heavy}}$", ha="right", va="top", fontsize=10.5, color="0.20")
-        ax.text(tx, float(d0["rc"][-1]) * 0.78, r"$r_c$", ha="right", va="top", fontsize=10.5, color="0.20")
+        ax.text(
+            tx,
+            float(d0["r50"][-1]) * 1.13,
+            r"$r_{50\%}$",
+            ha="right",
+            va="bottom",
+            fontsize=10.5,
+            color="0.20",
+        )
+        ax.text(
+            tx,
+            float(d0["r50_heavy"][-1]) * 0.88,
+            r"$r_{50\%,\mathrm{heavy}}$",
+            ha="right",
+            va="top",
+            fontsize=10.5,
+            color="0.20",
+        )
+        ax.text(
+            tx,
+            float(d0["rc"][-1]) * 0.78,
+            r"$r_c$",
+            ha="right",
+            va="top",
+            fontsize=10.5,
+            color="0.20",
+        )
 
     ax.set_xlim(-0.2, tmax * 1.04)
     ax.set_ylim(1.2e-2, 4.5)
@@ -346,7 +402,9 @@ def plot_fig3(base_dir: Path, out_dir: Path):
             continue
         d = runs[key]
         st = styles[key]
-        axb.semilogy(d["t_cons"], d["de"], ls=st["ls"], lw=st["lw"], color=st["color"], label=st["label"])
+        axb.semilogy(
+            d["t_cons"], d["de"], ls=st["ls"], lw=st["lw"], color=st["color"], label=st["label"]
+        )
 
     axb.set_xlim(-0.2, tmax * 1.04)
     axb.set_ylim(1.0e-13, 5.0e-1)
@@ -364,8 +422,14 @@ def plot_fig3(base_dir: Path, out_dir: Path):
         d = runs[key]
         st = styles[key]
         if d.get("dp_kms"):
-            axc.semilogy(d["t_cons"], d["dp_kms"], ls=st["ls"], lw=st["lw"], color=st["color"],
-                         label=st["label"] + r" ($|\Delta \mathbf{P}|/M$)")
+            axc.semilogy(
+                d["t_cons"],
+                d["dp_kms"],
+                ls=st["ls"],
+                lw=st["lw"],
+                color=st["color"],
+                label=st["label"] + r" ($|\Delta \mathbf{P}|/M$)",
+            )
         if d.get("dl") and len(d["dl"]) == len(d["t_cons"]):
             axc.semilogy(d["t_cons"], d["dl"], ls=st["ls"], lw=1.35, color=st["color"], alpha=0.68)
 

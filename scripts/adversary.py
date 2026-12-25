@@ -22,6 +22,7 @@ Families:
   binflyby  binary (m1, m2 0.1-100 Msun, BH or star above 5 Msun, a 1e-3-1e3 AU, e, orientation, phase) and a
             passing star (m3, impact parameter 1-1e5 a, v_inf 1-100 km/s), closest approach in mid-run
 """
+
 import argparse
 import json
 import math
@@ -34,9 +35,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-G = 4.300917270036279e-3          # pc (km/s)^2 / Msun
-AU = 4.84813681e-6       # pc
-PC_KMS_MYR = 1.0227122   # pc/Myr per km/s
+G = 4.300917270036279e-3  # pc (km/s)^2 / Msun
+AU = 4.84813681e-6  # pc
+PC_KMS_MYR = 1.0227122  # pc/Myr per km/s
 
 
 def loguni(u, lo, hi):
@@ -71,19 +72,26 @@ def family_binflyby(u, total_myr):
     """unit cube point (12) -> bodies [(m, x, y, z, vx, vy, vz, kw, R)]"""
     m1 = loguni(u[0], 0.1, 100.0)
     m2 = loguni(u[1], 0.1, 100.0)
-    bh = u[2] > 0.5                       # massive members (>= 5 Msun) as BHs or stars
+    bh = u[2] > 0.5  # massive members (>= 5 Msun) as BHs or stars
     a = loguni(u[3], 1e-3, 1e3) * AU
     e = min(u[4], 0.99)
-    inc, node, peri, M = math.acos(1 - 2 * u[5]), 2 * math.pi * u[6], 2 * math.pi * u[7], 2 * math.pi * u[8]
+    inc, node, peri, M = (
+        math.acos(1 - 2 * u[5]),
+        2 * math.pi * u[6],
+        2 * math.pi * u[7],
+        2 * math.pi * u[8],
+    )
     m3 = loguni(u[9], 0.1, 100.0)
-    b = loguni(u[10], 1.0, 1e5) * a        # impact parameter
-    vinf = loguni(u[11], 1.0, 100.0)       # km/s
+    b = loguni(u[10], 1.0, 1e5) * a  # impact parameter
+    vinf = loguni(u[11], 1.0, 100.0)  # km/s
     kw = lambda m: (14 if bh else 1) if m >= 5.0 else 1
-    rad = lambda m, k: 0.0 if k == 14 else 2.25e-8 * m ** 0.8   # pc (R_sun * M^0.8)
+    rad = lambda m, k: 0.0 if k == 14 else 2.25e-8 * m**0.8  # pc (R_sun * M^0.8)
     r, v = kepler_state(m1, m2, a, e, inc, node, peri, M)
     M12 = m1 + m2
-    bodies = [[m1] + [-m2 / M12 * c for c in r] + [-m2 / M12 * c for c in v],
-              [m2] + [m1 / M12 * c for c in r] + [m1 / M12 * c for c in v]]
+    bodies = [
+        [m1] + [-m2 / M12 * c for c in r] + [-m2 / M12 * c for c in v],
+        [m2] + [m1 / M12 * c for c in r] + [m1 / M12 * c for c in v],
+    ]
     # passer: straight-line start so that closest approach falls at mid-run (gravitational focusing ignored)
     d0 = vinf * PC_KMS_MYR * 0.5 * total_myr
     bodies.append([m3, -d0, b, 0.0, vinf, 0.0, 0.0])
@@ -109,17 +117,33 @@ def family_triple(u, total_myr):
     inc = math.acos(1 - 2 * u[8])
     M_in, M_out, peri_in, peri_out = (2 * math.pi * u[k] for k in (9, 10, 11, 12))
     kw = lambda m: (14 if bh else 1) if m >= 5.0 else 1
-    rad = lambda m, k: 0.0 if k == 14 else 2.25e-8 * m ** 0.8
+    rad = lambda m, k: 0.0 if k == 14 else 2.25e-8 * m**0.8
     ri, vi = kepler_state(m1, m2, a_in, e_in, 0.0, 0.0, peri_in, M_in)
     ro, vo = kepler_state(m1 + m2, m3, ratio * a_in, e_out, inc, 0.0, peri_out, M_out)
     M12, Mt = m1 + m2, m1 + m2 + m3
-    cin = [-m3 / Mt * c for c in ro]; vcin = [-m3 / Mt * c for c in vo]
-    bodies = [[m1] + [cin[k] - m2 / M12 * ri[k] for k in range(3)] + [vcin[k] - m2 / M12 * vi[k] for k in range(3)],
-              [m2] + [cin[k] + m1 / M12 * ri[k] for k in range(3)] + [vcin[k] + m1 / M12 * vi[k] for k in range(3)],
-              [m3] + [M12 / Mt * c for c in ro] + [M12 / Mt * c for c in vo]]
+    cin = [-m3 / Mt * c for c in ro]
+    vcin = [-m3 / Mt * c for c in vo]
+    bodies = [
+        [m1]
+        + [cin[k] - m2 / M12 * ri[k] for k in range(3)]
+        + [vcin[k] - m2 / M12 * vi[k] for k in range(3)],
+        [m2]
+        + [cin[k] + m1 / M12 * ri[k] for k in range(3)]
+        + [vcin[k] + m1 / M12 * vi[k] for k in range(3)],
+        [m3] + [M12 / Mt * c for c in ro] + [M12 / Mt * c for c in vo],
+    ]
     out = [bd + [kw(bd[0]), rad(bd[0], kw(bd[0]))] for bd in bodies]
-    desc = dict(m1=m1, m2=m2, m3=m3, bh=bh, a_in_au=a_in / AU, e_in=e_in, ratio=ratio, e_out=e_out,
-                inc_deg=math.degrees(inc))
+    desc = dict(
+        m1=m1,
+        m2=m2,
+        m3=m3,
+        bh=bh,
+        a_in_au=a_in / AU,
+        e_in=e_in,
+        ratio=ratio,
+        e_out=e_out,
+        inc_deg=math.degrees(inc),
+    )
     return out, desc
 
 
@@ -133,21 +157,40 @@ def family_binbin(u, total_myr):
     b = loguni(u[9], 0.1, 1e3) * max(a1, a2)
     vinf = loguni(u[10], 1.0, 100.0)
     kw = lambda mm: (14 if bh else 1) if mm >= 5.0 else 1
-    rad = lambda mm, k: 0.0 if k == 14 else 2.25e-8 * mm ** 0.8
-    r1, v1 = kepler_state(m[0], m[1], a1, e1, math.acos(1 - 2 * u[11]), 2 * math.pi * u[12], 0.0, 2 * math.pi * u[13])
-    r2, v2 = kepler_state(m[2], m[3], a2, e2, math.acos(1 - 2 * u[14]), 0.0, 2 * math.pi * u[15], 2 * math.pi * u[12])
+    rad = lambda mm, k: 0.0 if k == 14 else 2.25e-8 * mm**0.8
+    r1, v1 = kepler_state(
+        m[0], m[1], a1, e1, math.acos(1 - 2 * u[11]), 2 * math.pi * u[12], 0.0, 2 * math.pi * u[13]
+    )
+    r2, v2 = kepler_state(
+        m[2], m[3], a2, e2, math.acos(1 - 2 * u[14]), 0.0, 2 * math.pi * u[15], 2 * math.pi * u[12]
+    )
     d0 = vinf * PC_KMS_MYR * 0.5 * total_myr
     M1, M2 = m[0] + m[1], m[2] + m[3]
     c1, w1 = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
     c2, w2 = [-d0, b, 0.0], [vinf, 0.0, 0.0]
-    bodies = [[m[0]] + [c1[k] - m[1] / M1 * r1[k] for k in range(3)] + [w1[k] - m[1] / M1 * v1[k] for k in range(3)],
-              [m[1]] + [c1[k] + m[0] / M1 * r1[k] for k in range(3)] + [w1[k] + m[0] / M1 * v1[k] for k in range(3)],
-              [m[2]] + [c2[k] - m[3] / M2 * r2[k] for k in range(3)] + [w2[k] - m[3] / M2 * v2[k] for k in range(3)],
-              [m[3]] + [c2[k] + m[2] / M2 * r2[k] for k in range(3)] + [w2[k] + m[2] / M2 * v2[k] for k in range(3)]]
+    bodies = [
+        [m[0]]
+        + [c1[k] - m[1] / M1 * r1[k] for k in range(3)]
+        + [w1[k] - m[1] / M1 * v1[k] for k in range(3)],
+        [m[1]]
+        + [c1[k] + m[0] / M1 * r1[k] for k in range(3)]
+        + [w1[k] + m[0] / M1 * v1[k] for k in range(3)],
+        [m[2]]
+        + [c2[k] - m[3] / M2 * r2[k] for k in range(3)]
+        + [w2[k] - m[3] / M2 * v2[k] for k in range(3)],
+        [m[3]]
+        + [c2[k] + m[2] / M2 * r2[k] for k in range(3)]
+        + [w2[k] + m[2] / M2 * v2[k] for k in range(3)],
+    ]
     Mt = M1 + M2
     cm = [sum(bd[0] * bd[k] for bd in bodies) / Mt for k in range(1, 7)]
-    out = [[bd[0]] + [bd[c] - cm[c - 1] for c in range(1, 7)] + [kw(bd[0]), rad(bd[0], kw(bd[0]))] for bd in bodies]
-    return out, dict(m=m, bh=bh, a1_au=a1 / AU, a2_au=a2 / AU, e1=e1, e2=e2, b_over_a=b / max(a1, a2), vinf=vinf)
+    out = [
+        [bd[0]] + [bd[c] - cm[c - 1] for c in range(1, 7)] + [kw(bd[0]), rad(bd[0], kw(bd[0]))]
+        for bd in bodies
+    ]
+    return out, dict(
+        m=m, bh=bh, a1_au=a1 / AU, a2_au=a2 / AU, e1=e1, e2=e2, b_over_a=b / max(a1, a2), vinf=vinf
+    )
 
 
 def family_pnbh(u, total_myr):
@@ -155,29 +198,41 @@ def family_pnbh(u, total_myr):
     e) with a perturbing star or BH (m3, distance 10-1e4 a, v): PN orders, GW inspiral, mergers, the secular path"""
     m1, m2 = loguni(u[0], 5.0, 100.0), loguni(u[1], 5.0, 100.0)
     e = min(u[2], 0.95)
-    t_gw = loguni(u[3], 1e-4, 10.0)                     # Myr, Peters (1964) circular estimate, e-corrected below
+    t_gw = loguni(u[3], 1e-4, 10.0)  # Myr, Peters (1964) circular estimate, e-corrected below
     c_kms = 299792.458
-    beta = 64.0 / 5.0 * G ** 3 * m1 * m2 * (m1 + m2) / c_kms ** 5        # pc^4 / (pc/(km/s))
+    beta = 64.0 / 5.0 * G**3 * m1 * m2 * (m1 + m2) / c_kms**5  # pc^4 / (pc/(km/s))
     f_e = (1 - e * e) ** 3.5
-    a = (4.0 * beta * t_gw / PC_KMS_MYR / max(f_e, 1e-6)) ** 0.25          # pc
+    a = (4.0 * beta * t_gw / PC_KMS_MYR / max(f_e, 1e-6)) ** 0.25  # pc
     m3 = loguni(u[4], 0.1, 100.0)
     d = loguni(u[5], 10.0, 1e4) * a
     v3 = loguni(u[6], 1.0, 100.0)
-    r, v = kepler_state(m1, m2, a, e, math.acos(1 - 2 * u[7]), 2 * math.pi * u[8], 0.0, 2 * math.pi * u[9])
+    r, v = kepler_state(
+        m1, m2, a, e, math.acos(1 - 2 * u[7]), 2 * math.pi * u[8], 0.0, 2 * math.pi * u[9]
+    )
     M12 = m1 + m2
-    bodies = [[m1] + [-m2 / M12 * c for c in r] + [-m2 / M12 * c for c in v],
-              [m2] + [m1 / M12 * c for c in r] + [m1 / M12 * c for c in v],
-              [m3, d, 0.0, 0.0, -v3, 0.0, 0.0]]
+    bodies = [
+        [m1] + [-m2 / M12 * c for c in r] + [-m2 / M12 * c for c in v],
+        [m2] + [m1 / M12 * c for c in r] + [m1 / M12 * c for c in v],
+        [m3, d, 0.0, 0.0, -v3, 0.0, 0.0],
+    ]
     Mt = M12 + m3
     cm = [sum(bd[0] * bd[k] for bd in bodies) / Mt for k in range(1, 7)]
     kws = [14, 14, 14 if m3 >= 5.0 else 1]
-    out = [[bd[0]] + [bd[c] - cm[c - 1] for c in range(1, 7)] + [kws[i], 0.0 if kws[i] == 14 else 2.25e-8 * bd[0] ** 0.8]
-           for i, bd in enumerate(bodies)]
+    out = [
+        [bd[0]]
+        + [bd[c] - cm[c - 1] for c in range(1, 7)]
+        + [kws[i], 0.0 if kws[i] == 14 else 2.25e-8 * bd[0] ** 0.8]
+        for i, bd in enumerate(bodies)
+    ]
     return out, dict(m1=m1, m2=m2, e=e, t_gw_myr=t_gw, a_au=a / AU, m3=m3, d_over_a=d / a, v3=v3)
 
 
-FAMILIES = {"binflyby": (12, family_binflyby), "triple": (13, family_triple), "binbin": (16, family_binbin),
-            "pnbh": (10, family_pnbh)}
+FAMILIES = {
+    "binflyby": (12, family_binflyby),
+    "triple": (13, family_triple),
+    "binbin": (16, family_binbin),
+    "pnbh": (10, family_pnbh),
+}
 
 
 def energy(bodies):
@@ -198,12 +253,22 @@ def evaluate(args):
             f.write("# adversary\n")
             for b in bodies:
                 f.write(" ".join(repr(x) for x in b[:7]) + f" {int(b[7])} {b[8]!r}\n")
-        conf = cfg["base"] + [f"IC_FILE = {Path(d, 'ic.txt')}", f"TOTAL_TIME_MYR = {cfg['total_myr']}",
-                              f"E_REF = {cfg['eref']!r}", f"NGB_MREF = {cfg['nmref']!r}"]
+        conf = cfg["base"] + [
+            f"IC_FILE = {Path(d, 'ic.txt')}",
+            f"TOTAL_TIME_MYR = {cfg['total_myr']}",
+            f"E_REF = {cfg['eref']!r}",
+            f"NGB_MREF = {cfg['nmref']!r}",
+        ]
         Path(d, "config.txt").write_text("\n".join(conf) + "\n")
         try:
-            o = subprocess.run([cfg["exe"], "--config", "config.txt"], cwd=d, capture_output=True, text=True,
-                               timeout=cfg["timeout"], env={**os.environ, "OMP_NUM_THREADS": "1"})
+            o = subprocess.run(
+                [cfg["exe"], "--config", "config.txt"],
+                cwd=d,
+                capture_output=True,
+                text=True,
+                timeout=cfg["timeout"],
+                env={**os.environ, "OMP_NUM_THREADS": "1"},
+            )
             out, rc = o.stdout, o.returncode
         except subprocess.TimeoutExpired:
             return dict(u=u, desc=desc, score=None, why="timeout")
@@ -214,13 +279,23 @@ def evaluate(args):
     sub = [abs(float(x)) for x in re.findall(r"^SUBSYS_ERR step \d+ \S+ dE/E0 (\S+)", out, re.M)]
     e0 = abs(energy(bodies))
     de_c = float(de[-1]) * e0 / cfg["eref"] if de else 0.0
-    sig = re.findall(r"Types:\s+bin=(\d+)\s+fly=(\d+)\s+tri_s=(\d+)\s+tri_u=(\d+)\s+multi=(\d+)", out)
+    sig = re.findall(
+        r"Types:\s+bin=(\d+)\s+fly=(\d+)\s+tri_s=(\d+)\s+tri_u=(\d+)\s+multi=(\d+)", out
+    )
     integ = re.findall(r"Integration: LogH=(\d+).*?Secular=(\d+)", out)
-    signature = (tuple(int(x) > 0 for x in sig[-1]) if sig else ()) + \
-                (tuple(int(x) > 0 for x in integ[-1]) if integ else ())
+    signature = (tuple(int(x) > 0 for x in sig[-1]) if sig else ()) + (
+        tuple(int(x) > 0 for x in integ[-1]) if integ else ()
+    )
     score = max(de_c, max(sub) if sub else 0.0)
-    return dict(u=u, desc=desc, score=score, dE_cluster=de_c, subsys=max(sub) if sub else 0.0,
-                dL=float(dl[-1]) if dl else 0.0, signature=list(signature))
+    return dict(
+        u=u,
+        desc=desc,
+        score=score,
+        dE_cluster=de_c,
+        subsys=max(sub) if sub else 0.0,
+        dL=float(dl[-1]) if dl else 0.0,
+        signature=list(signature),
+    )
 
 
 def main():
@@ -234,22 +309,42 @@ def main():
     ap.add_argument("--generations", type=int, default=20)
     ap.add_argument("--pop", type=int, default=72)
     ap.add_argument("--total-myr", type=float, default=2e-3)
-    ap.add_argument("--eref", type=float, default=2.71184797e8)    # 200k seed-13 run
+    ap.add_argument("--eref", type=float, default=2.71184797e8)  # 200k seed-13 run
     ap.add_argument("--nmref", type=float, default=0.40052478)
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--legacy", action="store_true", help="binary without SUBSYS_ERR_TOL / STALL_DE_FACTOR (score: dE only)")
+    ap.add_argument(
+        "--legacy",
+        action="store_true",
+        help="binary without SUBSYS_ERR_TOL / STALL_DE_FACTOR (score: dE only)",
+    )
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "tmp").mkdir(exist_ok=True)
     rng = random.Random(a.seed)
     dim = FAMILIES[a.family][0]
-    base = ["TEST_CASE = particle_file", "INTEGRATOR = hhs", "COLLISIONAL = true", "PN_ORDER = 31",
-            "SSE_ENABLED = false", "PRINT_INTERVAL = 1", "PROFILING = false", "DT_MAX_MYR = 1e-3",
-            "STALL_FACTOR = 0"] + ([] if a.legacy else ["SUBSYS_ERR_TOL = 1e-30", "STALL_DE_FACTOR = 0"])
-    cfg = dict(family=a.family, exe=str(Path(a.exe).resolve()), total_myr=a.total_myr, eref=a.eref, nmref=a.nmref,
-               timeout=a.timeout, base=base, tmp=str(out / "tmp"))
+    base = [
+        "TEST_CASE = particle_file",
+        "INTEGRATOR = hhs",
+        "COLLISIONAL = true",
+        "PN_ORDER = 31",
+        "SSE_ENABLED = false",
+        "PRINT_INTERVAL = 1",
+        "PROFILING = false",
+        "DT_MAX_MYR = 1e-3",
+        "STALL_FACTOR = 0",
+    ] + ([] if a.legacy else ["SUBSYS_ERR_TOL = 1e-30", "STALL_DE_FACTOR = 0"])
+    cfg = dict(
+        family=a.family,
+        exe=str(Path(a.exe).resolve()),
+        total_myr=a.total_myr,
+        eref=a.eref,
+        nmref=a.nmref,
+        timeout=a.timeout,
+        base=base,
+        tmp=str(out / "tmp"),
+    )
     log = open(out / "evals.jsonl", "a")
     allr = []
 
@@ -262,8 +357,10 @@ def main():
         log.flush()
         allr.extend(r for r in res if r["score"] is not None)
         best = max((r["score"] for r in res if r["score"] is not None), default=0.0)
-        print(f"{tag}: {len(res)} evals, best {best:.3e}, overall {max((r['score'] for r in allr), default=0):.3e}",
-              flush=True)
+        print(
+            f"{tag}: {len(res)} evals, best {best:.3e}, overall {max((r['score'] for r in allr), default=0):.3e}",
+            flush=True,
+        )
         return res
 
     # 1. random
@@ -288,13 +385,15 @@ def main():
     # 3. evolution strategy from the worst
     sigma = 0.1
     for g in range(a.generations):
-        elite = sorted(allr, key=lambda r: -r["score"])[:max(4, a.pop // 8)]
+        elite = sorted(allr, key=lambda r: -r["score"])[: max(4, a.pop // 8)]
         kids = []
         for _ in range(a.pop):
             par = rng.choice(elite)["u"]
             kids.append([min(1.0, max(0.0, x + rng.gauss(0, sigma))) for x in par])
         res = run(kids, f"es{g}")
-        frac = sum(1 for r in res if r["score"] is not None and r["score"] >= elite[-1]["score"]) / max(len(res), 1)
+        frac = sum(
+            1 for r in res if r["score"] is not None and r["score"] >= elite[-1]["score"]
+        ) / max(len(res), 1)
         sigma *= 1.2 if frac > 0.2 else 0.85
     # worst distinct cases
     top, seen = [], []
@@ -313,11 +412,22 @@ def main():
             f.write(f"# adversary {a.family} score {r['score']:.3e} {json.dumps(desc)}\n")
             for b in bodies:
                 f.write(" ".join(repr(x) for x in b[:7]) + f" {int(b[7])} {b[8]!r}\n")
-        (d / "config.txt").write_text("\n".join(base + [f"IC_FILE = {(d / 'ic.txt').resolve()}",
-                                                        f"TOTAL_TIME_MYR = {a.total_myr}", f"E_REF = {a.eref!r}",
-                                                        f"NGB_MREF = {a.nmref!r}"]) + "\n")
-        print(f"top {k:02d} score {r['score']:.3e} dE {r['dE_cluster']:.2e} subsys {r['subsys']:.2e} dL {r['dL']:.1e} "
-              f"sig {r['signature']} {json.dumps({k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in r['desc'].items()})}")
+        (d / "config.txt").write_text(
+            "\n".join(
+                base
+                + [
+                    f"IC_FILE = {(d / 'ic.txt').resolve()}",
+                    f"TOTAL_TIME_MYR = {a.total_myr}",
+                    f"E_REF = {a.eref!r}",
+                    f"NGB_MREF = {a.nmref!r}",
+                ]
+            )
+            + "\n"
+        )
+        print(
+            f"top {k:02d} score {r['score']:.3e} dE {r['dE_cluster']:.2e} subsys {r['subsys']:.2e} dL {r['dL']:.1e} "
+            f"sig {r['signature']} {json.dumps({k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in r['desc'].items()})}"
+        )
 
 
 if __name__ == "__main__":

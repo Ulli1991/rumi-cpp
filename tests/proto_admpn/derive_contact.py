@@ -19,28 +19,57 @@
 import random
 import sympy as sp
 
-eps, nu = sp.symbols('epsilon nu')
+eps, nu = sp.symbols("epsilon nu")
 pi = sp.pi
-r, pr, p2 = sp.symbols('r pr p2', positive=True)
-a = sp.symbols('a1:5')
-b = sp.symbols('b1:10')
+r, pr, p2 = sp.symbols("r pr p2", positive=True)
+a = sp.symbols("a1:5")
+b = sp.symbols("b1:10")
 u = 1 / r
 
-H1 = sp.Rational(1, 8) * (3 * nu - 1) * p2**2 - sp.Rational(1, 2) * ((3 + nu) * p2 + nu * pr**2) * u + u**2 / 2
-H2 = (sp.Rational(1, 16) * (1 - 5 * nu + 5 * nu**2) * p2**3
-      + sp.Rational(1, 8) * ((5 - 20 * nu - 3 * nu**2) * p2**2 - 2 * nu**2 * pr**2 * p2 - 3 * nu**2 * pr**4) * u
-      + sp.Rational(1, 2) * ((5 + 8 * nu) * p2 + 3 * nu * pr**2) * u**2
-      - sp.Rational(1, 4) * (1 + 3 * nu) * u**3)
+H1 = (
+    sp.Rational(1, 8) * (3 * nu - 1) * p2**2
+    - sp.Rational(1, 2) * ((3 + nu) * p2 + nu * pr**2) * u
+    + u**2 / 2
+)
+H2 = (
+    sp.Rational(1, 16) * (1 - 5 * nu + 5 * nu**2) * p2**3
+    + sp.Rational(1, 8)
+    * ((5 - 20 * nu - 3 * nu**2) * p2**2 - 2 * nu**2 * pr**2 * p2 - 3 * nu**2 * pr**4)
+    * u
+    + sp.Rational(1, 2) * ((5 + 8 * nu) * p2 + 3 * nu * pr**2) * u**2
+    - sp.Rational(1, 4) * (1 + 3 * nu) * u**3
+)
 wk, ws = sp.Rational(41, 24), 0
-H3 = (sp.Rational(1, 128) * (-5 + 35 * nu - 70 * nu**2 + 35 * nu**3) * p2**4
-      + sp.Rational(1, 16) * ((-7 + 42 * nu - 53 * nu**2 - 5 * nu**3) * p2**3 + (2 - 3 * nu) * nu**2 * pr**2 * p2**2
-                              + 3 * (1 - nu) * nu**2 * pr**4 * p2 - 5 * nu**3 * pr**6) * u
-      + (sp.Rational(1, 16) * (-27 + 136 * nu + 109 * nu**2) * p2**2 + sp.Rational(1, 16) * (17 + 30 * nu) * nu * pr**2 * p2
-         + sp.Rational(1, 12) * (5 + 43 * nu) * nu * pr**4) * u**2
-      + ((-sp.Rational(25, 8) + (pi**2 / 64 - sp.Rational(335, 48)) * nu - sp.Rational(55, 12) * nu**2) * p2
-         + (-sp.Rational(85, 16) - 3 * pi**2 / 64 + sp.Rational(27, 8) * nu) * nu * pr**2) * u**3
-      + (sp.Rational(1, 8) + (sp.Rational(109, 12) - sp.Rational(21, 32) * pi**2) * nu) * u**4
-      + wk * (p2 - 3 * pr**2) * nu**2 * u**3 + ws * nu * u**4)
+H3 = (
+    sp.Rational(1, 128) * (-5 + 35 * nu - 70 * nu**2 + 35 * nu**3) * p2**4
+    + sp.Rational(1, 16)
+    * (
+        (-7 + 42 * nu - 53 * nu**2 - 5 * nu**3) * p2**3
+        + (2 - 3 * nu) * nu**2 * pr**2 * p2**2
+        + 3 * (1 - nu) * nu**2 * pr**4 * p2
+        - 5 * nu**3 * pr**6
+    )
+    * u
+    + (
+        sp.Rational(1, 16) * (-27 + 136 * nu + 109 * nu**2) * p2**2
+        + sp.Rational(1, 16) * (17 + 30 * nu) * nu * pr**2 * p2
+        + sp.Rational(1, 12) * (5 + 43 * nu) * nu * pr**4
+    )
+    * u**2
+    + (
+        (
+            -sp.Rational(25, 8)
+            + (pi**2 / 64 - sp.Rational(335, 48)) * nu
+            - sp.Rational(55, 12) * nu**2
+        )
+        * p2
+        + (-sp.Rational(85, 16) - 3 * pi**2 / 64 + sp.Rational(27, 8) * nu) * nu * pr**2
+    )
+    * u**3
+    + (sp.Rational(1, 8) + (sp.Rational(109, 12) - sp.Rational(21, 32) * pi**2) * nu) * u**4
+    + wk * (p2 - 3 * pr**2) * nu**2 * u**3
+    + ws * nu * u**4
+)
 H = p2 / 2 - u + eps * H1 + eps**2 * H2 + eps**3 * H3
 
 
@@ -68,14 +97,16 @@ def ddt_vec(v):  # v = (alpha, beta) for alpha n + beta p
 
 
 d2s = a[0] * p2 + a[1] * pr**2 + a[2] * u
-d3s = b[0] * p2**2 + b[1] * p2 * pr**2 + b[2] * pr**4 + b[3] * p2 * u + b[4] * pr**2 * u + b[5] * u**2
+d3s = (
+    b[0] * p2**2 + b[1] * p2 * pr**2 + b[2] * pr**4 + b[3] * p2 * u + b[4] * pr**2 * u + b[5] * u**2
+)
 d2p = a[3] * pr
 d3p = (b[6] * p2 + b[7] * pr**2 + b[8] * u) * pr
 xh = (r + eps**2 * d2s + eps**3 * d3s, eps**2 * d2p + eps**3 * d3p)
-print('building v_h, a_h ...', flush=True)
+print("building v_h, a_h ...", flush=True)
 vh = ddt_vec(xh)
 ah = ddt_vec(vh)
-print('done', flush=True)
+print("done", flush=True)
 
 
 # truncated power series in eps (coefficients of eps^0..eps^3), sympy coefficients
@@ -91,6 +122,7 @@ class TP:
     def __add__(self, o):
         o = o if isinstance(o, TP) else TP([o])
         return TP([x + y for x, y in zip(self.c, o.c)])
+
     __radd__ = __add__
 
     def __neg__(self):
@@ -106,6 +138,7 @@ class TP:
         if not isinstance(o, TP):
             return TP([x * o for x in self.c])
         return TP([sum(self.c[i] * o.c[k - i] for i in range(k + 1)) for k in range(4)])
+
     __rmul__ = __mul__
 
     def pw(self, alpha):  # self^alpha, self.c[0] != 0
@@ -132,33 +165,95 @@ def a_mh(x, v):
     E1, E2, E3 = TP([0, 1]), TP([0, 0, 1]), TP([0, 0, 0, 1])
     A1 = rd2 * (-sp.Rational(3, 2) * nu) + v2 * (1 + 3 * nu) - m * (4 + 2 * nu)
     B1 = rd * (-4 + 2 * nu)
-    v4 = v2 * v2; rd4 = rd2 * rd2; m2 = m * m
-    A2 = (rd4 * (sp.Rational(15, 8) * nu - sp.Rational(45, 8) * nu**2) + rd2 * v2 * (-sp.Rational(9, 2) * nu + 6 * nu**2)
-          + v4 * (3 * nu - 4 * nu**2)
-          + m * (rd2 * (-2 - 25 * nu - 2 * nu**2) + v2 * (-sp.Rational(13, 2) * nu + 2 * nu**2))
-          + m2 * (9 + sp.Rational(87, 4) * nu))
-    B2 = (rd2 * rd * (sp.Rational(9, 2) * nu + 3 * nu**2) + rd * v2 * (-sp.Rational(15, 2) * nu - 2 * nu**2)
-          + m * rd * (2 + sp.Rational(41, 2) * nu + 4 * nu**2))
+    v4 = v2 * v2
+    rd4 = rd2 * rd2
+    m2 = m * m
+    A2 = (
+        rd4 * (sp.Rational(15, 8) * nu - sp.Rational(45, 8) * nu**2)
+        + rd2 * v2 * (-sp.Rational(9, 2) * nu + 6 * nu**2)
+        + v4 * (3 * nu - 4 * nu**2)
+        + m * (rd2 * (-2 - 25 * nu - 2 * nu**2) + v2 * (-sp.Rational(13, 2) * nu + 2 * nu**2))
+        + m2 * (9 + sp.Rational(87, 4) * nu)
+    )
+    B2 = (
+        rd2 * rd * (sp.Rational(9, 2) * nu + 3 * nu**2)
+        + rd * v2 * (-sp.Rational(15, 2) * nu - 2 * nu**2)
+        + m * rd * (2 + sp.Rational(41, 2) * nu + 4 * nu**2)
+    )
     # 3PN terms only needed at eps^0 of their argument (they enter at eps^3)
     R, V2, M = rd.c[0], v2.c[0], m.c[0]
-    A3 = (-sp.Rational(35, 16) * R**6 * nu + sp.Rational(175, 16) * R**6 * nu**2 - sp.Rational(175, 16) * R**6 * nu**3
-          + sp.Rational(15, 2) * R**4 * nu * V2 - sp.Rational(135, 4) * R**4 * nu**2 * V2 + sp.Rational(255, 8) * R**4 * nu**3 * V2
-          - sp.Rational(15, 2) * R**2 * nu * V2**2 + sp.Rational(237, 8) * R**2 * nu**2 * V2**2 - sp.Rational(45, 2) * R**2 * nu**3 * V2**2
-          + sp.Rational(11, 4) * nu * V2**3 - sp.Rational(49, 4) * nu**2 * V2**3 + 13 * nu**3 * V2**3
-          + M * (79 * R**4 * nu - sp.Rational(69, 2) * R**4 * nu**2 - 30 * R**4 * nu**3 - 121 * R**2 * nu * V2
-                 + 16 * R**2 * nu**2 * V2 + 20 * R**2 * nu**3 * V2 + sp.Rational(75, 4) * nu * V2**2 + 8 * nu**2 * V2**2
-                 - 10 * nu**3 * V2**2)
-          + M**2 * (R**2 + sp.Rational(22717, 168) * R**2 * nu + sp.Rational(11, 8) * R**2 * nu**2 - 7 * R**2 * nu**3
-                    + sp.Rational(615, 64) * R**2 * nu * pi**2 - sp.Rational(20827, 840) * nu * V2 + nu**3 * V2
-                    - sp.Rational(123, 64) * nu * pi**2 * V2)
-          + M**3 * (-16 - sp.Rational(1399, 12) * nu - sp.Rational(71, 2) * nu**2 + sp.Rational(41, 16) * nu * pi**2))
-    B3 = (-sp.Rational(45, 8) * R**5 * nu + 15 * R**5 * nu**2 + sp.Rational(15, 4) * R**5 * nu**3 + 12 * R**3 * nu * V2
-          - sp.Rational(111, 4) * R**3 * nu**2 * V2 - 12 * R**3 * nu**3 * V2 - sp.Rational(65, 8) * R * nu * V2**2
-          + 19 * R * nu**2 * V2**2 + 6 * R * nu**3 * V2**2
-          + M * (sp.Rational(329, 6) * R**3 * nu + sp.Rational(59, 2) * R**3 * nu**2 + 18 * R**3 * nu**3 - 15 * R * nu * V2
-                 - 27 * R * nu**2 * V2 - 10 * R * nu**3 * V2)
-          + M**2 * (-4 * R - sp.Rational(5849, 840) * R * nu + 25 * R * nu**2 + 8 * R * nu**3
-                    - sp.Rational(123, 32) * R * nu * pi**2))
+    A3 = (
+        -sp.Rational(35, 16) * R**6 * nu
+        + sp.Rational(175, 16) * R**6 * nu**2
+        - sp.Rational(175, 16) * R**6 * nu**3
+        + sp.Rational(15, 2) * R**4 * nu * V2
+        - sp.Rational(135, 4) * R**4 * nu**2 * V2
+        + sp.Rational(255, 8) * R**4 * nu**3 * V2
+        - sp.Rational(15, 2) * R**2 * nu * V2**2
+        + sp.Rational(237, 8) * R**2 * nu**2 * V2**2
+        - sp.Rational(45, 2) * R**2 * nu**3 * V2**2
+        + sp.Rational(11, 4) * nu * V2**3
+        - sp.Rational(49, 4) * nu**2 * V2**3
+        + 13 * nu**3 * V2**3
+        + M
+        * (
+            79 * R**4 * nu
+            - sp.Rational(69, 2) * R**4 * nu**2
+            - 30 * R**4 * nu**3
+            - 121 * R**2 * nu * V2
+            + 16 * R**2 * nu**2 * V2
+            + 20 * R**2 * nu**3 * V2
+            + sp.Rational(75, 4) * nu * V2**2
+            + 8 * nu**2 * V2**2
+            - 10 * nu**3 * V2**2
+        )
+        + M**2
+        * (
+            R**2
+            + sp.Rational(22717, 168) * R**2 * nu
+            + sp.Rational(11, 8) * R**2 * nu**2
+            - 7 * R**2 * nu**3
+            + sp.Rational(615, 64) * R**2 * nu * pi**2
+            - sp.Rational(20827, 840) * nu * V2
+            + nu**3 * V2
+            - sp.Rational(123, 64) * nu * pi**2 * V2
+        )
+        + M**3
+        * (
+            -16
+            - sp.Rational(1399, 12) * nu
+            - sp.Rational(71, 2) * nu**2
+            + sp.Rational(41, 16) * nu * pi**2
+        )
+    )
+    B3 = (
+        -sp.Rational(45, 8) * R**5 * nu
+        + 15 * R**5 * nu**2
+        + sp.Rational(15, 4) * R**5 * nu**3
+        + 12 * R**3 * nu * V2
+        - sp.Rational(111, 4) * R**3 * nu**2 * V2
+        - 12 * R**3 * nu**3 * V2
+        - sp.Rational(65, 8) * R * nu * V2**2
+        + 19 * R * nu**2 * V2**2
+        + 6 * R * nu**3 * V2**2
+        + M
+        * (
+            sp.Rational(329, 6) * R**3 * nu
+            + sp.Rational(59, 2) * R**3 * nu**2
+            + 18 * R**3 * nu**3
+            - 15 * R * nu * V2
+            - 27 * R * nu**2 * V2
+            - 10 * R * nu**3 * V2
+        )
+        + M**2
+        * (
+            -4 * R
+            - sp.Rational(5849, 840) * R * nu
+            + 25 * R * nu**2
+            + 8 * R * nu**3
+            - sp.Rational(123, 32) * R * nu * pi**2
+        )
+    )
     A = E1 * A1 + E2 * A2 + E3 * A3
     B = E1 * B1 + E2 * B2 + E3 * B3
     f = (irr * irr) * (-1)
@@ -182,23 +277,25 @@ for k in range(12):
         d = al[comp] - ar[comp]
         for order in (0, 1):
             c = sp.simplify(d.c[order])
-            assert c == 0, f'order {order} residual nonzero: {c}'
+            assert c == 0, f"order {order} residual nonzero: {c}"
         res[2].append(d.c[2])
         res[3].append(d.c[3])
-    print('point', k, 'done', flush=True)
+    print("point", k, "done", flush=True)
 
 sol2 = sp.solve(res[2], a, dict=True)
-print('2PN solution:', sol2)
-assert sol2, '2PN system inconsistent'
+print("2PN solution:", sol2)
+assert sol2, "2PN system inconsistent"
 s2 = sol2[0]
 eq3 = [sp.expand(e.subs(s2)) for e in res[3]]
 sol3 = sp.solve(eq3, b, dict=True)
-print('3PN solution:', sol3)
-assert sol3, '3PN system inconsistent'
+print("3PN solution:", sol3)
+assert sol3, "3PN system inconsistent"
 s3 = sol3[0]
-print('consistent: the ADM 3PN Hamiltonian and the MH 3PN acceleration are related by the contact transformation')
-print('// ---- C++ (contact_coeffs.h)')
+print(
+    "consistent: the ADM 3PN Hamiltonian and the MH 3PN acceleration are related by the contact transformation"
+)
+print("// ---- C++ (contact_coeffs.h)")
 for i, key in enumerate(a):
-    print(f'    K.a[{i}] = {sp.ccode(sp.expand(s2[key]))};')
+    print(f"    K.a[{i}] = {sp.ccode(sp.expand(s2[key]))};")
 for i, key in enumerate(b):
-    print(f'    K.b[{i}] = {sp.ccode(sp.expand(s3[key]))};')
+    print(f"    K.b[{i}] = {sp.ccode(sp.expand(s3[key]))};")

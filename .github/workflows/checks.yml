@@ -18,6 +18,11 @@ jobs:
         with:
           submodules: recursive
       - run: sudo apt-get update && sudo apt-get install -y ninja-build libhdf5-dev libopenmpi-dev openmpi-bin
+      - name: Python lint and format (ruff)
+        run: |
+          python3 -m pip install --break-system-packages "ruff>=0.16"
+          ruff check .
+          ruff format --check .
       - name: Run cofactor Dual-AD checks (fmm_fsi & energy_books + negative controls)
         run: |
           git clone --depth 1 https://github.com/Ulli1991/cofactor.git /tmp/cofactor

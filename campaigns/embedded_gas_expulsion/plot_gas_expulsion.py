@@ -10,6 +10,7 @@ Strictly follows `scripts/figstyle.py` and LUNA baseline house style (`figure_cr
   - Natural 2-column journal layouts: `1x3` full-width for Fig. 9, `1x2` full-width for Fig. 10
   - Concise frameless legends (`figstyle.legend`), real Unicode en-dashes `–`, LUNA tab palette.
 """
+
 from pathlib import Path
 import sys
 
@@ -28,8 +29,15 @@ AU_IN_PC = 4.84813681109536e-6
 
 def panel_tag(ax, letter: str, x: float = 0.038, y: float = 0.955):
     return ax.text(
-        x, y, f"({letter})", transform=ax.transAxes, ha="left", va="top",
-        fontsize=12, color="0.15", zorder=8,
+        x,
+        y,
+        f"({letter})",
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        fontsize=12,
+        color="0.15",
+        zorder=8,
     )
 
 
@@ -77,9 +85,9 @@ def make_figures(run_dir: Path, out_dir: Path):
     m_star_norm = ts[:, 3] / float(np.max(ts[:, 3]))
     m_gas_norm = ts[:, 4] / float(ts[0, 4])
     f_bnd = ts[:, 5]
-    rh_bnd = ts[:, 6]
+    rh_bnd = ts[:, 6]  # noqa: F841
     e_bodies = ts[:, 8]
-    e_books = ts[:, 9]
+    e_books = ts[:, 9]  # noqa: F841
     w_kick = ts[:, 10]
     e_set = ts[:, 11]
     e_ref = np.maximum(ts[:, 12], 1e-30)
@@ -113,7 +121,14 @@ def make_figures(run_dir: Path, out_dir: Path):
 
     # Panel (a): Dimensionless mass & bound fraction + r_h(t)/r_{h,0} or normalized cluster fractions
     ax = axes[0]
-    ax.plot(t_myr, m_gas_norm, "--", color="0.35", lw=1.9, label=r"$M_{\mathrm{gas}} / M_{\mathrm{gas},0}$")
+    ax.plot(
+        t_myr,
+        m_gas_norm,
+        "--",
+        color="0.35",
+        lw=1.9,
+        label=r"$M_{\mathrm{gas}} / M_{\mathrm{gas},0}$",
+    )
     ax.plot(t_myr, m_star_norm, "-", color="#1f77b4", lw=2.0, label=r"$M_\star / M_{\star,\max}$")
     ax.plot(t_myr, f_bnd, "-", color="#ff7f0e", lw=2.1, label=r"$f_{\mathrm{bound}}$")
     ax.axvline(0.5, ls=":", color="0.35", lw=1.4)
@@ -129,22 +144,58 @@ def make_figures(run_dir: Path, out_dir: Path):
     # Panel (b): Coupled host + N-body energy, momentum & angular-momentum ledger conservation
     ax = axes[1]
     mask_t = t_myr > 0.0
-    ax.semilogy(t_myr[mask_t], unbooked_err[mask_t], "--", color="0.35", lw=1.8,
-                label=r"$|E_{\mathrm{bodies}} - E_{\mathrm{set}}| / E_{\mathrm{ref}}$")
-    ax.semilogy(t_myr[mask_t], rel_err[mask_t], "-", color="#1f77b4", lw=2.0,
-                label=r"$|\Delta E_{\mathrm{ledger}}| / E_{\mathrm{ref}}$")
+    ax.semilogy(
+        t_myr[mask_t],
+        unbooked_err[mask_t],
+        "--",
+        color="0.35",
+        lw=1.8,
+        label=r"$|E_{\mathrm{bodies}} - E_{\mathrm{set}}| / E_{\mathrm{ref}}$",
+    )
+    ax.semilogy(
+        t_myr[mask_t],
+        rel_err[mask_t],
+        "-",
+        color="#1f77b4",
+        lw=2.0,
+        label=r"$|\Delta E_{\mathrm{ledger}}| / E_{\mathrm{ref}}$",
+    )
     if ts.shape[1] >= 25:
         dp_m = np.maximum(ts[:, 23], 1e-16)
         dl_l0 = np.maximum(ts[:, 24], 1e-16)
-        ax.semilogy(t_myr[mask_t], dl_l0[mask_t], "-.", color="#2ca02c", lw=1.8,
-                    label=r"$|\Delta \mathbf{L}| / L_0$")
-        ax.semilogy(t_myr[mask_t], dp_m[mask_t], ":", color="#d62728", lw=1.8,
-                    label=r"$|\Delta \mathbf{P}| / M\ [\mathrm{km\,s^{-1}}]$")
+        ax.semilogy(
+            t_myr[mask_t],
+            dl_l0[mask_t],
+            "-.",
+            color="#2ca02c",
+            lw=1.8,
+            label=r"$|\Delta \mathbf{L}| / L_0$",
+        )
+        ax.semilogy(
+            t_myr[mask_t],
+            dp_m[mask_t],
+            ":",
+            color="#d62728",
+            lw=1.8,
+            label=r"$|\Delta \mathbf{P}| / M\ [\mathrm{km\,s^{-1}}]$",
+        )
     else:
-        ax.semilogy(t_myr[mask_t], work_frac[mask_t], "-.", color="#ff7f0e", lw=1.8,
-                    label=r"$|W_{\mathrm{kick}}| / E_{\mathrm{ref}}$")
+        ax.semilogy(
+            t_myr[mask_t],
+            work_frac[mask_t],
+            "-.",
+            color="#ff7f0e",
+            lw=1.8,
+            label=r"$|W_{\mathrm{kick}}| / E_{\mathrm{ref}}$",
+        )
     ax.set_xlim(-0.08, float(t_myr[-1]) * 1.02)
-    ymin_l = 1e-16 if ts.shape[1] >= 25 else min(10.0 ** (np.floor(np.log10(max(float(np.min(rel_err[mask_t])), 1e-15))) - 0.6), 1.0e-10)
+    ymin_l = (
+        1e-16
+        if ts.shape[1] >= 25
+        else min(
+            10.0 ** (np.floor(np.log10(max(float(np.min(rel_err[mask_t])), 1e-15))) - 0.6), 1.0e-10
+        )
+    )
     ax.set_ylim(ymin_l, 3.0e1)
     ax.set_xlabel("Time [Myr]")
     ax.set_ylabel("Conservation residual")
@@ -162,9 +213,9 @@ def make_figures(run_dir: Path, out_dir: Path):
     h_rem, _ = np.histogram(np.log10(np.clip(a_remnant_au, 1e-3, 1e5)), bins=bins)
     h_halo, _ = np.histogram(np.log10(np.clip(a_halo_au, 1e-3, 1e5)), bins=bins)
 
-    axc.plot(10.0 ** ctrs, h_birth / dlga, "--", color="0.35", lw=1.9, label="Birth")
-    axc.plot(10.0 ** ctrs, h_rem / dlga, "-", color="#1f77b4", lw=2.1, label="Bound remnant")
-    axc.plot(10.0 ** ctrs, h_halo / dlga, "-", color="#ff7f0e", lw=2.0, label="Unbound")
+    axc.plot(10.0**ctrs, h_birth / dlga, "--", color="0.35", lw=1.9, label="Birth")
+    axc.plot(10.0**ctrs, h_rem / dlga, "-", color="#1f77b4", lw=2.1, label="Bound remnant")
+    axc.plot(10.0**ctrs, h_halo / dlga, "-", color="#ff7f0e", lw=2.0, label="Unbound")
 
     axc.set_xscale("log")
     axc.set_xlim(10.0 ** bins[0], 10.0 ** bins[-1])
@@ -197,13 +248,34 @@ def make_figures(run_dir: Path, out_dir: Path):
     ob_mask = (kw_unb < 13) & (m_unb >= 8.0)
     bh_mask = kw_unb >= 13
 
-    axa.scatter(m_unb[low_mask], v_unb[low_mask], s=8, color="#1f77b4", alpha=0.28, rasterized=True,
-                label=r"$m_{\mathrm{ZAMS}} < 8\,M_\odot$")
-    axa.scatter(m_unb[ob_mask], v_unb[ob_mask], s=28, color="#ff7f0e", alpha=0.88, edgecolors="none",
-                label=r"$m_{\mathrm{ZAMS}} \geq 8\,M_\odot$")
+    axa.scatter(
+        m_unb[low_mask],
+        v_unb[low_mask],
+        s=8,
+        color="#1f77b4",
+        alpha=0.28,
+        rasterized=True,
+        label=r"$m_{\mathrm{ZAMS}} < 8\,M_\odot$",
+    )
+    axa.scatter(
+        m_unb[ob_mask],
+        v_unb[ob_mask],
+        s=28,
+        color="#ff7f0e",
+        alpha=0.88,
+        edgecolors="none",
+        label=r"$m_{\mathrm{ZAMS}} \geq 8\,M_\odot$",
+    )
     if np.any(bh_mask):
-        axa.scatter(m_unb[bh_mask], v_unb[bh_mask], s=48, marker="*", color="#d62728", zorder=6,
-                    label="Black holes")
+        axa.scatter(
+            m_unb[bh_mask],
+            v_unb[bh_mask],
+            s=48,
+            marker="*",
+            color="#d62728",
+            zorder=6,
+            label="Black holes",
+        )
 
     axa.axhline(30.0, ls=":", color="0.35", lw=1.4)
 
@@ -220,11 +292,13 @@ def make_figures(run_dir: Path, out_dir: Path):
 
     # Panel (b): Continuous complementary cumulative distribution f(> v_inf) vs v_inf [km/s]
     axb = axes[1]
-    v_grid = np.geomspace(0.5, max(160.0, float(np.max(v_unb)) * 1.15 if len(v_unb) else 160.0), 240)
+    v_grid = np.geomspace(
+        0.5, max(160.0, float(np.max(v_unb)) * 1.15 if len(v_unb) else 160.0), 240
+    )
     classes = [
-        ((kw < 13) & (m_zams < 2.0), "#1f77b4", "-",  r"$< 2\,M_\odot$"),
+        ((kw < 13) & (m_zams < 2.0), "#1f77b4", "-", r"$< 2\,M_\odot$"),
         ((kw < 13) & (m_zams >= 2.0) & (m_zams < 8.0), "#2ca02c", "--", "2\u20138 $M_\\odot$"),
-        ((kw < 13) & (m_zams >= 8.0), "#ff7f0e", "-",  r"$\geq 8\,M_\odot$ (OB)"),
+        ((kw < 13) & (m_zams >= 8.0), "#ff7f0e", "-", r"$\geq 8\,M_\odot$ (OB)"),
         (kw >= 13, "#d62728", "-.", "Black holes"),
     ]
     ymin_ccdf = 1.0
@@ -252,10 +326,16 @@ def make_figures(run_dir: Path, out_dir: Path):
         p = out_dir / f"fig10_gas_expulsion_runaways.{ext}"
         fig.savefig(p, dpi=200)
     plt.close(fig)
-    print(f"Wrote {out_dir}/fig9_gas_expulsion_cluster.{{pdf,png}} and fig10_gas_expulsion_runaways.{{pdf,png}}")
+    print(
+        f"Wrote {out_dir}/fig9_gas_expulsion_cluster.{{pdf,png}} and fig10_gas_expulsion_runaways.{{pdf,png}}"
+    )
 
 
 if __name__ == "__main__":
-    rdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/ptmp/uli/rumi-paper-out/app3_gas_expulsion")
+    rdir = (
+        Path(sys.argv[1])
+        if len(sys.argv) > 1
+        else Path("/ptmp/uli/rumi-paper-out/app3_gas_expulsion")
+    )
     odir = Path(sys.argv[2]) if len(sys.argv) > 2 else (REPO / "code_paper_figs")
     make_figures(rdir, odir)

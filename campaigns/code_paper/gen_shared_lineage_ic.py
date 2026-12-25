@@ -12,6 +12,7 @@ together with the exact consistent gravitational constant ratio so BOTH codes ev
     Scaling velocities by V_SCALE = sqrt(G_PETAR / G_RUMI) and time by T_SCALE = 1 / V_SCALE guarantees
     v^2 / (G M / r) is bit-for-bit identical (0-ULP virial ratio & binary semi-major axes / eccentricities)!
 """
+
 import math
 import sys
 from pathlib import Path
@@ -19,7 +20,9 @@ import numpy as np
 
 G_RUMI = 4.300917270036279e-3
 G_PETAR = 0.00449830997959438
-V_KMS_TO_PETAR = math.sqrt(G_PETAR / G_RUMI)  # 1.0226903205310483 -> exact virial & orbital a,e match!
+V_KMS_TO_PETAR = math.sqrt(
+    G_PETAR / G_RUMI
+)  # 1.0226903205310483 -> exact virial & orbital a,e match!
 AU_IN_PC = 4.84813681109536e-6
 PLUMMER_SCALE_FACTOR = 1.0 / math.sqrt(2.0 ** (2.0 / 3.0) - 1.0)  # r_h / a_p = 1.304766...
 
@@ -35,14 +38,24 @@ def sample_kroupa(n: int, rng: np.random.Generator, m_min=0.10, m_max=30.0) -> n
     u = rng.random(n)
     m = np.empty(n, dtype=np.float64)
     lo = u_branch < p1
-    m[lo] = (m_min ** (1.0 - a1) + u[lo] * (m_brk ** (1.0 - a1) - m_min ** (1.0 - a1))) ** (1.0 / (1.0 - a1))
-    m[~lo] = (m_brk ** (1.0 - a2) + u[~lo] * (m_max ** (1.0 - a2) - m_brk ** (1.0 - a2))) ** (1.0 / (1.0 - a2))
+    m[lo] = (m_min ** (1.0 - a1) + u[lo] * (m_brk ** (1.0 - a1) - m_min ** (1.0 - a1))) ** (
+        1.0 / (1.0 - a1)
+    )
+    m[~lo] = (m_brk ** (1.0 - a2) + u[~lo] * (m_max ** (1.0 - a2) - m_brk ** (1.0 - a2))) ** (
+        1.0 / (1.0 - a2)
+    )
     return m
 
 
-def generate_shared_ic(out_dir: Path, n_stars: int = 32768, r_half_pc: float = 0.50,
-                       f_bin: float = 0.20, a_min_au: float = 0.10, a_max_au: float = 100.0,
-                       seed: int = 20261209):
+def generate_shared_ic(
+    out_dir: Path,
+    n_stars: int = 32768,
+    r_half_pc: float = 0.50,
+    f_bin: float = 0.20,
+    a_min_au: float = 0.10,
+    a_max_au: float = 100.0,
+    seed: int = 20261209,
+):
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
 
@@ -80,7 +93,9 @@ def generate_shared_ic(out_dir: Path, n_stars: int = 32768, r_half_pc: float = 0
 
     # Sample Plummer phase-space positions & velocities for the (n_bin + n_sing) dynamical objects!
     n_obj = n_bin + n_sing
-    m_obj = np.array([masses[i] + masses[j] for i, j in pairs] + [masses[k] for k in singles], dtype=np.float64)
+    m_obj = np.array(
+        [masses[i] + masses[j] for i, j in pairs] + [masses[k] for k in singles], dtype=np.float64
+    )
     m_tot = float(np.sum(m_obj))
     a_p = r_half_pc / PLUMMER_SCALE_FACTOR
 
@@ -97,7 +112,7 @@ def generate_shared_ic(out_dir: Path, n_stars: int = 32768, r_half_pc: float = 0
     todo = np.arange(n_obj)
     while len(todo) > 0:
         q_try = rng.random(len(todo))
-        g_try = (q_try ** 2) * ((1.0 - q_try ** 2) ** 3.5)
+        g_try = (q_try**2) * ((1.0 - q_try**2) ** 3.5)
         ok = (0.1 * rng.random(len(todo))) < g_try
         q_acc[todo[ok]] = q_try[ok]
         todo = todo[~ok]
@@ -105,7 +120,9 @@ def generate_shared_ic(out_dir: Path, n_stars: int = 32768, r_half_pc: float = 0
     ctv = 2.0 * rng.random(n_obj) - 1.0
     stv = np.sqrt(np.maximum(0.0, 1.0 - ctv * ctv))
     phv = 2.0 * math.pi * rng.random(n_obj)
-    vel_obj = np.column_stack([spd_obj * stv * np.cos(phv), spd_obj * stv * np.sin(phv), spd_obj * ctv])
+    vel_obj = np.column_stack(
+        [spd_obj * stv * np.cos(phv), spd_obj * stv * np.sin(phv), spd_obj * ctv]
+    )
 
     # Center of mass shift on objects
     com_x = np.sum(m_obj[:, None] * pos_obj, axis=0) / m_tot
@@ -135,7 +152,7 @@ def generate_shared_ic(out_dir: Path, n_stars: int = 32768, r_half_pc: float = 0
         fe = math.sqrt(max(0.0, 1.0 - ecc * ecc))
         rx_o = a_pc * (cE - ecc)
         ry_o = a_pc * fe * sE
-        n_m = math.sqrt(G_RUMI * mb / (a_pc ** 3))
+        n_m = math.sqrt(G_RUMI * mb / (a_pc**3))
         den = 1.0 - ecc * cE
         vx_o = -a_pc * n_m * sE / den
         vy_o = a_pc * n_m * fe * cE / den
@@ -172,11 +189,13 @@ def generate_shared_ic(out_dir: Path, n_stars: int = 32768, r_half_pc: float = 0
     # 1. Write RUMI++ ASCII IC_FILE (kw = 1, R = 0 -> pure point-mass Newtonian gravity!)
     rumi_ic = out_dir / "shared_32k_fb20_rumi.ic"
     with rumi_ic.open("w") as f:
-        f.write(f"# Shared RUMI++/PeTar point-mass Kroupa+binaries IC: N={n_stars}, N_bin={n_bin}, r_h={r_half_pc} pc, M={m_tot:.6f} Msun\n")
+        f.write(
+            f"# Shared RUMI++/PeTar point-mass Kroupa+binaries IC: N={n_stars}, N_bin={n_bin}, r_h={r_half_pc} pc, M={m_tot:.6f} Msun\n"
+        )
         for i in range(n_stars):
             f.write(
-                f"{m_all[i]:.17g} {pos_all[i,0]:.17g} {pos_all[i,1]:.17g} {pos_all[i,2]:.17g} "
-                f"{vel_all[i,0]:.17g} {vel_all[i,1]:.17g} {vel_all[i,2]:.17g} 1 0\n"
+                f"{m_all[i]:.17g} {pos_all[i, 0]:.17g} {pos_all[i, 1]:.17g} {pos_all[i, 2]:.17g} "
+                f"{vel_all[i, 0]:.17g} {vel_all[i, 1]:.17g} {vel_all[i, 2]:.17g} 1 0\n"
             )
 
     # 2. Write 7-column raw ASCII file in [Msun, pc, pc/Myr] for `petar.init -s bse`
@@ -186,11 +205,13 @@ def generate_shared_ic(out_dir: Path, n_stars: int = 32768, r_half_pc: float = 0
         for i in range(n_stars):
             vp = vel_all[i] * V_KMS_TO_PETAR
             f.write(
-                f"{m_all[i]:.17g} {pos_all[i,0]:.17g} {pos_all[i,1]:.17g} {pos_all[i,2]:.17g} "
+                f"{m_all[i]:.17g} {pos_all[i, 0]:.17g} {pos_all[i, 1]:.17g} {pos_all[i, 2]:.17g} "
                 f"{vp[0]:.17g} {vp[1]:.17g} {vp[2]:.17g}\n"
             )
 
-    print(f"Generated shared IC: N={n_stars} (N_bin={n_bin}), M_tot={m_tot:.2f} Msun, r_h={r_half_pc} pc")
+    print(
+        f"Generated shared IC: N={n_stars} (N_bin={n_bin}), M_tot={m_tot:.2f} Msun, r_h={r_half_pc} pc"
+    )
     print(f"  RUMI++ IC : {rumi_ic}")
     print(f"  PeTar raw : {petar_raw}")
 

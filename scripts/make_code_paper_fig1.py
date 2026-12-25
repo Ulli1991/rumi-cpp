@@ -12,6 +12,7 @@ Strictly follows `scripts/figstyle.py` and `figure_critique_and_luna_style_2026-
     (b) `SDAR` (solid line) vs `Plain LogH` (open circles across full `0-1600 yr`) on `1 - e_in(t)` for `e_out = 0.99` ZLK triple
     (c) Eccentricity `e_r(a / R_S)` circularisation of spinning `1-3.5PN` BH-BH inspirals on top of `Peters (1964)` down to `10 R_S`.
 """
+
 import json
 import math
 import os
@@ -34,16 +35,27 @@ import run_case as rc  # noqa: E402
 
 def panel_tag(ax, letter: str, x: float = 0.038, y: float = 0.955):
     return ax.text(
-        x, y, f"({letter})", transform=ax.transAxes, ha="left", va="top",
-        fontsize=12, color="0.15", zorder=9,
+        x,
+        y,
+        f"({letter})",
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        fontsize=12,
+        color="0.15",
+        zorder=9,
     )
 
 
 def peters_g(e):
-    return (e ** (12.0 / 19.0)) / (1.0 - e * e) * ((1.0 + 121.0 / 304.0 * e * e) ** (870.0 / 2299.0))
+    return (
+        (e ** (12.0 / 19.0)) / (1.0 - e * e) * ((1.0 + 121.0 / 304.0 * e * e) ** (870.0 / 2299.0))
+    )
 
 
-def run_cfg_dumps(exe: str, cfg: dict, env: dict | None = None, dumps: bool = False, timeout: int = 900):
+def run_cfg_dumps(
+    exe: str, cfg: dict, env: dict | None = None, dumps: bool = False, timeout: int = 900
+):
     base_env = {**os.environ, "OMP_PROC_BIND": "false", "OMP_NUM_THREADS": "4"}
     if env:
         base_env.update(env)
@@ -52,9 +64,13 @@ def run_cfg_dumps(exe: str, cfg: dict, env: dict | None = None, dumps: bool = Fa
     with tempfile.TemporaryDirectory() as d:
         full_cfg = {**rc.OLD_DEFAULTS, **cfg}
         Path(d, "config.txt").write_text("".join(f"{k} = {v}\n" for k, v in full_cfg.items()))
-        proc = subprocess.run([exe], cwd=d, capture_output=True, text=True, env=base_env, timeout=timeout)
+        proc = subprocess.run(
+            [exe], cwd=d, capture_output=True, text=True, env=base_env, timeout=timeout
+        )
         if proc.returncode != 0:
-            raise RuntimeError(f"rumi exited {proc.returncode}:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}")
+            raise RuntimeError(
+                f"rumi exited {proc.returncode}:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+            )
         frames = []
         if dumps:
             for f in sorted(Path(d).glob("dump_*.bin"), key=lambda p: int(p.stem.split("_")[1])):
@@ -89,15 +105,31 @@ def parse_step_series(stdout: str):
     return arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
 
 
-def extract_peters_track_orbit_elements(exe: str, e0: float, a_pc: str, t_myr: str, dt_myr: str, pc_to_rs: float):
+def extract_peters_track_orbit_elements(
+    exe: str, e0: float, a_pc: str, t_myr: str, dt_myr: str, pc_to_rs: float
+):
     pet_cfg = {
-        "TEST_CASE": "binary_test", "INTEGRATOR": "hhs",
-        "BINARY_A_PC": a_pc, "BINARY_E": f"{e0}", "BINARY_M1": "10.0", "BINARY_M2": "10.0",
-        "TOTAL_TIME_MYR": t_myr, "DT_MAX_MYR": dt_myr, "DT_MIN_MYR": "1e-24",
-        "SOFTENING_PC": "0", "COLLISIONAL": "true", "PN_ORDER": "63", "M_PN": "5.0",
-        "BINARY_CHI1": "0.4,0.3,0.5", "BINARY_CHI2": "-0.3,0.4,0.4",
-        "SSE_ENABLED": "false", "TEST_STELLAR_RADIUS_RSUN": "0", "ETA_GBS": "1e-12",
-        "ETA_RESTART": "0", "PRINT_INTERVAL": "1", "PROFILING": "false",
+        "TEST_CASE": "binary_test",
+        "INTEGRATOR": "hhs",
+        "BINARY_A_PC": a_pc,
+        "BINARY_E": f"{e0}",
+        "BINARY_M1": "10.0",
+        "BINARY_M2": "10.0",
+        "TOTAL_TIME_MYR": t_myr,
+        "DT_MAX_MYR": dt_myr,
+        "DT_MIN_MYR": "1e-24",
+        "SOFTENING_PC": "0",
+        "COLLISIONAL": "true",
+        "PN_ORDER": "63",
+        "M_PN": "5.0",
+        "BINARY_CHI1": "0.4,0.3,0.5",
+        "BINARY_CHI2": "-0.3,0.4,0.4",
+        "SSE_ENABLED": "false",
+        "TEST_STELLAR_RADIUS_RSUN": "0",
+        "ETA_GBS": "1e-12",
+        "ETA_RESTART": "0",
+        "PRINT_INTERVAL": "1",
+        "PROFILING": "false",
     }
     _, frames_pet = run_cfg_dumps(exe, pet_cfg, dumps=True)
     C_KMS = 299792.458
@@ -126,11 +158,13 @@ def extract_peters_track_orbit_elements(exe: str, e0: float, a_pc: str, t_myr: s
         if eps >= 0.0:
             continue
         hv = np.cross(dr, dv)
-        h_mag = float(np.linalg.norm(hv)) * (1.0 + ((1.0 - 3.0 * nu) * 0.5 * v2 + (3.0 + nu) * mu / rmag) / c2)
+        h_mag = float(np.linalg.norm(hv)) * (
+            1.0 + ((1.0 - 3.0 * nu) * 0.5 * v2 + (3.0 + nu) * mu / rmag) / c2
+        )
         ar = (-mu / (2.0 * eps)) * (1.0 - 0.5 * (7.0 - nu) * (eps / c2))
-        er2 = 1.0 + (2.0 * eps / (mu * mu)) * (
-            1.0 + 0.5 * (5.0 * nu - 15.0) * (eps / c2)
-        ) * (h_mag * h_mag + (2.0 * (nu - 3.0) * mu * mu) / c2)
+        er2 = 1.0 + (2.0 * eps / (mu * mu)) * (1.0 + 0.5 * (5.0 * nu - 15.0) * (eps / c2)) * (
+            h_mag * h_mag + (2.0 * (nu - 3.0) * mu * mu) / c2
+        )
         er = math.sqrt(max(0.0, er2))
         a_1pn.append(float(ar * pc_to_rs))
         e_1pn.append(float(er))
@@ -162,7 +196,8 @@ def compute_panel_a_dt_scan(exe: str) -> dict:
     n_ref = 256
     dt_ref = t_end / n_ref
     _, ref_frames = run_cfg_dumps(
-        exe, {
+        exe,
+        {
             **base_cfg,
             "TOTAL_TIME_MYR": f"{(t_end - 1e-6 * dt_ref):.16g}",
             "DT_MAX_MYR": f"{dt_ref:.16g}",
@@ -171,11 +206,11 @@ def compute_panel_a_dt_scan(exe: str) -> dict:
         },
         dumps=True,
     )
-    assert len(ref_frames) == n_ref + 1, f"Expected {n_ref+1} ref frames, got {len(ref_frames)}"
+    assert len(ref_frames) == n_ref + 1, f"Expected {n_ref + 1} ref frames, got {len(ref_frames)}"
     x_ref = ref_frames[n_ref][:, 2:5]
 
     def l2_err(frames, n_expected: int):
-        assert len(frames) == n_expected + 1, f"Expected {n_expected+1} frames, got {len(frames)}"
+        assert len(frames) == n_expected + 1, f"Expected {n_expected + 1} frames, got {len(frames)}"
         xf = frames[n_expected][:, 2:5]
         return float(np.sqrt(np.mean(np.sum((xf - x_ref) ** 2, axis=1))))
 
@@ -189,16 +224,33 @@ def compute_panel_a_dt_scan(exe: str) -> dict:
         _, fr_n2 = run_cfg_dumps(exe, {**step_cfg, "USE_FMM": "false"}, dumps=True)
         err_n2.append(l2_err(fr_n2, n_steps))
 
-        _, fr_f12 = run_cfg_dumps(exe, {
-            **step_cfg, "USE_FMM": "true", "FMM_THRESHOLD": "16", "FMM_N_LEAF": "16",
-            "FMM_ORDER": "12", "FMM_GRAD_ORDER": "6", "FMM_THETA": "0.35",
-        }, dumps=True)
+        _, fr_f12 = run_cfg_dumps(
+            exe,
+            {
+                **step_cfg,
+                "USE_FMM": "true",
+                "FMM_THRESHOLD": "16",
+                "FMM_N_LEAF": "16",
+                "FMM_ORDER": "12",
+                "FMM_GRAD_ORDER": "6",
+                "FMM_THETA": "0.35",
+            },
+            dumps=True,
+        )
         err_fmm12.append(l2_err(fr_f12, n_steps))
 
-        _, fr_bh = run_cfg_dumps(exe, {
-            **step_cfg, "USE_TREE": "true", "TREE_THRESHOLD": "16", "TREE_N_LEAF": "8",
-            "TREE_N_GROUP": "16", "TREE_THETA": "0.40",
-        }, dumps=True)
+        _, fr_bh = run_cfg_dumps(
+            exe,
+            {
+                **step_cfg,
+                "USE_TREE": "true",
+                "TREE_THRESHOLD": "16",
+                "TREE_N_LEAF": "8",
+                "TREE_N_GROUP": "16",
+                "TREE_THETA": "0.40",
+            },
+            dumps=True,
+        )
         err_bh_dyn.append(l2_err(fr_bh, n_steps))
 
     slope_n2 = float(np.polyfit(np.log(dt_over_T), np.log(err_n2), 1)[0])
@@ -222,14 +274,29 @@ def compute_fig1_data(exe_mstar: str, exe_cpu: str | None = None) -> dict:
     # Panel (b): Dense 640-point sampling of Wang, Nitadori & Makino (2020) e_out = 0.99 ZLK triple
     # AND full 1600 yr plain LogH comparison (~32 open circles evenly spaced across 0..1600 yr).
     # Note: for N=3 plain LogH (2.3e5 inner orbits integrated orbit-by-orbit), CPU OpenMP avoids per-step GPU launch latency!
-    print("[Fig 1b] Running Wang+2020 e_out=0.99 ZLK triple (640-pt SDAR + full 1600 yr plain LogH)...")
-    kl_dense = {**rc.KL_TRIPLE, "TOTAL_TIME_MYR": "1.6e-3", "DT_MAX_MYR": "2.5e-6", "PRINT_INTERVAL": "1"}
+    print(
+        "[Fig 1b] Running Wang+2020 e_out=0.99 ZLK triple (640-pt SDAR + full 1600 yr plain LogH)..."
+    )
+    kl_dense = {
+        **rc.KL_TRIPLE,
+        "TOTAL_TIME_MYR": "1.6e-3",
+        "DT_MAX_MYR": "2.5e-6",
+        "PRINT_INTERVAL": "1",
+    }
     out_sdar, fr_sdar = run_cfg_dumps(exe_mstar, {**kl_dense, "SDAR": "true"}, dumps=True)
     exe_logh = exe_cpu if (exe_cpu and Path(exe_cpu).exists()) else exe_mstar
-    kl_logh = {**rc.KL_TRIPLE, "TOTAL_TIME_MYR": "1.6e-3", "DT_MAX_MYR": "5.0e-5", "PRINT_INTERVAL": "1"}
+    kl_logh = {
+        **rc.KL_TRIPLE,
+        "TOTAL_TIME_MYR": "1.6e-3",
+        "DT_MAX_MYR": "5.0e-5",
+        "PRINT_INTERVAL": "1",
+    }
     _, fr_plain = run_cfg_dumps(
-        exe_logh, {**kl_logh, "SDAR": "false"},
-        env={"NBODY_LOGH_MAX_STEPS": "25000000", "OMP_NUM_THREADS": "1"}, dumps=True, timeout=9000,
+        exe_logh,
+        {**kl_logh, "SDAR": "false"},
+        env={"NBODY_LOGH_MAX_STEPS": "25000000", "OMP_NUM_THREADS": "1"},
+        dumps=True,
+        timeout=9000,
     )
 
     def frames_to_triple(frames, dt_yr: float):
@@ -263,14 +330,23 @@ def compute_fig1_data(exe_mstar: str, exe_cpu: str | None = None) -> dict:
     # Panel (c): 3 eccentric spinning 1-3.5PN BH-BH Peters circularisation tracks (e0 ~ 0.79, 0.48, 0.22)
     print("[Fig 1c] Running 3 spinning 1-3.5PN BH-BH Peters circularisation tracks...")
     C_KMS = 299792.458
-    PC_TO_RS_20 = 1.0 / (2.0 * rc.G_CODE * 20.0 / (C_KMS ** 2))
-    a_pet1, e_pet1 = extract_peters_track_orbit_elements(exe_mstar, 0.78, "1.65e-10", "2.58e-11", "2.0e-14", PC_TO_RS_20)
-    a_pet2, e_pet2 = extract_peters_track_orbit_elements(exe_mstar, 0.48, "1.30e-10", "4.45e-11", "4.0e-14", PC_TO_RS_20)
-    a_pet3, e_pet3 = extract_peters_track_orbit_elements(exe_mstar, 0.22, "1.00e-10", "3.40e-11", "4.0e-14", PC_TO_RS_20)
+    PC_TO_RS_20 = 1.0 / (2.0 * rc.G_CODE * 20.0 / (C_KMS**2))
+    a_pet1, e_pet1 = extract_peters_track_orbit_elements(
+        exe_mstar, 0.78, "1.65e-10", "2.58e-11", "2.0e-14", PC_TO_RS_20
+    )
+    a_pet2, e_pet2 = extract_peters_track_orbit_elements(
+        exe_mstar, 0.48, "1.30e-10", "4.45e-11", "4.0e-14", PC_TO_RS_20
+    )
+    a_pet3, e_pet3 = extract_peters_track_orbit_elements(
+        exe_mstar, 0.22, "1.00e-10", "3.40e-11", "4.0e-14", PC_TO_RS_20
+    )
     pc_data = {
-        "a_pet1": a_pet1, "e_pet1": e_pet1,
-        "a_pet2": a_pet2, "e_pet2": e_pet2,
-        "a_pet3": a_pet3, "e_pet3": e_pet3,
+        "a_pet1": a_pet1,
+        "e_pet1": e_pet1,
+        "a_pet2": a_pet2,
+        "e_pet2": e_pet2,
+        "a_pet3": a_pet3,
+        "e_pet3": e_pet3,
     }
 
     return {
@@ -296,11 +372,23 @@ def plot_fig1(data: dict, out_dir: Path):
     err_bh_dyn = np.maximum(np.array(pa["err_bh_dyn"]), 1e-16)
 
     ax.loglog(dt_T, err_n2, "o-", color="#1f77b4", ms=6.0, lw=2.0, label=r"Exact $N^2$")
-    ax.loglog(dt_T, err_f12, "s--", color="#2ca02c", ms=5.8, lw=1.9, mfc="none", mew=1.5, label="FMM(12, 6)")
+    ax.loglog(
+        dt_T,
+        err_f12,
+        "s--",
+        color="#2ca02c",
+        ms=5.8,
+        lw=1.9,
+        mfc="none",
+        mew=1.5,
+        label="FMM(12, 6)",
+    )
     ax.loglog(dt_T, err_bh_dyn, "^-", color="#d62728", ms=5.8, lw=1.9, label="Barnes\u2013Hut")
 
     xref = np.array([dt_T[-1], dt_T[0]])
-    ax.loglog(xref, err_n2[1] * 0.40 * (xref / dt_T[1]) ** 4, ":", color="0.35", lw=1.4, label="slope 4")
+    ax.loglog(
+        xref, err_n2[1] * 0.40 * (xref / dt_T[1]) ** 4, ":", color="0.35", lw=1.4, label="slope 4"
+    )
 
     ymin_a = float(np.min(err_n2)) * 0.22
     ymax_a = max(float(np.max(err_bh_dyn)), float(np.max(err_n2))) * 25.0
@@ -321,8 +409,16 @@ def plot_fig1(data: dict, out_dir: Path):
     tr_plain = np.array(pb["tr_plain"])
 
     ax.semilogy(tr_sdar[:, 0], 1.0 - tr_sdar[:, 2], "-", color="#1f77b4", lw=2.0, label="SDAR")
-    ax.semilogy(tr_plain[:, 0], 1.0 - tr_plain[:, 2], "o", color="#ff7f0e", ms=5.8, mfc="none", mew=1.5,
-                label="Plain LogH")
+    ax.semilogy(
+        tr_plain[:, 0],
+        1.0 - tr_plain[:, 2],
+        "o",
+        color="#ff7f0e",
+        ms=5.8,
+        mfc="none",
+        mew=1.5,
+        label="Plain LogH",
+    )
 
     ax.set_xlim(-35, 1650)
     ax.set_ylim(2.2e-3, 1.5)
@@ -349,12 +445,19 @@ def plot_fig1(data: dict, out_dir: Path):
         emin = max(0.015, float(np.min(ep_u)) * 0.90)
         eg = np.linspace(emin, e0, 260)
         aan = float(ap_u[0]) * (peters_g(eg) / peters_g(e0))
-        ax.plot(aan, eg, "-", color="0.30", lw=1.5,
-                label="Peters (1964)" if idx_t == 0 else None)
+        ax.plot(aan, eg, "-", color="0.30", lw=1.5, label="Peters (1964)" if idx_t == 0 else None)
         a_targets = np.linspace(float(ap_u[-1]), float(ap_u[0]), 15)
         pick_idx = sorted({int(np.argmin(np.abs(ap_u - at))) for at in a_targets})
-        ax.plot(ap_u[pick_idx], ep_u[pick_idx], mk, color=col_mk, ms=5.8, mfc="none", mew=1.5,
-                label=f"1\u20133.5PN ($e_0 = {e0:.2f}$)")
+        ax.plot(
+            ap_u[pick_idx],
+            ep_u[pick_idx],
+            mk,
+            color=col_mk,
+            ms=5.8,
+            mfc="none",
+            mew=1.5,
+            label=f"1\u20133.5PN ($e_0 = {e0:.2f}$)",
+        )
 
     ax.axvline(10.0, ls=":", color="0.35", lw=1.4)
     ax.set_xlim(6.0, float(tracks[0][0][0]) * 1.06)
@@ -374,14 +477,20 @@ def plot_fig1(data: dict, out_dir: Path):
 
 def main():
     out_dir = Path(os.environ.get("RUMI_FIG_DIR", str(REPO / "code_paper_figs")))
-    cache_file = Path(os.environ.get("RUMI_FIG1_CACHE", "/ptmp/uli/rumi-paper-out/code_paper_figs/fig1_1x3_luna_cache.json"))
+    cache_file = Path(
+        os.environ.get(
+            "RUMI_FIG1_CACHE", "/ptmp/uli/rumi-paper-out/code_paper_figs/fig1_1x3_luna_cache.json"
+        )
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     if "--replot" in sys.argv and cache_file.exists():
         data = json.loads(cache_file.read_text())
     else:
         if len(sys.argv) < 2:
-            raise SystemExit("Usage: make_code_paper_fig1.py /path/to/build-cuda-mstar/rumi [--replot]")
+            raise SystemExit(
+                "Usage: make_code_paper_fig1.py /path/to/build-cuda-mstar/rumi [--replot]"
+            )
         exe = str(Path(sys.argv[1]).resolve())
         exe_cpu = os.environ.get("RUMI_CPU_EXE", "/ptmp/uli/rumi-opt/build-base/rumi")
         data = compute_fig1_data(exe, exe_cpu)
