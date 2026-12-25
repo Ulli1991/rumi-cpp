@@ -21,7 +21,7 @@ Crucially, MI300A has **coherent unified physical memory** (`Kokkos::HIPSpace` d
 
 ## 2. Why Replicated-Array `DistributedParticles` Caps Out Below $10^8$ Stars
 
-In the current replicated-particle MPI backend (`src/mpi/distributed_particles.h`), every MPI rank allocates full `Particles(N_total)` arrays and exchanges forces/positions via `MPI_Allgatherv`:
+In the current replicated-particle MPI backend (`src/core/mpi_comm.h`), every MPI rank allocates full `Particles(N_total)` arrays and exchanges forces/positions via `MPI_Allgatherv`:
 
 1. **Per-particle replicated footprint:**
    - Core dynamical + collisional SoA (`x,y,z`, `vx,vy,vz`, `ax,ay,az`, `mass`, `dt_adapt`, `grad_mag`, `particle_id`, `subsystem_id`, `stellar_type`, `radius`, `spin`, `sse_*`, `scratch1..6`, `pos_packed`): **`~248 bytes/star`**.
@@ -77,7 +77,7 @@ Every $O(N^2)$ global bottleneck in RUMI++ is eliminated while preserving **exac
      - **Multi-Component Fast Sets (`HHS_CC`):** Fast particles are partitioned into spatial connected components (`cc_components`). Inter-component forces and 4th-order FSI gradients (`fmm_cc_inter_acceleration`, `fmm_cc_inter_gradient_from_snapshot`) evaluate via `cid`-interval-pruned FMM (`O(N_F)` instead of `O(N_F^2)` across $10^5$ binaries in the cluster core!), while **every intra-component interaction (`cid_i == cid_j`), every subsystem (`sid_i == sid_j`), and every close encounter ($r < \text{FMM\_MIN\_FAR\_SEP\_PC}$)** uses **100% exact `fp64` P2P + `LogH`/SDAR/`MSTAR`**.
 
 4. **Exact $O(N)$ Neighbour & Timestep Searches (`dtt::HashCellList` + `dtt::PointTree`):**
-   - Neighbour detection (`neighbor_search_subset`) uses the spatial 14-cell half-shell CSR `dtt::HashCellList` (`src/gravity/hash_cell_list.h`) over local + halo particles within `r_ngb_max` (`~2 ms` per $5.2\times 10^5$ particles on MI300A).
+   - Neighbour detection (`neighbor_search_subset`) uses the spatial 14-cell half-shell CSR `dtt::HashCellList` (`src/gravity/dt_tree.h`) over local + halo particles within `r_ngb_max` (`~2 ms` per $5.2\times 10^5$ particles on MI300A).
    - Adaptive free-fall + fly-by timestep minima (`compute_timestep_min_only`) use `dtt::PointTree` over the local + LET tree without touching $O(N^2)$ pair loops.
 
 ---
@@ -107,4 +107,4 @@ At `PIVOT_DT = 1e-3 Myr` ($1{,}000$ top-level steps per Myr), **64 Viper-GPU nod
 2. **Phase 2 — Domain-Decomposed `DomainParticles` + Parallel HDF5 Striped I/O:**
    - Replace `DistributedParticles` full-array allocation with rank-local `Particles(N_loc + N_halo)` partitioned by 63-bit Morton keys, co-locating `subsystem_id >= 0` members on their C.O.M. rank, and add `H5Pset_dxpl_mpio` striped collective snapshot/IC reading so $512^3$ (`~8.6 GB` IC file) streams in `< 2 s` without rank-0 memory spikes.
 3. **Phase 3 — `LET-FMM` Multipole & Halo Exchange + HIP/CDNA3 Tuning on Viper:**
-   - Add coarse top-tree `MPI_Allgather` + non-blocking `MPI_Isend`/`MPI_Irecv` of MAC-accepted remote multipole cells and near-field halo particles into `src/gravity/fmm.cpp` and `src/gravity/hash_cell_list.h`, then benchmark weak/strong scaling (`1 -> 4 -> 16 -> 64` Viper-GPU nodes) via Slurm (`sbatch` on `viper-gpu`).
+   - Add coarse top-tree `MPI_Allgather` + non-blocking `MPI_Isend`/`MPI_Irecv` of MAC-accepted remote multipole cells and near-field halo particles into `src/gravity/fmm.cpp` and `src/gravity/dt_tree.h`, then benchmark weak/strong scaling (`1 -> 4 -> 16 -> 64` Viper-GPU nodes) via Slurm (`sbatch` on `viper-gpu`).
